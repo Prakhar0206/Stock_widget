@@ -183,43 +183,104 @@ class Notifier:
         prev = self._latest
         unacked_prev = bool(prev and not prev.get("acked"))
         new_count = len(note.events)
-        live_ids = [
-            ev.event_id
-            for ev in note.events
-            if getattr(ev, "event_id", "")
-            and not getattr(ev, "offline", False)
-            and ev.kind not in ("feed_stale", "key_invalid", "offline_summary")
-        ]
-        prev_live_ids = list(prev.get("live_event_ids", [])) if unacked_prev and prev else []
-        merged_live_ids = list(dict.fromkeys(prev_live_ids + live_ids))
-        if unacked_prev and prev.get("priority") == "HIGH" and eff_prio != "HIGH":
-            total_count = prev.get("count", 1) + new_count
-            self._latest = {
-                "text": text,
-                "priority": "HIGH",
-                "acked": False,
-                "count": total_count,
-                "spec": spec,
-                "live_event_ids": merged_live_ids,
-            }
-            if self._pending_high is None:
-                self._pending_high = prev
-        else:
-            total_count = (prev.get("count", 1) + new_count) if unacked_prev else new_count
+        is_offline_summary = bool(note.events) and all(
+            getattr(ev, "kind", None) == "offline_summary" for ev in note.events
+        )
+        has_system_events = any(
+            getattr(ev, "kind", None) in ("feed_stale", "key_invalid") for ev in note.events
+        )
+
+        def _ev_prio(ev) -> str:
+            ev_spec = getattr(ev, "notification", None) or resolve_notification_spec(ev.priority)
+            if ev_spec.repeat_until_ack or ev.priority == "HIGH":
+                return "HIGH"
+            if ev_spec.popup or ev.priority == "MEDIUM":
+                return "MEDIUM"
+            return "LOW"
+
+        live_ids: list[str] = []
+        live_prios: dict[str, str] = {}
+        for ev in note.events:
+            eid = getattr(ev, "event_id", "")
+            if (
+                eid
+                and not getattr(ev, "offline", False)
+                and ev.kind not in ("feed_stale", "key_invalid", "offline_summary")
+            ):
+                live_ids.append(eid)
+                live_prios[eid] = _ev_prio(ev)
+
+        if is_offline_summary:
+            if unacked_prev and prev is not None:
+                prev["acked"] = True
+            if self._pending_high is not None and self._pending_high is not prev:
+                self._pending_high["acked"] = True
+            if self._esc_h is not None:
+                self.t.cancel(self._esc_h)
+                self._esc_h = None
             self._latest = {
                 "text": text,
                 "priority": eff_prio,
                 "acked": False,
-                "count": total_count,
+                "count": new_count,
                 "spec": spec,
-                "live_event_ids": merged_live_ids,
+                "live_event_ids": [],
+                "live_event_prios": {},
+                "is_offline_summary": True,
+                "has_offline_summary": True,
+                "offline_summary_prio": eff_prio,
+                "has_system_events": False,
             }
-            if eff_prio == "HIGH":
-                if self._pending_high is not None and self._pending_high is not prev:
-                    self._pending_high["acked"] = True
-                self._pending_high = self._latest
+            self._pending_high = self._latest if eff_prio == "HIGH" else None
+        else:
+            prev_live_ids = list(prev.get("live_event_ids", [])) if unacked_prev and prev else []
+            prev_live_prios = dict(prev.get("live_event_prios", {})) if unacked_prev and prev else {}
+            merged_live_ids = list(dict.fromkeys(prev_live_ids + live_ids))
+            merged_live_prios = {**prev_live_prios, **live_prios}
+            prev_has_summary = bool(
+                unacked_prev and prev and (prev.get("is_offline_summary") or prev.get("has_offline_summary"))
+            )
+            prev_summary_prio = prev.get("offline_summary_prio") if prev_has_summary and prev else None
+            prev_sys = bool(unacked_prev and prev and prev.get("has_system_events"))
+
+            if unacked_prev and prev.get("priority") == "HIGH" and eff_prio != "HIGH":
+                total_count = prev.get("count", 1) + new_count
+                self._latest = {
+                    "text": text,
+                    "priority": "HIGH",
+                    "acked": False,
+                    "count": total_count,
+                    "spec": spec,
+                    "live_event_ids": merged_live_ids,
+                    "live_event_prios": merged_live_prios,
+                    "is_offline_summary": False,
+                    "has_offline_summary": prev_has_summary,
+                    "offline_summary_prio": prev_summary_prio,
+                    "has_system_events": has_system_events or prev_sys,
+                }
+                if self._pending_high is None:
+                    self._pending_high = prev
             else:
-                self._pending_high = None
+                total_count = (prev.get("count", 1) + new_count) if unacked_prev else new_count
+                self._latest = {
+                    "text": text,
+                    "priority": eff_prio,
+                    "acked": False,
+                    "count": total_count,
+                    "spec": spec,
+                    "live_event_ids": merged_live_ids,
+                    "live_event_prios": merged_live_prios,
+                    "is_offline_summary": False,
+                    "has_offline_summary": prev_has_summary,
+                    "offline_summary_prio": prev_summary_prio,
+                    "has_system_events": has_system_events or prev_sys,
+                }
+                if eff_prio == "HIGH":
+                    if self._pending_high is not None and self._pending_high is not prev:
+                        self._pending_high["acked"] = True
+                    self._pending_high = self._latest
+                else:
+                    self._pending_high = None
 
         for ev in note.events:
             self.b.flash(ev.symbol, FLASH_MS)
@@ -232,8 +293,11 @@ class Notifier:
         self._deliver_active(self._latest, spec, quiet, schedule_repeat=True)
 
     def _deliver_active(self, cur: dict, spec: CustomNotification, quiet: bool, schedule_repeat: bool) -> None:
-        self._stop_sound()
+        self._stop_beep()
         if spec.popup:
+            if self._end_h is not None:
+                self.t.cancel(self._end_h)
+                self._end_h = None
             self.b.popup_show(cur["text"], cur["priority"], self.cfg.pop_seconds, self.acknowledge_latest)
             self._end_h = self.t.schedule(self.cfg.pop_seconds * 1000, self._end_popup)
         if not quiet and spec.sound_tone != "none":
@@ -250,6 +314,82 @@ class Notifier:
                 lambda: self._escalate(cur, spec),
             )
 
+    def sync_inbox_ack(
+        self,
+        removed_live_ids: set[str],
+        remaining_live_ids: set[str],
+        remaining_offline_count: int,
+        remaining_offline_max_prio: Optional[str] = None,
+    ) -> bool:
+        cur = self._latest
+        pending = self._pending_high
+        if (not isinstance(cur, dict) or cur.get("acked")) and (not isinstance(pending, dict) or pending.get("acked")):
+            return False
+
+        affected = False
+        for entry in (cur, pending):
+            if not isinstance(entry, dict) or entry.get("acked"):
+                continue
+            e_live = set(entry.get("live_event_ids") or ())
+            if e_live & removed_live_ids:
+                affected = True
+            if (entry.get("is_offline_summary") or entry.get("has_offline_summary")) and (
+                remaining_offline_count == 0 or remaining_offline_max_prio is not None
+            ):
+                affected = True
+        if not affected:
+            return False
+
+        for entry in (cur, pending):
+            if not isinstance(entry, dict) or entry.get("acked"):
+                continue
+            kept_live = [
+                eid
+                for eid in (entry.get("live_event_ids") or ())
+                if eid not in removed_live_ids and eid in remaining_live_ids
+            ]
+            entry["live_event_ids"] = kept_live
+            prios = entry.get("live_event_prios")
+            if isinstance(prios, dict):
+                entry["live_event_prios"] = {k: v for k, v in prios.items() if k in kept_live}
+            if remaining_offline_count == 0:
+                entry["is_offline_summary"] = False
+                entry["has_offline_summary"] = False
+                entry["offline_summary_prio"] = None
+            elif entry.get("has_offline_summary") and remaining_offline_max_prio:
+                entry["offline_summary_prio"] = remaining_offline_max_prio
+
+        if not isinstance(cur, dict) or cur.get("acked"):
+            return self.acknowledge_latest()
+
+        active_live = list(cur.get("live_event_ids") or ())
+        active_summary = bool(cur.get("has_offline_summary")) and remaining_offline_count > 0
+        active_sys = bool(cur.get("has_system_events"))
+
+        if not active_live and not active_summary and not active_sys:
+            return self.acknowledge_latest()
+
+        rank = {"LOW": 0, "MEDIUM": 1, "HIGH": 2}
+        prio_map = cur.get("live_event_prios") if isinstance(cur.get("live_event_prios"), dict) else {}
+        cand_prios = [prio_map.get(eid, "MEDIUM") for eid in active_live]
+        if active_summary:
+            cand_prios.append(cur.get("offline_summary_prio") or "MEDIUM")
+        if active_sys:
+            cand_prios.append(cur.get("priority") or "MEDIUM")
+        new_prio = max(cand_prios, key=lambda p: rank.get(p, 1)) if cand_prios else "LOW"
+        cur["priority"] = new_prio
+        cur["count"] = len(active_live) + (1 if active_summary else 0) + (1 if active_sys else 0)
+        if new_prio != "HIGH":
+            if self._esc_h is not None:
+                self.t.cancel(self._esc_h)
+                self._esc_h = None
+            if isinstance(pending, dict) and pending is not cur:
+                pending["acked"] = True
+            self._pending_high = None
+            self._stop_beep()
+        self._notify_listeners()
+        return True
+
     def acknowledge_latest(self) -> bool:
         cur = self._latest
         pending = self._pending_high
@@ -258,10 +398,12 @@ class Notifier:
         acked_ids: list[str] = []
         if cur and not cur.get("acked"):
             cur["acked"] = True
-            acked_ids.extend(cur.get("live_event_ids", []))
+            if not cur.get("is_offline_summary"):
+                acked_ids.extend(cur.get("live_event_ids", []))
         if pending and not pending.get("acked"):
             pending["acked"] = True
-            acked_ids.extend(pending.get("live_event_ids", []))
+            if not pending.get("is_offline_summary"):
+                acked_ids.extend(pending.get("live_event_ids", []))
         acked_ids = list(dict.fromkeys(acked_ids))
         self._pending_high = None
         self._stop_sound()

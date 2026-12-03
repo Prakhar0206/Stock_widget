@@ -247,7 +247,8 @@ def resolve_session(
     if (
         provider_status
         and provider_status_at is not None
-        and (now - provider_status_at) < timedelta(minutes=30)
+        and timedelta(0) <= (now - provider_status_at) < timedelta(minutes=30)
+        and provider_status_at.astimezone(ET).date() == now.astimezone(ET).date()
         and provider_status.get("holiday")
     ):
         return Session.CLOSED

@@ -338,3 +338,195 @@ def test_surprise_early_close_via_yahoo_trading_periods_syncs_ctrl_and_scheduler
     assert ext is not None
     assert float(ext["reg_price"]) == 101.0
     assert float(ext["ah_price"]) == 102.5
+
+
+# ---- Wave 1 P0 Regressions (H8-H13) ------------------------------------------------------------
+def test_h8_scheduler_emits_status_before_ticks_and_holiday_does_not_bleed_across_et_midnight(tmp_path):
+    from providers.finnhub import FinnhubProvider
+    from scheduler import Scheduler
+    from market_clock import MarketCalendar, resolve_session
+
+    # 1. Holiday status from 23:55 ET must NOT bleed into 00:05 ET next ET day (<30m gap)
+    class _OpenCal:
+        def session_at(self, _when):
+            return Session.REGULAR
+
+    t_prev = datetime(2026, 10, 26, 23, 55, tzinfo=ET)
+    t_next = datetime(2026, 10, 27, 0, 5, tzinfo=ET)
+    st_hol = {"isOpen": False, "holiday": "Yesterday", "session": None}
+    assert resolve_session(_OpenCal(), t_prev, provider_status=st_hol, provider_status_at=t_prev) == Session.CLOSED
+    assert resolve_session(_OpenCal(), t_next, provider_status=st_hol, provider_status_at=t_prev) == Session.REGULAR
+    assert resolve_session(MarketCalendar(), t_prev, provider_status=st_hol, provider_status_at=t_prev) == Session.CLOSED
+
+    # Regular session boundaries (04:00, 09:30, 16:00, 20:00 ET) ignore stale isOpen/session
+    cal = MarketCalendar()
+    st_pre = {"isOpen": False, "holiday": None, "session": None}
+    assert resolve_session(cal, datetime(2026, 10, 26, 3, 55, tzinfo=ET), st_pre, datetime(2026, 10, 26, 3, 55, tzinfo=ET)) == Session.CLOSED
+    assert resolve_session(cal, datetime(2026, 10, 26, 4, 1, tzinfo=ET), st_pre, datetime(2026, 10, 26, 3, 55, tzinfo=ET)) == Session.PRE
+
+    st_open = {"isOpen": False, "holiday": None, "session": "pre-market"}
+    assert resolve_session(cal, datetime(2026, 10, 26, 9, 29, tzinfo=ET), st_open, datetime(2026, 10, 26, 9, 29, tzinfo=ET)) == Session.PRE
+    assert resolve_session(cal, datetime(2026, 10, 26, 9, 31, tzinfo=ET), st_open, datetime(2026, 10, 26, 9, 29, tzinfo=ET)) == Session.REGULAR
+
+    st_after = {"isOpen": True, "holiday": None, "session": "regular"}
+    assert resolve_session(cal, datetime(2026, 10, 26, 15, 59, tzinfo=ET), st_after, datetime(2026, 10, 26, 15, 59, tzinfo=ET)) == Session.REGULAR
+    assert resolve_session(cal, datetime(2026, 10, 26, 16, 1, tzinfo=ET), st_after, datetime(2026, 10, 26, 15, 59, tzinfo=ET)) == Session.AFTER
+
+    st_closed = {"isOpen": False, "holiday": None, "session": "post-market"}
+    assert resolve_session(cal, datetime(2026, 10, 26, 19, 59, tzinfo=ET), st_closed, datetime(2026, 10, 26, 19, 59, tzinfo=ET)) == Session.AFTER
+    assert resolve_session(cal, datetime(2026, 10, 26, 20, 1, tzinfo=ET), st_closed, datetime(2026, 10, 26, 19, 59, tzinfo=ET)) == Session.CLOSED
+
+    # 2. Scheduler queues ("status", ...) BEFORE ("ticks", ...) so surprise holiday applies on same drain
+    class _HolidayProv(MockProvider):
+        def fetch_market_status(self):
+            return {"isOpen": False, "holiday": "Surprise Closure", "session": None}
+
+    st = Store(tmp_path)
+    write(st.watchlist_path, EXAMPLE)
+    cfg = Config()
+    rec = Rec(st)
+    c = AppController(cfg, st, _HolidayProv({"AAPL": [220]}), rec, now_fn=lambda: T0)
+    q = queue.Queue()
+    sched = Scheduler(c.provider, lambda: ["AAPL"], q, cfg, now_fn=lambda: T0)
+    sched.poll_once()
+    kinds = [m[0] for m in list(q.queue)]
+    assert kinds == ["status", "ticks"]
+    c.drain(q)
+    assert c.session(T0) == Session.CLOSED
+    assert rec.notes == []
+
+
+def test_h9_parse_quote_rejects_nan_and_row_views_handles_missing_pct(tmp_path):
+    from providers.finnhub import FinnhubProvider
+    from providers.base import MalformedResponse
+
+    class _DummySess:
+        headers = {}
+
+    fp = FinnhubProvider("k1", session=_DummySess())
+    with pytest.raises(MalformedResponse):
+        fp._parse_quote("AAPL", {"c": Dc("NaN"), "pc": Dc("100")})
+
+    t_partial = fp._parse_quote("AAPL", {"c": Dc("100"), "pc": Dc("NaN"), "d": Dc("1.25"), "dp": None})
+    assert t_partial.prev_close is None
+    assert t_partial.change == Dc("1.25") and t_partial.change_pct is None
+
+    c, _, _ = make(tmp_path)
+    c.rows["AAPL"] = type(c.rows.setdefault("AAPL", __import__("app_core").RowState()))(tick=t_partial, last_ok=T0)
+    rows = {r.symbol: r for r in c.row_views(T0)}
+    assert rows["AAPL"].change_text == "+1.25"
+
+
+def test_h10_price_filter_rejected_spike_not_stored_as_live_tick(tmp_path):
+    c, _, _ = make(tmp_path)
+    feed(c, T0, AAPL=("100.00", "98.00"))
+    feed(c, T0 + timedelta(seconds=15), AAPL=("250.00", "98.00"))  # +150% spike -> paused
+
+    assert c.rows["AAPL"].paused is True
+    assert c.rows["AAPL"].tick.price == Dc("100.00")
+    rv = {r.symbol: r for r in c.row_views(T0 + timedelta(seconds=15))}["AAPL"]
+    assert rv.price_text == "100.00"
+    assert rv.warning == "price jump paused"
+
+
+def test_h11_save_alert_validates_choice_before_committing_to_disk(tmp_path):
+    c, _, st = make(tmp_path)
+    feed(c, T0, AAPL=("215.00", "200.00"))
+    before_disk = st.watchlist_path.read_text(encoding="utf-8")
+    met = al("aapl-bad", "greater_than", "210.00", trigger="once")
+
+    with pytest.raises(ValueError, match="already met"):
+        c.save_alert("AAPL", met, choice=None)
+
+    assert all(a.id != "aapl-bad" for a in c.stock("AAPL").alerts)
+    assert st.watchlist_path.read_text(encoding="utf-8") == before_disk
+
+
+def test_h13_yahoo_extended_cache_backoff_locking_and_check_symbol_session(tmp_path):
+    import threading
+    from providers.finnhub import FinnhubProvider
+
+    fri = datetime(2026, 11, 13, 0, 0, tzinfo=ET)
+    ts_pre = int(fri.replace(hour=8, minute=15).timestamp())
+    payload = {
+        "chart": {
+            "result": [{
+                "meta": {"previousClose": 195.0},
+                "timestamp": [ts_pre],
+                "indicators": {"quote": [{"close": [196.50]}]},
+            }]
+        }
+    }
+
+    class _Resp:
+        def __init__(self, code=200):
+            self.status_code = code
+            self.text = json.dumps(payload) if code == 200 else "{}"
+
+    calls = []
+    fail_mode = [False]
+
+    class _YahooStub:
+        def get(self, url, params=None, timeout=None):
+            calls.append(url)
+            if fail_mode[0]:
+                return _Resp(500)
+            return _Resp(200)
+
+        def close(self):
+            pass
+
+    clock = [100.0]
+    fp = FinnhubProvider("k1", sleep_fn=lambda _s: None, clock_fn=lambda: clock[0])
+    try:
+        fp._uses_real_http = True
+        fp._yahoo_s = _YahooStub()
+        fp.current_session = "PRE"
+
+        # 1. PRE uses 45s TTL cache
+        t1 = fp._apply_yahoo_extended("AAPL", tick("196.00", "AAPL", T0, "195.00"))
+        t2 = fp._apply_yahoo_extended("AAPL", tick("196.10", "AAPL", T0, "195.00"))
+        assert len(calls) == 1 and t1.pre_price == Dc("196.50") and t2.pre_price == Dc("196.50")
+
+        # 2. Past 45s TTL refreshes; failure triggers 120s negative backoff
+        clock[0] = 150.0
+        fail_mode[0] = True
+        fp._apply_yahoo_extended("AAPL", tick("196.20", "AAPL", T0, "195.00"))
+        assert len(calls) == 2
+        clock[0] = 200.0
+        fp._apply_yahoo_extended("AAPL", tick("196.30", "AAPL", T0, "195.00"))
+        assert len(calls) == 2  # skipped due to 120s error backoff
+
+        # 3. Concurrent _apply_yahoo_extended + fetch_intraday_bars serialize cleanly via _yahoo_lock
+        fail_mode[0] = False
+        clock[0] = 500.0
+        errs = []
+
+        def worker(idx):
+            try:
+                fp._apply_yahoo_extended(f"SYM{idx}", tick("100.00", f"SYM{idx}", T0, "99.00"))
+            except Exception as exc:
+                errs.append(exc)
+
+        ts = [threading.Thread(target=worker, args=(i,)) for i in range(6)]
+        for th in ts:
+            th.start()
+        for th in ts:
+            th.join()
+        assert errs == []
+    finally:
+        fp.close()
+
+    # 4. check_symbol sets provider.current_session
+    seen_sess = []
+
+    class _SessProv(MockProvider):
+        def fetch_quotes(self, symbols):
+            seen_sess.append(getattr(self, "current_session", None))
+            return super().fetch_quotes(symbols)
+
+    c, _, _ = make(tmp_path, provider=_SessProv({"MSFT": [410]}))
+    c.now_fn = lambda: datetime(2026, 10, 26, 8, 30, tzinfo=ET).astimezone(timezone.utc)  # PRE
+    got = []
+    c.check_symbol("MSFT", lambda t, e: got.append((t, e)))
+    assert seen_sess == ["PRE"] and got and got[0][1] is None

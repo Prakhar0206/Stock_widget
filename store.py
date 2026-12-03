@@ -239,7 +239,7 @@ class Store:
 
 
 _SENSITIVE_FIELD = re.compile(
-    r"""(["']?)\b(avg_price|actual_buy_fee|total_cost_basis|cost_basis|shares)\1(\s*[:=]\s*)[^\s,;}\]]+""",
+    r"""(["']?)\b(avg_price|actual_buy_fee|total_cost_basis|cost_basis|shares|buy_price|sell_price|fees|live_pnl|target_pnl|cost_total|cost_per_share)\1(\s*[:=]\s*)[^\s,;}\]]+""",
     re.IGNORECASE)
 _TOKEN_HEADER = re.compile(r"(X-Finnhub-Token\W+)[^\s,;}'\"]+", re.IGNORECASE)
 _TOKEN_QUERY = re.compile(r"([?&]token=)[^&\s'\"]+", re.IGNORECASE)

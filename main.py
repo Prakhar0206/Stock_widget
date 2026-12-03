@@ -14,12 +14,13 @@ import subprocess
 import sys
 import time
 from dataclasses import dataclass, replace
+from datetime import timedelta
 from pathlib import Path
 from typing import Optional
 
 from config import (BudgetError, Config, check_budget, data_dir,
                     get_api_keys, load_config, min_poll_seconds)
-from market_clock import Session
+from market_clock import ET, Session
 
 log = logging.getLogger("saw.main")
 HK_EDIT, HK_ACK, HK_MUTE, HK_HIDE = 1, 2, 3, 4   # Alt+Shift+W, Alt+A, Alt+M, Alt+Shift+H
@@ -313,9 +314,9 @@ def run(argv=None) -> None:
                 ctrl.warnings.append(f"Hotkey {names[hid]} is used by another program and was not registered.")
         ctrl.housekeeping(utcnow())
         view.start_clock()
+        ctrl.start_offline_catchup(utcnow())
         if rt.polling:
             sched.start()
-        ctrl.start_offline_catchup(utcnow())
 
         last_beat = [time.monotonic()]
 
@@ -349,8 +350,10 @@ def run(argv=None) -> None:
                     ctrl.drain(q)
                     if rt.session_override is None:
                         st = ctrl.provider_status
+                        now_utc = utcnow()
                         if (st and ctrl.provider_status_at
-                                and (utcnow() - ctrl.provider_status_at).total_seconds() < 1800
+                                and timedelta(0) <= (now_utc - ctrl.provider_status_at) < timedelta(minutes=30)
+                                and ctrl.provider_status_at.astimezone(ET).date() == now_utc.astimezone(ET).date()
                                 and st.get("holiday")):
                             sched.provider_session = Session.CLOSED
                         else:

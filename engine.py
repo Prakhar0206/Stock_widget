@@ -351,15 +351,18 @@ class AlertEngine:
         alert_by_id = {a.id: a for a in stock.alerts}
 
         for bar in bars:
-            if (bar.close is None or bar.close <= 0
-                    or bar.high is None or bar.high <= 0
-                    or bar.low is None or bar.low <= 0
-                    or bar.open is None or bar.open <= 0):
+            if (bar.close is None or not bar.close.is_finite() or bar.close <= 0
+                    or bar.high is None or not bar.high.is_finite() or bar.high <= 0
+                    or bar.low is None or not bar.low.is_finite() or bar.low <= 0
+                    or bar.open is None or not bar.open.is_finite() or bar.open <= 0):
                 continue
             bar_utc = bar.time.replace(tzinfo=timezone.utc) if bar.time.tzinfo is None else bar.time.astimezone(timezone.utc)
             session = calendar.session_at(bar_utc)
             if session == Session.CLOSED:
                 rt.prev_price = bar.close
+                rt.filter.last_trusted = bar.close
+                rt.filter.suspicious = None
+                ss["last_price"] = str(bar.close)
                 continue
 
             rt.history.append((bar_utc, bar.close))
@@ -396,7 +399,9 @@ class AlertEngine:
                     continue
 
             prev_before_bar = rt.prev_price
-            for p in probes:
+            last_probe_idx = len(probes) - 1
+            for probe_idx, p in enumerate(probes):
+                is_bar_close = (probe_idx == last_probe_idx)
                 probe_tick = PriceTick(
                     symbol=stock.symbol,
                     price=p,
@@ -415,7 +420,7 @@ class AlertEngine:
                         continue
                     if not session_matches_scope(session, a.session_scope, self.cfg.extended_hours):
                         continue
-                    cond, rearm_ok, _, tgt_txt = self._eval_condition(
+                    cond, rearm_ok, needs_confirm, tgt_txt = self._eval_condition(
                         stock, a, rt, p, pc, bar_utc
                     )
                     state = st["state"]
@@ -433,7 +438,15 @@ class AlertEngine:
                             continue
                         st["state"], st["cooldown_until"] = ARMED, None
                     if not cond:
+                        if not (stock.noisy and needs_confirm) or is_bar_close:
+                            rt.confirm[a.id] = 0
                         continue
+                    if stock.noisy and needs_confirm:
+                        if not is_bar_close:
+                            continue
+                        rt.confirm[a.id] = rt.confirm.get(a.id, 0) + 1
+                        if rt.confirm[a.id] < 2:
+                            continue
                     rt.confirm[a.id] = 0
                     self._after_fire(a, st, bar_utc)
                     if a.id not in dedup:
@@ -444,6 +457,9 @@ class AlertEngine:
 
             if prev_before_bar is None:
                 rt.prev_price = bar.close
+            rt.filter.last_trusted = bar.close
+            rt.filter.suspicious = None
+            ss["last_price"] = str(bar.close)
             for aid, ev in dedup.items():
                 alert_obj = alert_by_id.get(aid)
                 if alert_obj is not None and session_matches_scope(

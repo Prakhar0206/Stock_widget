@@ -51,6 +51,10 @@ def _parse_iso_utc(raw) -> Optional[datetime]:
     return dt.astimezone(timezone.utc)
 
 
+def _to_utc(dt: datetime) -> datetime:
+    return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
+
+
 @dataclass
 class RowState:
     tick: Optional[PriceTick] = None       # last good reading
@@ -150,13 +154,19 @@ class AppController:
         self._quote_listeners: list[Callable] = []
         self._inbox_listeners: list[Callable] = []
         self._catchup_in_flight: bool = False
+        self._catchup_since: Optional[datetime] = None
         self._last_catchup_at: Optional[datetime] = None
-        self._pending_catchup_since: Optional[datetime] = None
+        self._pending_catchup_since: Optional[datetime] = _parse_iso_utc(
+            self.engine.state.get("pending_catchup_since")
+        )
+        self._queued_wake_since: Optional[datetime] = None
+        self._buffered_ticks: list[tuple[list, datetime]] = []
+        self._replaying_buffer: bool = False
         self._syncing_ack: bool = False
         if not isinstance(self.engine.state.get("unacked_alerts"), list):
             self.engine.state["unacked_alerts"] = []
-        self._startup_last_active_at: Optional[datetime] = _parse_iso_utc(
-            self.engine.state.get("last_active_at")
+        self._startup_last_active_at: Optional[datetime] = (
+            self._pending_catchup_since or _parse_iso_utc(self.engine.state.get("last_active_at"))
         )
         self._last_active_saved_at: Optional[datetime] = None
         add_ack = getattr(self.notifier, "add_ack_listener", None)
@@ -229,8 +239,16 @@ class AppController:
                 log.exception("inbox listener failed")
 
     def _touch_active(self, now: datetime) -> None:
-        now_utc = now.replace(tzinfo=timezone.utc) if now.tzinfo is None else now.astimezone(timezone.utc)
-        self.engine.state["last_active_at"] = now_utc.isoformat(timespec="seconds")
+        self.engine.state["last_active_at"] = _to_utc(now).isoformat(timespec="seconds")
+
+    def _set_pending_catchup_since(self, since: Optional[datetime]) -> None:
+        if since is None:
+            self._pending_catchup_since = None
+            self.engine.state.pop("pending_catchup_since", None)
+        else:
+            since_utc = _to_utc(since)
+            self._pending_catchup_since = since_utc
+            self.engine.state["pending_catchup_since"] = since_utc.isoformat(timespec="seconds")
 
     def _check_session_transition(self, sess: Session) -> None:
         if self._last_session is not None and self._last_session != sess:
@@ -253,6 +271,29 @@ class AppController:
         )
 
     def on_ticks(self, ticks: list, now: datetime) -> None:
+        if self._catchup_in_flight and not self._replaying_buffer:
+            if ticks:
+                self._buffered_ticks.append((list(ticks), now))
+                if len(self._buffered_ticks) > 200:
+                    del self._buffered_ticks[: len(self._buffered_ticks) - 200]
+            return
+        if ticks and not self._replaying_buffer:
+            catchup_since = self._pending_catchup_since
+            if catchup_since is None:
+                prev_active = _parse_iso_utc(self.engine.state.get("last_active_at"))
+                if prev_active is not None and (_to_utc(now) - prev_active).total_seconds() > 60:
+                    catchup_since = prev_active
+            if catchup_since is not None:
+                self._set_pending_catchup_since(None)
+                started = self.start_offline_catchup(now, since=catchup_since)
+                if started and self._catchup_in_flight:
+                    self._buffered_ticks.append((list(ticks), now))
+                    if len(self._buffered_ticks) > 200:
+                        del self._buffered_ticks[: len(self._buffered_ticks) - 200]
+                    return
+        self._process_ticks_now(ticks, now)
+
+    def _process_ticks_now(self, ticks: list, now: datetime) -> None:
         self._check_provider_invalid_keys(now)
         by = {t.symbol: t for t in ticks}
         session = self.session(now)
@@ -271,10 +312,10 @@ class AppController:
             if t is None:
                 continue
             row = self.rows.setdefault(stock.symbol, RowState())
-            if t.price > 0:
-                row.tick, row.last_ok = t, now
             events += self.engine.process_tick(stock, t, now, session)
             row.paused = self.engine.is_paused(stock.symbol)
+            if t.price > 0 and not row.paused:
+                row.tick, row.last_ok = t, now
             ss = self.engine.state.setdefault("symbols", {}).setdefault(stock.symbol, {})
             if ss.get("session_date") != et_date:
                 ss["session_date"] = et_date
@@ -320,12 +361,8 @@ class AppController:
                     "prev_close": str(t.prev_close) if t.prev_close else None,
                     "time": now.isoformat(),
                 }
-        if ticks:
+        if ticks and not self._catchup_in_flight and self._pending_catchup_since is None:
             self._touch_active(now)
-            if self._pending_catchup_since is not None and not self._catchup_in_flight:
-                pending_since = self._pending_catchup_since
-                self._pending_catchup_since = None
-                self.start_offline_catchup(now, since=pending_since)
         self.dispatch(events)
         self._save_state()
         self._notify_quote_listeners()
@@ -479,12 +516,15 @@ class AppController:
         if not isinstance(items, list):
             return False
         removed_live: set[str] = set()
+        removed_offline = False
         kept = []
         removed = False
         for r in items:
             if isinstance(r, dict) and r.get("event_id") == event_id:
                 removed = True
-                if not r.get("offline"):
+                if r.get("offline"):
+                    removed_offline = True
+                else:
                     removed_live.add(event_id)
             else:
                 kept.append(r)
@@ -493,7 +533,7 @@ class AppController:
         self.engine.state["unacked_alerts"] = kept
         self._save_state()
         self._notify_inbox_listeners()
-        self._sync_notifier_after_inbox_ack(removed_live)
+        self._sync_notifier_after_inbox_ack(removed_live, removed_offline)
         return True
 
     def acknowledge_all_alerts(self, source_filter: str = "all", symbol: Optional[str] = None) -> int:
@@ -504,6 +544,7 @@ class AppController:
         kept = []
         removed = 0
         removed_live: set[str] = set()
+        removed_offline = False
         for r in items:
             if not isinstance(r, dict):
                 continue
@@ -516,7 +557,9 @@ class AppController:
             match_sym = (not sym_u) or (r.get("symbol") == sym_u)
             if match_src and match_sym:
                 removed += 1
-                if not is_off and r.get("event_id"):
+                if is_off:
+                    removed_offline = True
+                elif r.get("event_id"):
                     removed_live.add(r["event_id"])
             else:
                 kept.append(r)
@@ -524,11 +567,36 @@ class AppController:
             self.engine.state["unacked_alerts"] = kept
             self._save_state()
             self._notify_inbox_listeners()
-            self._sync_notifier_after_inbox_ack(removed_live)
+            self._sync_notifier_after_inbox_ack(removed_live, removed_offline)
         return removed
 
-    def _sync_notifier_after_inbox_ack(self, removed_live_ids: set[str]) -> None:
-        if self._syncing_ack or not removed_live_ids:
+    def _sync_notifier_after_inbox_ack(self, removed_live_ids: set[str], removed_offline: bool = False) -> None:
+        if self._syncing_ack or (not removed_live_ids and not removed_offline):
+            return
+        items = self.engine.state.get("unacked_alerts") or []
+        remaining_live = {
+            r.get("event_id")
+            for r in items
+            if isinstance(r, dict) and not r.get("offline") and r.get("event_id")
+        }
+        offline_items = [r for r in items if isinstance(r, dict) and r.get("offline")]
+        remaining_offline_count = len(offline_items)
+        rank = {"LOW": 0, "MEDIUM": 1, "HIGH": 2}
+        remaining_offline_max_prio = (
+            max((r.get("priority") or "MEDIUM" for r in offline_items), key=lambda p: rank.get(p, 1))
+            if offline_items else None
+        )
+
+        sync_fn = getattr(self.notifier, "sync_inbox_ack", None)
+        if callable(sync_fn):
+            self._syncing_ack = True
+            try:
+                sync_fn(removed_live_ids, remaining_live, remaining_offline_count, remaining_offline_max_prio)
+            finally:
+                self._syncing_ack = False
+            return
+
+        if not removed_live_ids:
             return
         latest = getattr(self.notifier, "_latest", None)
         pending = getattr(self.notifier, "_pending_high", None)
@@ -539,11 +607,6 @@ class AppController:
             batch_live.update(pending.get("live_event_ids") or ())
         if not batch_live or not (batch_live & removed_live_ids):
             return
-        remaining_live = {
-            r.get("event_id")
-            for r in (self.engine.state.get("unacked_alerts") or [])
-            if isinstance(r, dict) and not r.get("offline") and r.get("event_id")
-        }
         if batch_live & remaining_live:
             return
         ack_fn = getattr(self.notifier, "acknowledge_latest", None)
@@ -638,32 +701,47 @@ class AppController:
 
     def mark_shutdown(self, now: Optional[datetime] = None) -> None:
         t_now = now or self.now_fn()
-        self._touch_active(t_now)
+        candidates = [d for d in (self._pending_catchup_since, self._catchup_since if self._catchup_in_flight else None) if d is not None]
+        if candidates:
+            preserve = min(candidates)
+            self._set_pending_catchup_since(preserve)
+            self._touch_active(preserve)
+        else:
+            self._set_pending_catchup_since(None)
+            self._touch_active(t_now)
         self._save_state()
 
     def on_wake(self, now: datetime) -> None:
         """Wake, unlock or remote-desktop reconnect: poll immediately and run async offline catch-up."""
-        prev_active = _parse_iso_utc(self.engine.state.get("last_active_at"))
+        prev_active = self._pending_catchup_since or _parse_iso_utc(self.engine.state.get("last_active_at"))
         self.feed.reset_clock(now)
         self.poll_now()
         self.start_offline_catchup(now, since=prev_active)
 
     def start_offline_catchup(self, now: Optional[datetime] = None, since: Optional[datetime] = None) -> bool:
         """Fetch missed 1m OHLC bars since `last_active_at` on background thread and evaluate alerts."""
-        if self._catchup_in_flight:
-            return False
         t_now = now or self.now_fn()
-        now_utc = t_now.replace(tzinfo=timezone.utc) if t_now.tzinfo is None else t_now.astimezone(timezone.utc)
+        now_utc = _to_utc(t_now)
+        if self._catchup_in_flight:
+            if since is not None:
+                s_utc = _to_utc(since)
+                self._queued_wake_since = s_utc if self._queued_wake_since is None else min(self._queued_wake_since, s_utc)
+            elif self._queued_wake_since is None:
+                self._queued_wake_since = self._catchup_since or now_utc
+            return False
         if since is None:
-            since = self._startup_last_active_at
+            since = self._pending_catchup_since or self._startup_last_active_at
             self._startup_last_active_at = None
         if since is None:
             since = _parse_iso_utc(self.engine.state.get("last_active_at"))
         if since is None:
+            self._set_pending_catchup_since(None)
             self._touch_active(now_utc)
             self._save_state()
             return False
+        since = _to_utc(since)
         if (now_utc - since).total_seconds() <= 60:
+            self._set_pending_catchup_since(None)
             self._touch_active(now_utc)
             self._save_state()
             return False
@@ -680,28 +758,69 @@ class AppController:
         ]
         fetch_fn = getattr(self.provider, "fetch_intraday_bars", None)
         if not active_syms or not callable(fetch_fn):
+            self._set_pending_catchup_since(None)
             self._touch_active(now_utc)
             self._save_state()
             return False
 
+        self._set_pending_catchup_since(None)
         self._catchup_in_flight = True
+        self._catchup_since = since
 
         def work():
             return fetch_fn(active_syms, since, now_utc)
 
         def on_done(bars_by_sym, exc):
+            done_now = _to_utc(self.now_fn())
+            if done_now < now_utc:
+                done_now = now_utc
+            in_flight_since = self._catchup_since
             self._catchup_in_flight = False
-            self._last_catchup_at = now_utc
+            self._catchup_since = None
+            self._last_catchup_at = done_now
+            buffered = list(self._buffered_ticks)
+            self._buffered_ticks.clear()
+            buffered.sort(key=lambda item: _to_utc(item[1]))
             if exc is not None:
                 log.warning("offline catch-up failed: %s", exc)
-                if self._pending_catchup_since is None or since < self._pending_catchup_since:
-                    self._pending_catchup_since = since
+                keep_since = since if self._pending_catchup_since is None else min(self._pending_catchup_since, since)
+                self._set_pending_catchup_since(keep_since)
+                self._save_state()
+                if buffered:
+                    self._replaying_buffer = True
+                    try:
+                        for b_ticks, b_now in buffered:
+                            self._process_ticks_now(b_ticks, b_now)
+                    finally:
+                        self._replaying_buffer = False
                 return
-            self._pending_catchup_since = None
-            if bars_by_sym:
-                self._apply_offline_catchup(bars_by_sym, now_utc)
-            self._touch_active(now_utc)
+            self._set_pending_catchup_since(None)
+            filtered_bars = bars_by_sym
+            if bars_by_sym and buffered:
+                earliest_buf = _to_utc(buffered[0][1])
+                filtered_bars = {
+                    sym: [b for b in sym_bars if _to_utc(b.time) < earliest_buf]
+                    for sym, sym_bars in bars_by_sym.items()
+                }
+            if filtered_bars:
+                self._apply_offline_catchup(filtered_bars, done_now)
+            if buffered:
+                self._replaying_buffer = True
+                try:
+                    for b_ticks, b_now in buffered:
+                        self._process_ticks_now(b_ticks, b_now)
+                finally:
+                    self._replaying_buffer = False
+            last_ts = max([done_now] + [_to_utc(ts) for _, ts in buffered])
+            self._touch_active(last_ts)
             self._save_state()
+            queued = self._queued_wake_since
+            self._queued_wake_since = None
+            if queued is not None and (
+                (in_flight_since is not None and queued < in_flight_since)
+                or (_to_utc(self.now_fn()) - now_utc).total_seconds() > 60
+            ):
+                self.start_offline_catchup(self.now_fn(), since=min(queued, now_utc))
 
         self.run_call(work, on_done)
         return True
@@ -771,7 +890,10 @@ class AppController:
             callback(None, ValidationError(f"{symbol} is already in the watchlist."))
             return
 
+        sess = self.session(self.now_fn())
+
         def work():
+            setattr(self.provider, "current_session", sess.value)
             ticks = self.provider.fetch_quotes([symbol])
             if not ticks or ticks[0].price <= 0:
                 raise ValidationError(f"No price data for {symbol}. Check the ticker.")
@@ -833,12 +955,23 @@ class AppController:
                 break
         if not replaced:
             stock.alerts.append(saved)
+        tick = (self.rows.get(symbol) or RowState()).tick
+        now = self.now_fn()
+        sess = self.session(now)
+        exp_dt = _parse_iso_utc(saved.expires_at)
+        if (
+            saved.enabled
+            and (exp_dt is None or _to_utc(now) < exp_dt)
+            and tick is not None
+            and tick.price > 0
+            and self.engine.would_fire_now(stock, saved, tick.price, tick.prev_close)
+            and choice not in ("fire_now", "wait_cross")
+        ):
+            raise ValueError("This condition is already met: choose Fire now or Wait for next cross.")
         self._commit(cand)
         committed_stock = self.wl.get(symbol)
         committed_alert = next(a for a in committed_stock.alerts if a.id == saved.id)
-        tick = (self.rows.get(symbol) or RowState()).tick
-        sess = self.session(self.now_fn())
-        events = self.engine.register_alert(committed_stock, committed_alert, tick, self.now_fn(), choice, session=sess)
+        events = self.engine.register_alert(committed_stock, committed_alert, tick, now, choice, session=sess)
         self.dispatch(events)
         self._save_state()
         self._notify_quote_listeners()
@@ -1267,14 +1400,23 @@ class AppController:
                                    ph_txt, rh_txt, ah_txt))
                 continue
             chg, pct = t.change, t.change_pct
-            if chg is None and t.prev_close:
-                chg = t.price - t.prev_close
-                pct = chg / t.prev_close * 100
+            if chg is not None and not chg.is_finite():
+                chg = None
+            if pct is not None and not pct.is_finite():
+                pct = None
+            if (chg is None or pct is None) and t.prev_close and t.prev_close > 0:
+                if chg is None:
+                    chg = t.price - t.prev_close
+                if pct is None:
+                    pct = chg / t.prev_close * 100
             if chg is None:
                 ctext, arrow = "", ""
             else:
                 arrow = "▲" if chg > 0 else ("▼" if chg < 0 else "–")
-                ctext = f"{'+' if chg >= 0 else '-'}{abs(q2(chg)):.2f} ({'+' if pct >= 0 else '-'}{abs(q2(pct)):.2f}%)"
+                if pct is not None:
+                    ctext = f"{'+' if chg >= 0 else '-'}{abs(q2(chg)):.2f} ({'+' if pct >= 0 else '-'}{abs(q2(pct)):.2f}%)"
+                else:
+                    ctext = f"{'+' if chg >= 0 else '-'}{abs(q2(chg)):.2f}"
             age = int((now - row.last_ok).total_seconds()) if row.last_ok else None
             warn = ""
             # Rows turn amber when feed offline/degraded, stale_after_seconds (3 min), or price jump paused

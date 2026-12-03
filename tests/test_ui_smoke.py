@@ -465,3 +465,20 @@ def test_peek_while_hidden_refreshes_prices_and_hides_again_on_release(app):
     ctrl.on_ticks([tick("226.00", "AAPL", T0, 200)], T0)
     view.refresh()
     assert "226.00" not in texts(view.canvas)
+
+
+def test_h12_alert_dialog_choice_cancel_never_saves_after_price_move(app):
+    from datetime import timedelta
+    from conftest import al
+
+    root, ctrl, _view, _layer, _st, _quits = app
+    ctrl.on_ticks([tick("215.00", "AAPL", T0, 200)], T0)
+    saved = []
+    dlg = AlertDialog(root, ctrl, "AAPL", None, lambda sym, al_obj, ch: saved.append((sym, al_obj.id, ch)))
+    cand = al("aapl-cond", "greater_than", "210.00", trigger="once")
+    # Even if live price drops back below 210 while ChoiceDialog was open, Cancel (None) must NOT save
+    ctrl.on_ticks([tick("205.00", "AAPL", T0 + timedelta(seconds=10), 200)], T0 + timedelta(seconds=10))
+    dlg._on_choice("AAPL", cand, None)
+    assert dlg.winfo_exists()
+    assert saved == []
+    dlg.destroy()

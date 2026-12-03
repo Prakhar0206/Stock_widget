@@ -279,3 +279,16 @@ def test_merged_notification_uses_highest_priority_and_text():
     n, b, t = make()
     n.notify(note)
     assert b.count("flash") == 3
+
+
+def test_h7_low_alert_during_active_popup_preserves_autoclose_timer():
+    n, b, t = make()
+    n.notify(Notification([ev("MEDIUM", "AAPL")]))
+    assert b.count("popup") == 1 and b.count("close") == 0
+    t.advance(3_000)
+
+    # LOW alert (popup=False) arrives while MEDIUM popup is active: must NOT cancel 10s _end_h
+    n.notify(Notification([ev("LOW", "MSFT")]))
+    assert b.count("close") == 0
+    t.advance(8_000)  # t = 11s -> original 10s popup closes cleanly
+    assert b.count("close") == 1

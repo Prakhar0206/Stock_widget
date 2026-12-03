@@ -546,3 +546,283 @@ def test_ui_inbox_dialog_widget_badge_and_mini_tracker(tmp_path):
             root.destroy()
         except tk.TclError:
             pass
+
+
+# --------------------------------------------------------------------------- Wave 1 P0 Regressions
+def test_c1_sleep_wake_on_ticks_before_housekeeping_triggers_catchup(tmp_path):
+    st = Store(tmp_path)
+    cfg = Config()
+    a1 = Alert(id="c1a", operator="crossing_up", condition_mode="price", value=Dc("150"),
+               trigger="once", priority="HIGH", session_scope="all")
+    st.save_watchlist(Watchlist(symbols=[_make_stock(alerts=[a1])]), cfg)
+    t_sleep = T0 - timedelta(minutes=20)
+    st.save_state({"version": 1, "symbols": {"NVDA": {"last_price": "147.00", "alerts": {}}},
+                   "last_active_at": t_sleep.isoformat(), "unacked_alerts": []})
+
+    bars = [_bar(T0 - timedelta(minutes=5), 148, 152.00, 147.50, 149.00)]
+    prov = BarMockProvider(bars={"NVDA": bars})
+    ctrl = AppController(cfg, st, prov, Notifier(cfg, NullBackends(), FakeTimers(), lambda: T0), now_fn=lambda: T0)
+
+    # First live tick arrives after wake BEFORE housekeeping() calls on_wake()
+    ctrl.on_ticks([tick("149.00", "NVDA", T0, 147)], T0)
+    assert len(prov.fetch_bar_calls) == 1
+    assert ctrl.unacked_summary() == {"total": 1, "offline": 1, "live": 0}
+
+    # Subsequent housekeeping -> on_wake 2s later does not re-fetch the already caught-up gap
+    ctrl.on_wake(T0 + timedelta(seconds=2))
+    assert len(prov.fetch_bar_calls) == 1
+
+
+def test_c2_live_ticks_buffered_during_catchup_and_replayed_chronologically(tmp_path):
+    st = Store(tmp_path)
+    cfg = Config()
+    a_et = Alert(id="c2et", operator="greater_than", condition_mode="price", value=Dc("150"),
+                 trigger="every_time", cooldown_min=60, priority="MEDIUM", session_scope="all")
+    st.save_watchlist(Watchlist(symbols=[_make_stock(alerts=[a_et])]), cfg)
+    last_seen = (T0 - timedelta(minutes=15)).isoformat()
+    st.save_state({"version": 1, "symbols": {"NVDA": {"last_price": "147.00", "alerts": {}}},
+                   "last_active_at": last_seen, "unacked_alerts": []})
+
+    bars = [
+        _bar(T0 - timedelta(minutes=5), 148, 153.00, 147.50, 152.00),
+        _bar(T0 + timedelta(seconds=10), 152, 154.00, 151.00, 153.00),  # at/after buffered tick: must be excluded
+    ]
+    prov = BarMockProvider(bars={"NVDA": bars})
+    pending_calls = []
+    clock = [T0]
+    notifier = Notifier(cfg, NullBackends(), FakeTimers(), lambda: clock[0])
+    ctrl = AppController(
+        cfg, st, prov, notifier,
+        run_call=lambda work, cb: pending_calls.append((work, cb)),
+        now_fn=lambda: clock[0],
+    )
+
+    assert ctrl.start_offline_catchup(T0) is True
+    assert ctrl._catchup_in_flight is True
+
+    # Live ticks arrive out of / during in-flight catch-up (one crosses 150+ at T0)
+    t_live1 = T0
+    t_live2 = T0 + timedelta(seconds=15)
+    ctrl.on_ticks([tick("151.25", "NVDA", t_live1, 147)], t_live1)
+    ctrl.on_ticks([tick("151.50", "NVDA", t_live2, 147)], t_live2)
+    assert len(ctrl._buffered_ticks) == 2
+
+    # Worker finishes
+    work, cb = pending_calls[0]
+    clock[0] = t_live2
+    cb(work(), None)
+
+    assert ctrl._catchup_in_flight is False
+    # Offline alert fired on the historical bar (not suppressed by live tick cooldown), and buffered ticks replayed
+    assert ctrl.unacked_summary() == {"total": 1, "offline": 1, "live": 0}
+    hist = ctrl.engine.runtime("NVDA").history
+    assert [t for t, _ in hist] == sorted(t for t, _ in hist)
+    assert all(t <= t_live2 for t, _ in hist)
+    assert ctrl.engine.runtime("NVDA").prev_price == Dc("151.50")
+
+
+def test_h1_mark_shutdown_preserves_pending_and_inflight_catchup_across_reload(tmp_path):
+    st = Store(tmp_path)
+    cfg = Config()
+    a1 = Alert(id="h1a", operator="greater_than", condition_mode="price", value=Dc("150"),
+               trigger="once", priority="HIGH", session_scope="all")
+    st.save_watchlist(Watchlist(symbols=[_make_stock(alerts=[a1])]), cfg)
+    t_old = T0 - timedelta(minutes=30)
+    st.save_state({"version": 1, "symbols": {"NVDA": {"last_price": "147.00", "alerts": {}}},
+                   "last_active_at": t_old.isoformat(), "unacked_alerts": []})
+
+    prov = BarMockProvider(bars={"NVDA": [_bar(T0 - timedelta(minutes=5), 148, 153.0, 147.5, 149.0)]}, fail=True)
+    pending_calls = []
+    ctrl = AppController(
+        cfg, st, prov, Notifier(cfg, NullBackends(), FakeTimers(), lambda: T0),
+        run_call=lambda work, cb: pending_calls.append((work, cb)),
+        now_fn=lambda: T0,
+    )
+    ctrl.start_offline_catchup(T0)
+    assert ctrl._catchup_in_flight is True
+
+    # Shutdown while catch-up is still in flight preserves t_old
+    ctrl.mark_shutdown(T0 + timedelta(minutes=10))
+    saved = st.load_state()
+    assert saved["last_active_at"] == t_old.isoformat()
+    assert saved["pending_catchup_since"] == t_old.isoformat()
+
+    # Reload controller, fail once more, shutdown while _pending_catchup_since is set -> still preserved
+    prov.fail = False
+    ctrl2 = AppController(
+        cfg, Store(tmp_path), prov, Notifier(cfg, NullBackends(), FakeTimers(), lambda: T0 + timedelta(minutes=12)),
+        now_fn=lambda: T0 + timedelta(minutes=12),
+    )
+    assert ctrl2.start_offline_catchup(T0 + timedelta(minutes=12)) is True
+    assert ctrl2.unacked_summary() == {"total": 1, "offline": 1, "live": 0}
+    assert "pending_catchup_since" not in Store(tmp_path).load_state()
+
+
+def test_h2_yahoo_1m_overnight_uses_period1_period2_and_safe_prev_close():
+    from market_clock import ET
+
+    t_mon_1500 = datetime(2026, 10, 12, 15, 0, tzinfo=ET).astimezone(timezone.utc)
+    t_tue_0945 = datetime(2026, 10, 13, 9, 45, tzinfo=ET).astimezone(timezone.utc)
+    t_fri_1500 = datetime(2026, 10, 16, 15, 0, tzinfo=ET).astimezone(timezone.utc)
+    ts_bar = int((t_mon_1500 + timedelta(minutes=30)).timestamp())
+
+    prov = FinnhubProvider(api_key="k1", now_fn=lambda: t_tue_0945)
+    try:
+        fake_yahoo = _FakeSession({
+            "NVDA": _FakeResponse(200, {
+                "chart": {
+                    "result": [{
+                        "meta": {"chartPreviousClose": 100.0, "previousClose": 150.0},
+                        "timestamp": [ts_bar],
+                        "indicators": {"quote": [{"open": [149.0], "high": [152.0], "low": [148.5], "close": [151.0]}]},
+                    }]
+                }
+            }),
+            "ONLYCPC": _FakeResponse(200, {
+                "chart": {
+                    "result": [{
+                        "meta": {"chartPreviousClose": 100.0},
+                        "timestamp": [ts_bar],
+                        "indicators": {"quote": [{"open": [149.0], "high": [152.0], "low": [148.5], "close": [151.0]}]},
+                    }]
+                }
+            }),
+        })
+        prov._yahoo_s = fake_yahoo
+        prov._uses_real_http = True
+
+        # Overnight <=20h gap uses period1/period2 (never range=1d) and prefers previousClose
+        bars = prov.fetch_intraday_bars(["NVDA"], t_mon_1500, t_tue_0945)
+        assert len(bars["NVDA"]) == 1
+        assert bars["NVDA"][0].prev_close == Dc("150")
+        _url, params, _hdrs = fake_yahoo.calls[0]
+        assert "range" not in params
+        assert params["period1"] == int(t_mon_1500.timestamp()) - 60
+        assert params["period2"] == int(t_tue_0945.timestamp()) + 60
+
+        # Multi-day gap must NOT fall back to 5-day-old chartPreviousClose
+        bars_multi = prov.fetch_intraday_bars(["ONLYCPC"], t_mon_1500, t_fri_1500)
+        assert bars_multi["ONLYCPC"][0].prev_close is None
+    finally:
+        prov.close()
+
+
+def test_h3_offline_bars_noisy_requires_two_closes_and_resets_on_pullback():
+    from engine import AlertEngine
+
+    cfg = Config()
+    cal = MarketCalendar()
+    a1 = Alert(id="n1", operator="greater_than", condition_mode="price", value=Dc("100"),
+               trigger="once", priority="HIGH", session_scope="all")
+    stock = _make_stock(alerts=[a1])
+    stock.noisy = True
+    eng = AlertEngine(cfg)
+    eng.runtime("NVDA").confirm["n1"] = 1  # stale pre-offline confirm
+
+    # Bar 1: pullback (low=98, close=99) resets stale confirm=1 -> 0
+    # Bar 2: single wick spike (high=101, close=99.5) must NOT trigger
+    # Bar 3: first close above 100 (close=101) -> confirm=1 (no fire yet)
+    # Bar 4: second consecutive close above 100 (close=102) -> fires!
+    bars_1_2_3 = [
+        _bar(T0 - timedelta(minutes=4), 99.5, 100.0, 98.0, 99.0),
+        _bar(T0 - timedelta(minutes=3), 99.0, 101.0, 98.8, 99.5),
+        _bar(T0 - timedelta(minutes=2), 99.5, 101.5, 99.5, 101.0),
+    ]
+    assert eng.evaluate_offline_bars(stock, bars_1_2_3, cal, T0) == []
+    assert eng.runtime("NVDA").confirm["n1"] == 1
+    assert eng.alert_state("NVDA", "n1")["state"] == "ARMED"
+
+    evs = eng.evaluate_offline_bars(
+        stock, [_bar(T0 - timedelta(minutes=1), 101.0, 102.5, 100.8, 102.0)], cal, T0
+    )
+    assert len(evs) == 1
+    assert eng.alert_state("NVDA", "n1")["state"] == "DONE"
+
+
+def test_h4_offline_bars_updates_price_filter_last_trusted_after_large_move(tmp_path):
+    st = Store(tmp_path)
+    cfg = Config()
+    a1 = Alert(id="m1", operator="greater_than", condition_mode="price", value=Dc("125"),
+               trigger="once", priority="MEDIUM", session_scope="all")
+    st.save_watchlist(Watchlist(symbols=[_make_stock(alerts=[a1])]), cfg)
+    last_seen = (T0 - timedelta(minutes=15)).isoformat()
+    st.save_state({"version": 1, "symbols": {"NVDA": {"last_price": "100.00", "alerts": {}}},
+                   "last_active_at": last_seen, "unacked_alerts": []})
+
+    prov = BarMockProvider(bars={"NVDA": [_bar(T0 - timedelta(minutes=3), 128, 132.0, 127.0, 130.0)]})
+    ctrl = AppController(cfg, st, prov, Notifier(cfg, NullBackends(), FakeTimers(), lambda: T0), now_fn=lambda: T0)
+    ctrl.engine.runtime("NVDA").filter.submit(Dc("100.00"))
+    ctrl.start_offline_catchup(T0)
+
+    # First live tick at $130 (+30% vs pre-sleep $100) must NOT be falsely paused
+    ctrl.on_ticks([tick("130.00", "NVDA", T0, 100)], T0)
+    assert ctrl.engine.is_paused("NVDA") is False
+    assert ctrl.rows["NVDA"].paused is False
+
+
+def test_h5_inbox_ack_silences_offline_summary_high_alarm(tmp_path):
+    st = Store(tmp_path)
+    cfg = Config()
+    a1 = Alert(id="off_h", operator="greater_than", condition_mode="price", value=Dc("150"),
+               trigger="once", priority="HIGH", session_scope="all")
+    st.save_watchlist(Watchlist(symbols=[_make_stock(alerts=[a1])]), cfg)
+    st.save_state({"version": 1, "symbols": {"NVDA": {"last_price": "148.00", "alerts": {}}},
+                   "last_active_at": (T0 - timedelta(minutes=10)).isoformat(), "unacked_alerts": []})
+
+    prov = BarMockProvider(bars={"NVDA": [_bar(T0 - timedelta(minutes=3), 149, 155.0, 148.5, 152.0)]})
+    timers = FakeTimers()
+    notifier = Notifier(cfg, NullBackends(), timers, lambda: T0)
+    ctrl = AppController(cfg, st, prov, notifier, now_fn=lambda: T0)
+    ctrl.start_offline_catchup(T0)
+    assert notifier._latest is not None and notifier._latest["acked"] is False
+    assert notifier._esc_h is not None
+
+    # Single-card Inbox Ack on the offline alert silences the offline summary HIGH alarm
+    rec = ctrl.unacked_alerts("offline")[0]
+    assert ctrl.acknowledge_alert(rec["event_id"]) is True
+    assert notifier._latest["acked"] is True
+    assert notifier._esc_h is None
+    assert ctrl.unacked_summary() == {"total": 0, "offline": 0, "live": 0}
+
+
+def test_h6_offline_summary_ack_keeps_live_alerts_and_partial_ack_downgrades_high(tmp_path):
+    st = Store(tmp_path)
+    cfg = Config()
+    a_live_m = Alert(id="lm", operator="greater_than", condition_mode="price", value=Dc("145"),
+                     trigger="once", priority="MEDIUM", session_scope="all")
+    a_live_h = Alert(id="lh", operator="greater_than", condition_mode="price", value=Dc("155"),
+                     trigger="once", priority="HIGH", session_scope="all")
+    a_live_l = Alert(id="ll", operator="greater_than", condition_mode="price", value=Dc("155"),
+                     trigger="once", priority="LOW", session_scope="all")
+    a_off = Alert(id="offh", operator="crossing_up", condition_mode="price", value=Dc("150"),
+                  trigger="once", priority="HIGH", session_scope="all")
+    st.save_watchlist(Watchlist(symbols=[_make_stock(alerts=[a_live_m, a_live_h, a_live_l, a_off])]), cfg)
+
+    timers = FakeTimers()
+    notifier = Notifier(cfg, NullBackends(), timers, lambda: T0)
+    prov = BarMockProvider(bars={"NVDA": [_bar(T0 - timedelta(minutes=4), 148, 152.0, 147.5, 149.0)]})
+    ctrl = AppController(cfg, st, prov, notifier, now_fn=lambda: T0)
+
+    # (a) Live MEDIUM alert fires, then offline_summary (HIGH) fires; dismissing summary must NOT wipe live alert
+    ctrl.on_ticks([tick("146.00", "NVDA", T0, 144)], T0)
+    assert ctrl.unacked_summary() == {"total": 1, "offline": 0, "live": 1}
+    ctrl.start_offline_catchup(T0 + timedelta(seconds=5), since=T0 - timedelta(minutes=10))
+    assert ctrl.unacked_summary() == {"total": 2, "offline": 1, "live": 1}
+    assert notifier.acknowledge_latest() is True
+    assert ctrl.unacked_summary() == {"total": 2, "offline": 1, "live": 1}
+    ctrl.acknowledge_all_alerts("all")
+
+    # (b) HIGH live alert followed by LOW live alert -> acking HIGH card in Inbox downgrades to LOW & stops 2m alarm
+    t1 = T0 + timedelta(minutes=1)
+    ctrl.on_ticks([tick("156.00", "NVDA", t1, 144)], t1)
+    live_recs = {r["alert_id"]: r for r in ctrl.unacked_alerts("live")}
+    assert notifier._latest["priority"] == "HIGH"
+    assert notifier._esc_h is not None
+
+    assert ctrl.acknowledge_alert(live_recs["lh"]["event_id"]) is True
+    assert notifier._latest["acked"] is False
+    assert notifier._latest["priority"] == "LOW"
+    assert notifier._esc_h is None
+
+    assert ctrl.acknowledge_alert(live_recs["ll"]["event_id"]) is True
+    assert notifier._latest["acked"] is True

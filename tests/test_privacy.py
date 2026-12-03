@@ -148,3 +148,23 @@ def test_redact_masks_keys_from_finnhub_api_keys_and_registered(monkeypatch):
     assert "env_secret_key_1" not in redacted
     assert "config_secret_key_99" not in redacted
     assert "request error [REDACTED_KEY] alongside [REDACTED_KEY]" in redacted
+
+
+def test_h14_redact_masks_v2_trade_and_pnl_fields(tmp_path, monkeypatch):
+    from store import redact
+
+    monkeypatch.delenv("FINNHUB_API_KEY", raising=False)
+    monkeypatch.delenv("FINNHUB_API_KEYS", raising=False)
+    raw = (
+        "TradeInfo(buy_price=123.45, shares=10, sell_price=155.89, fees=4.77) "
+        "{'live_pnl': 324.40, 'target_pnl': 400.00, 'cost_total': 1239.27, 'cost_per_share': 123.93}"
+    )
+    redacted = redact(raw)
+    for secret in ("123.45", "10", "155.89", "4.77", "324.40", "400.00", "1239.27", "123.93"):
+        assert secret not in redacted, secret
+
+    log = _fresh_logger(tmp_path)
+    log.info("trade dump buy_price=222.22 sell_price=333.33 fees=5.55")
+    text = _flush_and_read(tmp_path)
+    for secret in ("222.22", "333.33", "5.55"):
+        assert secret not in text, secret

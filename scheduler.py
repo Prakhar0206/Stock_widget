@@ -139,8 +139,8 @@ class Scheduler(threading.Thread):
         try:
             setattr(self.provider, "current_session", session.value)
             ticks = self.provider.fetch_quotes(symbols)
+            ticks_now = self.now_fn()
             self._emit_invalid_keys(now)
-            self.out.put(("ticks", ticks, self.now_fn()))
             self.backoff.reset()
         except RateLimited as exc:
             self._emit_invalid_keys(now)
@@ -181,4 +181,5 @@ class Scheduler(threading.Thread):
                     self.out.put(("status", st, self.now_fn()))
             except Exception as exc:
                 log.info("market status unavailable: %s", type(exc).__name__)
+        self.out.put(("ticks", ticks, ticks_now))
         return _calc_nominal()

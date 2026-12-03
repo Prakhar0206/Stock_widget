@@ -42,12 +42,19 @@ MIN_GAP_S = 0.1                      # requests at least 100 ms apart
 RATE_LIMIT_QUARANTINE_S = 60.0       # initial 429 cooldown (60s -> 120s -> 240s)
 RATE_LIMIT_BACKOFFS_S = (60.0, 120.0, 240.0)
 REJECTED_RETRY_S = 900.0             # a 401/403 key is probed again after 15 minutes
+YAHOO_REGULAR_TTL_S = 900.0
+YAHOO_EXT_TTL_S = 45.0
+YAHOO_CLOSED_TTL_S = 300.0
+YAHOO_ERROR_TTL_S = 120.0
 TOKEN_HEADER = "X-Finnhub-Token"
 _KEY_SPLIT = re.compile(r"[,;\s]+")
 
 
 def _dec(v) -> Optional[Decimal]:
-    return None if v is None else Decimal(str(v))
+    if isinstance(v, bool) or v is None:
+        return None
+    d = v if isinstance(v, Decimal) else Decimal(str(v))
+    return d if d.is_finite() else None
 
 
 def _pos_dec(v) -> Optional[Decimal]:
@@ -146,7 +153,10 @@ class FinnhubProvider(QuoteProvider):
         self._offline: bool = False             # True when internet check or all-symbol network fails
         self._last_reject_code = 401
         self._notices: deque = deque(maxlen=20)
+        self._yahoo_lock = threading.RLock()
         self._ext_regular_cache: dict[str, tuple[float, dict]] = {}
+        self._ext_session_cache: dict[tuple[str, str], tuple[float, dict]] = {}
+        self._yahoo_err_until: dict[str, float] = {}
 
     def __repr__(self) -> str:                  # never include a key
         return f"<FinnhubProvider keys={len(self._keys)}>"
@@ -541,7 +551,7 @@ class FinnhubProvider(QuoteProvider):
             hi, lo = _dec(d.get("h")) or None, _dec(d.get("l")) or None
         except (ArithmeticError, ValueError, TypeError):
             raise MalformedResponse("bad number")
-        if not price.is_finite() or price < 0:                 # 0 is allowed: it means "unknown symbol / no data"
+        if price is None or not price.is_finite() or price < 0: # 0 is allowed: it means "unknown symbol / no data"
             raise MalformedResponse("bad price")               # and the PriceFilter downstream ignores it
         t = d.get("t")
         ptime = None
@@ -550,7 +560,8 @@ class FinnhubProvider(QuoteProvider):
                 ptime = datetime.fromtimestamp(int(t), timezone.utc)
             except (OverflowError, OSError, ValueError):
                 ptime = None
-        return PriceTick(sym, price, pc if pc else None, chg, pct, hi, lo, ptime, self._now(), "finnhub")
+        return PriceTick(sym, price, pc if (pc is not None and pc > 0) else None,
+                         chg, pct, hi, lo, ptime, self._now(), "finnhub")
 
     def _fetch_yahoo_extended(self, sym: str) -> Optional[dict]:
         """Fetch pre/regular/after-hours prices for `sym` from Yahoo v8 chart endpoint
@@ -560,7 +571,8 @@ class FinnhubProvider(QuoteProvider):
         url = f"https://query1.finance.yahoo.com/v8/finance/chart/{quote(sym, safe='')}"
         params = {"interval": "1m", "range": "1d", "includePrePost": "true"}
         try:
-            r = self._yahoo_s.get(url, params=params, timeout=3.0)
+            with self._yahoo_lock:
+                r = self._yahoo_s.get(url, params=params, timeout=3.0)
             if r.status_code != 200:
                 return None
             data = json.loads(r.text, parse_float=Decimal)
@@ -658,19 +670,38 @@ class FinnhubProvider(QuoteProvider):
         """Overlay extended-hours prices onto `tick` without failing the Finnhub batch."""
         sess = self.current_session
         is_regular = sess in ("REGULAR", "OPEN")
+        sess_key = str(sess or "CLOSED")
+        ttl = YAHOO_REGULAR_TTL_S if is_regular else (
+            YAHOO_EXT_TTL_S if sess in ("PRE", "AFTER") else YAHOO_CLOSED_TTL_S
+        )
+        now_m = self._clock()
         ext = None
-        if is_regular:
-            cached = self._ext_regular_cache.get(sym)
-            if cached is not None and (self._clock() - cached[0]) < 900.0:
+        with self._yahoo_lock:
+            if now_m < self._yahoo_err_until.get(sym, 0.0):
+                return tick
+            if is_regular:
+                cached = self._ext_regular_cache.get(sym)
+            else:
+                cached = self._ext_session_cache.get((sym, sess_key))
+            if cached is not None and (now_m - cached[0]) < ttl:
                 ext = cached[1]
         if ext is None:
             try:
                 ext = self._fetch_yahoo_extended(sym)
             except Exception as exc:
                 log.debug("yahoo extended parse failed for %s: %s", sym, type(exc).__name__)
+                with self._yahoo_lock:
+                    self._yahoo_err_until[sym] = self._clock() + YAHOO_ERROR_TTL_S
                 return tick
-            if ext and is_regular:
-                self._ext_regular_cache[sym] = (self._clock(), ext)
+            with self._yahoo_lock:
+                if ext:
+                    self._yahoo_err_until.pop(sym, None)
+                    if is_regular:
+                        self._ext_regular_cache[sym] = (self._clock(), ext)
+                    else:
+                        self._ext_session_cache[(sym, sess_key)] = (self._clock(), ext)
+                else:
+                    self._yahoo_err_until[sym] = self._clock() + YAHOO_ERROR_TTL_S
         if not ext:
             return tick
 
@@ -739,7 +770,6 @@ class FinnhubProvider(QuoteProvider):
             until = until.replace(tzinfo=timezone.utc)
         if until <= since:
             return {}
-        rng = "1d" if (until - since).total_seconds() <= 20 * 3600 else "5d"
         out: dict[str, list[OHLCBar]] = {}
         attempted = 0
         errors = 0
@@ -749,7 +779,7 @@ class FinnhubProvider(QuoteProvider):
                 continue
             attempted += 1
             try:
-                bars = self._fetch_yahoo_1m_bars(sym, since, until, rng)
+                bars = self._fetch_yahoo_1m_bars(sym, since, until)
             except NetworkFailure as exc:
                 errors += 1
                 log.debug("yahoo 1m bars fetch failed for %s: %s", sym, exc)
@@ -760,11 +790,15 @@ class FinnhubProvider(QuoteProvider):
             raise NetworkFailure("offline catch-up failed")
         return out
 
-    def _fetch_yahoo_1m_bars(self, sym: str, since: datetime, until: datetime, rng: str) -> list[OHLCBar]:
+    def _fetch_yahoo_1m_bars(self, sym: str, since: datetime, until: datetime,
+                             rng: Optional[str] = None) -> list[OHLCBar]:
         url = f"https://query1.finance.yahoo.com/v8/finance/chart/{quote(sym, safe='')}"
-        params = {"interval": "1m", "range": rng, "includePrePost": "true"}
+        p1 = max(0, int(since.timestamp()) - 60)
+        p2 = int(until.timestamp()) + 60
+        params = {"interval": "1m", "period1": p1, "period2": p2, "includePrePost": "true"}
         try:
-            r = self._yahoo_s.get(url, params=params, timeout=5.0)
+            with self._yahoo_lock:
+                r = self._yahoo_s.get(url, params=params, timeout=5.0)
         except Exception as exc:
             raise NetworkFailure(type(exc).__name__) from exc
         if r.status_code != 200:
@@ -787,7 +821,12 @@ class FinnhubProvider(QuoteProvider):
         highs = q0.get("high") or []
         lows = q0.get("low") or []
         closes = q0.get("close") or []
-        prev_close = _pos_dec(meta.get("chartPreviousClose")) or _pos_dec(meta.get("previousClose"))
+        same_et_day = since.astimezone(ET).date() == until.astimezone(ET).date()
+        prev_close = (
+            _pos_dec(meta.get("previousClose"))
+            or _pos_dec(meta.get("regularMarketPreviousClose"))
+            or (_pos_dec(meta.get("chartPreviousClose")) if same_et_day else None)
+        )
 
         by_ts: dict[datetime, OHLCBar] = {}
         for idx, ts_raw in enumerate(timestamps):

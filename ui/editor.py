@@ -940,20 +940,18 @@ class AlertDialog(tk.Toplevel):
             ChoiceDialog(
                 self,
                 f"Current price is ${q2(live):.2f} and this alert is already met. What should happen?",
-                lambda c: self._finish(sym, alert, c),
+                lambda c: self._on_choice(sym, alert, c),
             )
         else:
             self._finish(sym, alert, None)
 
+    def _on_choice(self, sym: str, alert: Alert, choice: Optional[str]) -> None:
+        if choice not in ("fire_now", "wait_cross"):
+            return
+        self._finish(sym, alert, choice)
+
     def _finish(self, sym: str, alert: Alert, choice: Optional[str]) -> None:
         if not self.winfo_exists():
-            return
-        stock = self._cur_stock()
-        tick = self._cur_tick()
-        live = tick.price if (tick and tick.price > 0) else None
-        pc = tick.prev_close if tick else None
-        if (choice is None and alert.enabled and live is not None
-                and self.ctrl.engine.would_fire_now(stock, alert, live, pc)):
             return
         self.destroy()
         self.on_done(sym, alert, choice)
