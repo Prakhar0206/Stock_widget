@@ -482,3 +482,271 @@ def test_h12_alert_dialog_choice_cancel_never_saves_after_price_move(app):
     assert dlg.winfo_exists()
     assert saved == []
     dlg.destroy()
+
+
+def test_h15_render_50_times_constant_tcl_commands(app):
+    from app_core import ProblemIconView
+
+    root, ctrl, view, layer, st, quits = app
+    ctrl.extra_problems = [
+        ProblemIconView("custom1", "⚠", "amber", "1", "Extra 1"),
+        ProblemIconView("custom2", "⚠", "amber", "2", "Extra 2"),
+        ProblemIconView("custom3", "⚠", "amber", "3", "Extra 3"),
+        ProblemIconView("custom4", "⚠", "amber", "4", "Extra 4"),
+    ]
+    ctrl.notifier.muted = True
+    view.render()
+    baseline = len(view.canvas._tclCommands)
+    for idx in range(50):
+        ctrl.on_ticks([tick(f"{207.50 + idx * 0.01:.2f}", "AAPL", T0, 200)], T0)
+        view.render()
+    assert len(view.canvas._tclCommands) == baseline
+
+    # Static tags still resolve live tooltips and bindings
+    for tag in (
+        "status_sun_moon",
+        "status_heartbeat",
+        "status_clocks",
+        "status_problem_0",
+        "status_problem_overflow",
+        "status_muted",
+        "status_inbox_badge",
+        "status_mini_tracker",
+        "status_settings_gear",
+    ):
+        assert view.canvas.tag_bind(tag, "<Enter>")
+        assert view.canvas.tag_bind(tag, "<Leave>")
+        assert tag in view.tooltips
+
+
+def test_h16_inbox_inplace_tick_refresh_listeners_and_rearm_false(app):
+    from datetime import timedelta
+
+    root, ctrl, view, layer, st, quits = app
+    a1 = Alert(id="a1", operator="greater_than", value=Dc("210"), trigger="once", priority="MEDIUM")
+    a2 = Alert(id="a2", operator="greater_than", value=Dc("211"), trigger="once", priority="MEDIUM")
+    a3 = Alert(id="a3", operator="greater_than", value=Dc("212"), trigger="once", priority="MEDIUM")
+    a4 = Alert(id="a4", operator="greater_than", value=Dc("213"), trigger="once", priority="MEDIUM")
+    a5 = Alert(id="a5", operator="greater_than", value=Dc("214"), trigger="once", priority="MEDIUM")
+    for al_obj in (a1, a2, a3, a4, a5):
+        ctrl.save_alert("AAPL", al_obj, choice="wait_cross")
+
+    t1 = T0 + timedelta(seconds=5)
+    ctrl.on_ticks([tick("215.00", "AAPL", t1, 200)], t1)
+    expected_total = ctrl.unacked_summary()["total"]
+    assert expected_total >= 5
+
+    view.open_alert_inbox()
+    root.update()
+    dlg = view.inbox_dlg
+    assert dlg is not None and len(dlg.cards) == expected_total
+
+    # Scroll down so yview()[0] > 0
+    dlg.canvas.yview_moveto(0.4)
+    dlg.update_idletasks()
+    y_before = dlg.canvas.yview()
+    assert y_before[0] > 0.0
+    ids_before = [(id(c["frame"]), id(c["price_lbl"])) for c in dlg.cards]
+
+    # Live tick updates "Now $..." in-place without rebuilding widgets or resetting scroll
+    t2 = T0 + timedelta(seconds=10)
+    ctrl.on_ticks([tick("218.75", "AAPL", t2, 200)], t2)
+    root.update()
+    assert [(id(c["frame"]), id(c["price_lbl"])) for c in dlg.cards] == ids_before
+    assert dlg.canvas.yview() == y_before
+    assert all("Now $218.75" in c["price_lbl"].cget("text") for c in dlg.cards)
+
+    # _notify_inbox_listeners() fires on save_alert, toggle_alert, delete_alert, update_stock, remove_stock
+    inbox_hits = []
+    ctrl.add_inbox_listener(lambda: inbox_hits.append(1))
+    ctrl.save_alert("AAPL", Alert(id="a6", operator="less_than", value=Dc("190"), trigger="once"))
+    ctrl.toggle_alert("AAPL", "a1", False)
+    ctrl.delete_alert("AAPL", "a6")
+    stk = ctrl.stock("AAPL")
+    ctrl.update_stock(stk)
+    assert len(inbox_hits) == 4
+
+    # rearm_alert returning False still refreshes the card
+    ctrl.toggle_alert("AAPL", "a2", True)  # re-armed behind the dialog's back -> rearm_alert returns False
+    assert len(inbox_hits) == 5
+    root.update()
+    # Force a stale rearm invocation on a non-DONE alert
+    orig_rearm = ctrl.rearm_alert
+    rearm_calls = []
+    ctrl.rearm_alert = lambda sym, aid: (rearm_calls.append((sym, aid)), False)[1]
+    try:
+        dlg._rearm("AAPL", "a2")
+    finally:
+        ctrl.rearm_alert = orig_rearm
+    assert rearm_calls == [("AAPL", "a2")]
+    # After refresh, card a2 no longer offers Re-arm because alert is already Active
+    refreshed_a2 = next(c for c in dlg.cards if c["rec"]["alert_id"] == "a2")
+    assert "rearm" not in refreshed_a2["buttons"]
+
+    ctrl.remove_stock("TTWO")
+    assert len(inbox_hits) == 6
+    dlg.destroy()
+
+
+def test_m16_edit_panel_refreshes_stock_editor_alerts_only_when_changed(app):
+    from datetime import timedelta
+
+    root, ctrl, view, layer, st, quits = app
+    ctrl.save_alert(
+        "AAPL",
+        Alert(id="m16-1", operator="greater_than", value=Dc("215"), trigger="once", priority="MEDIUM"),
+        choice="wait_cross",
+    )
+    ed = open_editor(view, "AAPL")
+    alert_children_before = [id(w) for w in ed.f_alerts.winfo_children()]
+
+    # Price tick that does not fire alert -> price line updates, alert rows are NOT rebuilt
+    t1 = T0 + timedelta(seconds=5)
+    ctrl.on_ticks([tick("210.00", "AAPL", t1, 200)], t1)
+    view.panel.refresh()
+    assert [id(w) for w in ed.f_alerts.winfo_children()] == alert_children_before
+    assert "210.00" in ed.lbl_live.cget("text")
+
+    # Price tick that fires alert (ARMED -> DONE) -> alert rows ARE rebuilt with [Triggered]
+    t2 = T0 + timedelta(seconds=10)
+    ctrl.on_ticks([tick("220.00", "AAPL", t2, 200)], t2)
+    view.panel.refresh()
+    assert [id(w) for w in ed.f_alerts.winfo_children()] != alert_children_before
+    row_labels = [
+        ch.cget("text")
+        for row in ed.f_alerts.winfo_children()
+        if isinstance(row, tk.Frame)
+        for ch in row.winfo_children()
+        if isinstance(ch, tk.Label)
+    ]
+    assert "[Triggered]" in row_labels
+    view.exit_edit(force=True)
+
+
+def test_m17_editor_int_bounds_show_less_subview_restore_and_open_alert_editor(app):
+    root, ctrl, view, layer, st, quits = app
+    ctrl.save_alert(
+        "AAPL",
+        Alert(id="m17-a1", operator="greater_than", value=Dc("230"), trigger="once", priority="LOW"),
+        choice="wait_cross",
+    )
+    dlg = AlertDialog(root, ctrl, "AAPL", None, lambda *_a: None)
+    try:
+        # 1. Extreme exponent and fractional Window/Cooldown rejected immediately without hang/truncation
+        dlg.v_op.set("Moving Up %")
+        dlg._on_op_changed()
+        for bad_win in ("1e99999999", "2.5", "0", "1441"):
+            dlg.v_window.set(bad_win)
+            dlg._save()
+            assert dlg.winfo_exists() and dlg.err.cget("text")
+
+        dlg.v_window.set("5")
+        dlg.v_op.set("Greater Than")
+        dlg._on_op_changed()
+        dlg.v_val.set("240")
+        dlg.v_trigger.set("Every time")
+        dlg._refresh_layout()
+        for bad_cd in ("1e99999999", "2.5", "0", "10081"):
+            dlg.v_cd.set(bad_cd)
+            dlg._save()
+            assert dlg.winfo_exists() and dlg.err.cget("text")
+
+        # 2. Show less resets hidden operator AND calls _on_op_changed()
+        dlg._show_more = True
+        dlg._rebuild_op_menu()
+        dlg.v_op.set("Moving Up %")
+        dlg._on_op_changed()
+        assert str(dlg.m_cmode.cget("state")) == "disabled"
+        dlg._toggle_more_ops()  # Show less
+        assert dlg._op_key() == "crossing"
+        assert str(dlg.m_cmode.cget("state")) == "normal"
+        assert "Crossing" in dlg.lbl_msg_sum.cget("text")
+
+        # 3. Sub-view Cancel / < Back restores v_name, v_prio, and v_notif_*
+        dlg.v_name.set("OrigName")
+        dlg._open_msg_subview()
+        dlg.v_name.set("EditedTempName")
+        dlg._cancel_msg_subview()
+        assert dlg.v_name.get() == "OrigName"
+
+        dlg.v_prio.set("LOW (Toast + chime)")
+        dlg._on_prio_changed()
+        orig_popup = dlg.v_notif_popup.get()
+        orig_tone = dlg.v_notif_tone.get()
+        dlg.v_prio.set("CUSTOM...")
+        dlg._on_prio_changed()
+        dlg.v_notif_popup.set(not orig_popup)
+        dlg.v_notif_tone.set("alarm")
+        dlg._cancel_notif_subview()
+        assert dlg.v_prio.get() == "LOW (Toast + chime)"
+        assert dlg.v_notif_popup.get() == orig_popup
+        assert dlg.v_notif_tone.get() == orig_tone
+    finally:
+        if dlg.winfo_exists():
+            dlg.destroy()
+
+    # 4. open_alert_editor(symbol, alert_id) opens Edit Mode + StockEditor + non-blocking AlertDialog
+    view.open_alert_editor("AAPL", "m17-a1")
+    root.update_idletasks()
+    assert view.editing and view.panel.open_symbol == "AAPL"
+    assert view.panel.editor is not None
+    adlg = view.panel.editor._alert_dlg
+    assert isinstance(adlg, AlertDialog) and adlg.winfo_exists()
+    assert adlg.existing is not None and adlg.existing.id == "m17-a1"
+    view.exit_edit(force=True)
+
+
+def test_m18_m19_unsaved_confirm_restart_tooltip_and_independent_inbox(app, monkeypatch):
+    from tkinter import messagebox
+
+    root, ctrl, view, layer, st, quits = app
+    restarts = []
+    view.request_restart = lambda: restarts.append(1)
+
+    # M19: AlertInboxDialog is NOT in _EDIT_DIALOG_TYPES so exit_edit() keeps independent Inbox alive
+    view.open_alert_inbox()
+    root.update()
+    assert view.inbox_dlg is not None and view.inbox_dlg.winfo_exists()
+    view.enter_edit()
+    view.exit_edit()
+    assert view.inbox_dlg is not None and view.inbox_dlg.winfo_exists()
+    view.inbox_dlg.destroy()
+    view.inbox_dlg = None
+
+    # M18: btn_restart floating tooltip does not overwrite lbl_head
+    ed = open_editor(view, "AAPL")
+    orig_head = view.panel.lbl_head.cget("text")
+    view.panel._show_restart_tip()
+    root.update_idletasks()
+    assert view.panel.lbl_head.cget("text") == orig_head
+    assert view.panel._restart_tip_win is not None and view.panel._restart_tip_lbl.cget("text") == "Restart widget"
+    view.panel._hide_restart_tip()
+
+    # M18: unsaved StockEditor edits prompt before discarding on Exit edit mode, <Escape>, and btn_restart
+    ed.v_nick.set("Unsaved Apple")
+    assert view._has_unsaved_editor_changes() is True
+
+    prompts = []
+    monkeypatch.setattr(messagebox, "askyesno", lambda title, msg, **kw: (prompts.append((title, msg)), False)[1])
+    view.exit_edit()
+    assert view.editing is True and ed.v_nick.get() == "Unsaved Apple"
+    ev = tk.Event()
+    ev.widget = root
+    view._escape(ev)
+    assert view.editing is True
+    view.panel.btn_restart.invoke()
+    assert restarts == []
+    assert len(prompts) == 3
+
+    monkeypatch.setattr(messagebox, "askyesno", lambda title, msg, **kw: (prompts.append((title, msg)), True)[1])
+    view.panel.btn_restart.invoke()
+    assert restarts == [1]
+    view.exit_edit()
+    assert view.editing is False
+
+    # force=True never prompts
+    ed2 = open_editor(view, "AAPL")
+    ed2.v_nick.set("Unsaved Again")
+    calls_before = len(prompts)
+    view.exit_edit(force=True)
+    assert view.editing is False and len(prompts) == calls_before

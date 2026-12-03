@@ -252,3 +252,161 @@ def test_privacy_hide_and_restore_preserves_window_state(dl, monkeypatch):
     layer.set_interactive(True)
     assert layer.hidden is False
     assert layer.interactive is True
+
+
+def test_h17_poll_resets_stuck_peek_when_alt_up_or_interactive(dl, monkeypatch):
+    layer, _ = make(dl)
+    monkeypatch.setattr(dl, "SetWindowPos", lambda *a: None)
+    monkeypatch.setattr(dl, "find_desktop_window", lambda: 0)
+    monkeypatch.setattr(layer, "_apply_window_styles", lambda: None)
+
+    # Simulate Alt+W peek active, then W key-up dropped by UIPI; once Alt is released,
+    # poll() must clear both peek_key_down and _swallowing so plain Alt never re-triggers peek.
+    layer.hotkeys.peek_key_down = True
+    layer.hotkeys._swallowing = True
+    monkeypatch.setattr(dl, "key_down", lambda vk: vk == dl.VK_MENU)
+    layer.poll()
+    assert layer.peeking is True
+
+    monkeypatch.setattr(dl, "key_down", lambda vk: False)
+    layer.poll()
+    assert layer.peeking is False
+    assert layer.hotkeys.peek_key_down is False
+    assert layer.hotkeys._swallowing is False
+
+    # Pressing plain Alt afterwards must not re-enter peek.
+    monkeypatch.setattr(dl, "key_down", lambda vk: vk == dl.VK_MENU)
+    layer.poll()
+    assert layer.peeking is False
+
+    # While interactive, poll() also resets peek_key_down and _swallowing even if Alt is held.
+    layer.interactive = True
+    layer.hotkeys.peek_key_down = True
+    layer.hotkeys._swallowing = True
+    layer.poll()
+    assert layer.hotkeys.peek_key_down is False
+    assert layer.hotkeys._swallowing is False
+
+
+def test_h18_zorder_skips_invisible_and_cloaked_windows(dl, monkeypatch):
+    layer, _ = make(dl)
+    desk = 999
+    # z-order above desk: 100 (invisible, topmost) -> 101 (visible, DWM-cloaked, topmost) -> 102 (visible normal)
+    prev_map = {desk: 100, 100: 101, 101: 102, 102: 0}
+    visible_set = {101, 102, layer.hwnd}
+    cloaked_set = {101}
+    topmost_set = {100, 101}
+
+    monkeypatch.setattr(dl, "find_desktop_window", lambda: desk)
+    monkeypatch.setattr(dl, "GetWindow", lambda h, cmd: prev_map.get(h, 0) if cmd == dl.GW_HWNDPREV else 0)
+    monkeypatch.setattr(dl, "IsWindowVisible", lambda h: h in visible_set)
+    monkeypatch.setattr(dl, "is_topmost", lambda h: h in topmost_set)
+
+    def fake_dwm_attr(hwnd, attr, pv, cb):
+        assert attr == dl.DWMWA_CLOAKED == 14
+        if hwnd in cloaked_set:
+            ctypes.cast(pv, ctypes.POINTER(dl.wintypes.DWORD))[0] = 2
+        return 0
+
+    monkeypatch.setattr(dl, "DwmGetWindowAttribute", fake_dwm_attr)
+    assert layer._zorder_target() == 102
+    assert layer._zorder_ok(desk) is False
+
+    # Once widget sits above the invisible/cloaked windows, both _zorder_target and _zorder_ok agree.
+    prev_map[101] = layer.hwnd
+    prev_map[layer.hwnd] = 102
+    assert layer._zorder_target() is None
+    assert layer._zorder_ok(desk) is True
+
+    # Bounded loop terminates even on a cycle of invisible windows, and missing dwmapi is safe.
+    prev_map[desk] = 200
+    prev_map[200] = 200
+    monkeypatch.setattr(dl, "DwmGetWindowAttribute", None)
+    assert layer._zorder_target() == dl.HWND_TOP
+    assert layer._zorder_ok(desk) is False
+
+
+def test_h19_set_dpi_aware_typed_wrappers_and_fallbacks(dl, monkeypatch):
+    class Fn:
+        def __init__(self, impl):
+            self.impl = impl
+            self.restype = None
+            self.argtypes = None
+            self.calls = []
+
+        def __call__(self, *args):
+            self.calls.append(args)
+            return self.impl(*args)
+
+    # 1. Per-monitor v2 via SetProcessDpiAwarenessContext succeeds
+    u32 = mock.MagicMock()
+    u32.SetProcessDpiAwarenessContext = Fn(lambda ctx: 1)
+    u32.SetProcessDPIAware = Fn(lambda: 1)
+    shcore = mock.MagicMock()
+    shcore.SetProcessDpiAwareness = Fn(lambda lvl: 0)
+    monkeypatch.setattr(dl, "user32", u32)
+    monkeypatch.setattr(ctypes, "WinDLL", lambda name, **kw: shcore if name == "shcore" else mock.MagicMock())
+
+    dl.set_dpi_aware()
+    assert u32.SetProcessDpiAwarenessContext.restype == dl.wintypes.BOOL
+    assert tuple(u32.SetProcessDpiAwarenessContext.argtypes) == (ctypes.c_void_p,)
+    assert len(u32.SetProcessDpiAwarenessContext.calls) == 1
+    assert u32.SetProcessDpiAwarenessContext.calls[0][0].value == ctypes.c_void_p(-4).value
+    assert shcore.SetProcessDpiAwareness.calls == []
+    assert u32.SetProcessDPIAware.calls == []
+
+    # 2. Context API fails -> typed shcore.SetProcessDpiAwareness(2) succeeds
+    u32.SetProcessDpiAwarenessContext = Fn(lambda ctx: 0)
+    shcore.SetProcessDpiAwareness = Fn(lambda lvl: 0)
+    dl.set_dpi_aware()
+    assert shcore.SetProcessDpiAwareness.restype == ctypes.c_long
+    assert tuple(shcore.SetProcessDpiAwareness.argtypes) == (ctypes.c_int,)
+    assert shcore.SetProcessDpiAwareness.calls == [(2,)]
+    assert u32.SetProcessDPIAware.calls == []
+
+    # 3. Both context and shcore fail -> typed user32.SetProcessDPIAware() fallback
+    def fail_shcore(_lvl):
+        raise OSError("missing")
+
+    shcore.SetProcessDpiAwareness = Fn(fail_shcore)
+    dl.set_dpi_aware()
+    assert u32.SetProcessDPIAware.restype == dl.wintypes.BOOL
+    assert tuple(u32.SetProcessDPIAware.argtypes) == ()
+    assert u32.SetProcessDPIAware.calls == [()]
+
+
+def test_h20_hotkey_listener_peekmessage_before_ready_and_hook_failure(dl, monkeypatch, caplog):
+    events = []
+    monkeypatch.setattr(dl, "GetCurrentThreadId", lambda: 4242)
+    monkeypatch.setattr(dl, "GetModuleHandleW", lambda name: 7)
+    monkeypatch.setattr(
+        dl,
+        "PeekMessageW",
+        lambda msg, hwnd, mn, mx, flags: events.append(("peek", flags, listener._ready.is_set())) or 0,
+    )
+    monkeypatch.setattr(dl, "SetWindowsHookExW", lambda *a: events.append(("hook",)) or 0)
+    monkeypatch.setattr(dl, "GetMessageW", lambda *a: events.append(("getmsg",)) or 0)
+    monkeypatch.setattr(dl, "UnhookWindowsHookEx", lambda h: events.append(("unhook", h)) or 1)
+
+    listener = dl.HotkeyListener()
+    with caplog.at_level("WARNING", logger="saw.desktop_layer"):
+        listener.run()
+
+    assert listener._thread_id == 4242
+    assert listener._ready.is_set()
+    assert ("peek", dl.PM_NOREMOVE, False) in events
+    assert ("getmsg",) not in events
+    assert any("SetWindowsHookExW" in rec.message for rec in caplog.records)
+
+    # When hook succeeds, GetMessageW runs and UnhookWindowsHookEx cleans up on exit.
+    events.clear()
+    listener2 = dl.HotkeyListener()
+    monkeypatch.setattr(
+        dl,
+        "PeekMessageW",
+        lambda msg, hwnd, mn, mx, flags: events.append(("peek", flags, listener2._ready.is_set())) or 0,
+    )
+    monkeypatch.setattr(dl, "SetWindowsHookExW", lambda *a: events.append(("hook",)) or 999)
+    listener2.run()
+    assert listener2._ready.is_set()
+    assert events == [("peek", dl.PM_NOREMOVE, False), ("hook",), ("getmsg",), ("unhook", 999)]

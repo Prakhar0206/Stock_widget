@@ -88,6 +88,15 @@ def new_alert_id(symbol: str) -> str:
     return f"{symbol.lower()}-{uuid.uuid4().hex[:6]}"
 
 
+def _parse_int_range(text: str, what: str, lo: int, hi: int) -> int:
+    d = parse_dec(text, what)
+    if not d.is_finite() or d < lo or d > hi:
+        raise ValidationError(f"{what}: enter a whole number from {lo} to {hi}.")
+    if d != d.to_integral_value():
+        raise ValidationError(f"{what}: enter a whole number (no decimals).")
+    return int(d)
+
+
 def alert_summary(a: Alert, stock: StockConfig, prev_close: Optional[Decimal] = None) -> str:
     op_lbl = OPERATOR_LABELS.get(a.operator, a.operator)
     _, _, tgt_txt, base_lbl = resolve_alert_targets(stock, a, prev_close)
@@ -265,6 +274,9 @@ class AlertDialog(tk.Toplevel):
         if init_prio not in PRIORITIES:
             init_prio = "MEDIUM"
         self.v_prio = tk.StringVar(value=_PRIO_CHOICES[init_prio])
+        self._last_prio_choice: str = self.v_prio.get()
+        self._msg_snapshot: Optional[str] = None
+        self._notif_snapshot: Optional[dict] = None
         init_label = a.label if (a and a.label in LABELS) else DEFAULT_LABEL_BY_CATEGORY.get(stock.category, "WATCH")
         self.v_label = tk.StringVar(value=init_label)
         self.v_on = tk.BooleanVar(value=a.enabled if a else True)
@@ -514,7 +526,7 @@ class AlertDialog(tk.Toplevel):
         f = self.f_msg
         bar = tk.Frame(f, bg=BG)
         bar.pack(fill="x", pady=(0, 10))
-        b_back = button(bar, "< Edit message", lambda: self._show_view(self.f_main), bg=BG)
+        b_back = button(bar, "< Edit message", self._cancel_msg_subview, bg=BG)
         b_back.config(font=("Segoe UI", 10, "bold"), padx=2)
         b_back.pack(side="left")
 
@@ -547,13 +559,13 @@ class AlertDialog(tk.Toplevel):
         foot = tk.Frame(f, bg=BG)
         foot.pack(fill="x", pady=(4, 0))
         button(foot, "Apply", self._apply_msg_subview, bg=ACCENT).pack(side="right", padx=(6, 0))
-        button(foot, "Cancel", lambda: self._show_view(self.f_main)).pack(side="right")
+        button(foot, "Cancel", self._cancel_msg_subview).pack(side="right")
 
     def _build_notif_subview(self) -> None:
         f = self.f_notif
         bar = tk.Frame(f, bg=BG)
         bar.pack(fill="x", pady=(0, 10))
-        b_back = button(bar, "< Notifications", lambda: self._show_view(self.f_main), bg=BG)
+        b_back = button(bar, "< Notifications", self._cancel_notif_subview, bg=BG)
         b_back.config(font=("Segoe UI", 10, "bold"), padx=2)
         b_back.pack(side="left")
 
@@ -574,13 +586,14 @@ class AlertDialog(tk.Toplevel):
         foot = tk.Frame(f, bg=BG)
         foot.pack(fill="x", pady=(10, 0))
         button(foot, "Apply", self._apply_notif_subview, bg=ACCENT).pack(side="right", padx=(6, 0))
-        button(foot, "Cancel", lambda: self._show_view(self.f_main)).pack(side="right")
+        button(foot, "Cancel", self._cancel_notif_subview).pack(side="right")
 
     # ---- interactive updates ---------------------------------------------------------------
-    def _rebuild_op_menu(self) -> None:
+    def _rebuild_op_menu(self) -> bool:
         ops = ALERT_OPERATORS if self._show_more else PRIMARY_OPERATORS
         cur_k = self._op_key()
-        if cur_k not in ops:
+        op_reset = cur_k not in ops
+        if op_reset:
             cur_k = ops[0]
             self.v_op.set(OPERATOR_LABELS[cur_k])
         m = self.m_op["menu"]
@@ -589,11 +602,14 @@ class AlertDialog(tk.Toplevel):
             lbl = OPERATOR_LABELS[k]
             m.add_command(label=lbl, command=lambda v=lbl: (self.v_op.set(v), self._on_op_changed()))
         self.btn_more.config(text="Show less ▴" if self._show_more else "Show more ▾")
+        return op_reset
 
     def _toggle_more_ops(self) -> None:
         self._show_more = not self._show_more
-        self._rebuild_op_menu()
-        self._refresh_layout()
+        if self._rebuild_op_menu():
+            self._on_op_changed()
+        else:
+            self._refresh_layout()
 
     def _on_symbol_changed(self, *_):
         if self.existing is None:
@@ -665,8 +681,9 @@ class AlertDialog(tk.Toplevel):
     def _on_prio_changed(self, *_):
         k = self._prio_key()
         if k == "CUSTOM":
-            self._open_notif_subview()
+            self._open_notif_subview(prev_prio=self._last_prio_choice)
             return
+        self._last_prio_choice = self.v_prio.get()
         spec = resolve_notification_spec(k)
         self.v_notif_popup.set(spec.popup)
         self.v_notif_toast.set(spec.toast)
@@ -677,6 +694,7 @@ class AlertDialog(tk.Toplevel):
         self._refresh_layout()
 
     def _open_msg_subview(self) -> None:
+        self._msg_snapshot = self.v_name.get()
         self.txt_msg.delete("1.0", "end")
         self.txt_msg.insert("1.0", self.v_msg_text or self._preview_default_message())
         self._show_view(self.f_msg)
@@ -687,9 +705,16 @@ class AlertDialog(tk.Toplevel):
         self.txt_msg.focus_set()
 
     def _apply_msg_subview(self) -> None:
+        self._msg_snapshot = None
         self.v_msg_text = self.txt_msg.get("1.0", "end-1c").strip()
         self._msg_dirty = bool(self.v_msg_text)
         self._refresh_layout()
+        self._show_view(self.f_main)
+
+    def _cancel_msg_subview(self) -> None:
+        if self._msg_snapshot is not None:
+            self.v_name.set(self._msg_snapshot)
+            self._msg_snapshot = None
         self._show_view(self.f_main)
 
     def _sync_notif_subview(self) -> None:
@@ -697,12 +722,38 @@ class AlertDialog(tk.Toplevel):
         self.m_tone.config(state=st)
         self.m_dur.config(state=st)
 
-    def _open_notif_subview(self) -> None:
+    def _open_notif_subview(self, prev_prio: Optional[str] = None) -> None:
+        self._notif_snapshot = {
+            "prio": prev_prio if prev_prio is not None else self.v_prio.get(),
+            "popup": bool(self.v_notif_popup.get()),
+            "toast": bool(self.v_notif_toast.get()),
+            "sound_on": bool(self.v_notif_sound_on.get()),
+            "tone": self.v_notif_tone.get(),
+            "dur": self.v_notif_dur.get(),
+            "repeat": bool(self.v_notif_repeat.get()),
+        }
         self._sync_notif_subview()
         self._show_view(self.f_notif)
 
     def _apply_notif_subview(self) -> None:
+        self._notif_snapshot = None
         self.v_prio.set(_PRIO_CHOICES["CUSTOM"])
+        self._last_prio_choice = self.v_prio.get()
+        self._refresh_layout()
+        self._show_view(self.f_main)
+
+    def _cancel_notif_subview(self) -> None:
+        snap = self._notif_snapshot
+        self._notif_snapshot = None
+        if snap is not None:
+            self.v_prio.set(snap["prio"])
+            self._last_prio_choice = snap["prio"]
+            self.v_notif_popup.set(snap["popup"])
+            self.v_notif_toast.set(snap["toast"])
+            self.v_notif_sound_on.set(snap["sound_on"])
+            self.v_notif_tone.set(snap["tone"])
+            self.v_notif_dur.set(snap["dur"])
+            self.v_notif_repeat.set(snap["repeat"])
         self._refresh_layout()
         self._show_view(self.f_main)
 
@@ -895,7 +946,7 @@ class AlertDialog(tk.Toplevel):
             d["upper"] = parse_dec(self.v_upper.get(), "Upper")
         elif op in MOVING_OPERATORS:
             d["value"] = parse_dec(self.v_val.get(), "Amount")
-            d["window_min"] = int(parse_dec(self.v_window.get(), "Window (min)"))
+            d["window_min"] = _parse_int_range(self.v_window.get(), "Window (min)", 1, 1440)
         else:
             d["value"] = parse_dec(self.v_val.get(), "Target")
 
@@ -903,7 +954,7 @@ class AlertDialog(tk.Toplevel):
             d["ref_price"] = parse_dec(self.v_ref_price.get(), "Custom reference price")
 
         if d["trigger"] == "every_time":
-            d["cooldown_min"] = int(parse_dec(self.v_cd.get(), "Cooldown (min)"))
+            d["cooldown_min"] = _parse_int_range(self.v_cd.get(), "Cooldown (min)", 1, 10080)
 
         if d["priority"] == "CUSTOM":
             spec = self._current_spec()
@@ -1155,6 +1206,51 @@ class StockEditor(tk.Frame):
             button(row, "Edit", lambda al=a: self._open_alert(al)).pack(side="left", padx=2)
             button(row, "Delete", lambda aid=a.id: self._delete_alert(aid)).pack(side="left", padx=2)
         button(f, "+ Create alert", lambda: self._open_alert(None), bg=ACCENT).pack(anchor="w", pady=(6, 0))
+        self._alerts_sig = self._alerts_signature()
+
+    def _alerts_signature(self) -> tuple:
+        stock = self.ctrl.stock(self.symbol) or self.stock
+        tick = (self.ctrl.rows.get(self.symbol) and self.ctrl.rows[self.symbol].tick) or None
+        pc = tick.prev_close if tick else None
+        return (
+            stock.category,
+            pc,
+            tuple(
+                (
+                    a.id,
+                    a.operator,
+                    a.condition_mode,
+                    a.value,
+                    a.upper,
+                    a.lower,
+                    a.window_min,
+                    a.pct_base,
+                    a.ref_price,
+                    a.trigger,
+                    a.cooldown_min,
+                    a.expiration,
+                    a.expires_at,
+                    a.session_scope,
+                    a.name,
+                    a.priority,
+                    a.enabled,
+                    a.label,
+                    self.ctrl.alert_status_label(self.symbol, a),
+                )
+                for a in stock.alerts
+            ),
+        )
+
+    def refresh_alerts_if_changed(self) -> bool:
+        if not self.winfo_exists():
+            return False
+        sig = self._alerts_signature()
+        if sig == getattr(self, "_alerts_sig", None):
+            return False
+        self.stock = self.ctrl.stock(self.symbol) or self.stock
+        self._build_alerts()
+        self.on_resize()
+        return True
 
     # ---- immediate-persisting alert actions ----------------------------------------------------
     def _after_alert_mutation(self):

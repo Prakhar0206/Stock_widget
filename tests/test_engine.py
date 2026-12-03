@@ -264,3 +264,124 @@ def test_message_placeholder_rendering_and_format(engine):
     assert "AAPL hit $211.00" in msg
     for bad in ("you should", "buy now", "sell now", "recommend"):
         assert bad not in msg.lower()
+
+
+def test_m2_history_maxlen_and_offline_intraday_moving_extremes_chronological():
+    from market_clock import MarketCalendar
+    from models import OHLCBar
+
+    eng = AlertEngine(Config())
+    assert eng.runtime("TTWO").history.maxlen == 6000
+
+    cal = MarketCalendar()
+    # Close < Open bar: probes order is (open=100, high=110, low=95, close=96)
+    # Chronologically: 110 happens BEFORE 95 -> moving_down $12 triggers at 95 (110 -> 95),
+    # whereas moving_up $12 must NOT trigger (95 happens AFTER 110).
+    s = watch([
+        al("md", "moving_down", "12", window_min=10, trigger="once"),
+        al("mu", "moving_up", "12", window_min=10, trigger="once"),
+    ])
+    bar = OHLCBar(
+        symbol="TTWO",
+        time=T0,
+        open=Dc("100"),
+        high=Dc("110"),
+        low=Dc("95"),
+        close=Dc("96"),
+    )
+    evs = eng.evaluate_offline_bars(s, [bar], cal, T0 + timedelta(minutes=1))
+    assert [e.alert_id for e in evs] == ["md"]
+    assert evs[0].price == Dc("95")
+
+
+def test_m3_exiting_outside_hysteresis_midpoint_probe_and_peak_after_trigger():
+    from market_clock import MarketCalendar
+    from models import OHLCBar
+
+    # 1. Hysteresis on exiting_channel and outside_channel (clamped to midpoint)
+    cfg = Config(level_rearm_band_pct=Dc("2"))  # 2% band on [98, 102] -> lo*1.02=99.96, hi*0.98=99.96 (mid=100)
+    eng = AlertEngine(cfg)
+    s = watch([
+        al("ext", "exiting_channel", lower="98", upper="102", trigger="rearm"),
+        al("out", "outside_channel", lower="98", upper="102", trigger="rearm"),
+    ])
+    f = Feed(eng, s)
+    f.push("100")    # inside
+    evs = f.push("105")
+    assert {e.alert_id for e in evs} == {"ext", "out"}
+    # Price returns to 101 (inside [98, 102], but outside hysteresis band [99.96, 100.04]): stays DISARMED
+    assert f.push("101") == []
+    assert state_of(eng, "TTWO", "ext") == DISARMED
+    assert state_of(eng, "TTWO", "out") == DISARMED
+    # Price reaches midpoint 100: both rearm to ARMED
+    assert f.push("100") == []
+    assert state_of(eng, "TTWO", "ext") == ARMED
+    assert state_of(eng, "TTWO", "out") == ARMED
+
+    # 2. Narrow entering_channel / inside_channel midpoint probe injection in offline replay
+    cal = MarketCalendar()
+    eng2 = AlertEngine(Config())
+    s_narrow = watch([
+        al("ent_n", "entering_channel", lower="99.5", upper="100.5", trigger="once"),
+        al("ins_n", "inside_channel", lower="99.5", upper="100.5", trigger="once"),
+    ])
+    bar_jump = OHLCBar(symbol="TTWO", time=T0, open=Dc("95"), high=Dc("105"), low=Dc("95"), close=Dc("105"))
+    evs_narrow = eng2.evaluate_offline_bars(s_narrow, [bar_jump], cal, T0 + timedelta(minutes=1))
+    assert {e.alert_id for e in evs_narrow} == {"ent_n", "ins_n"}
+    assert all(e.price == Dc("100") for e in evs_narrow)
+
+    # 3. Offline peak only updates from probes at or after the trigger point
+    eng3 = AlertEngine(Config())
+    s_noisy = watch([al("n_gt", "greater_than", "100", trigger="once")])
+    s_noisy.noisy = True
+    bars = [
+        OHLCBar(symbol="TTWO", time=T0, open=Dc("99"), high=Dc("120"), low=Dc("98"), close=Dc("101")),     # confirm=1 at close=101
+        OHLCBar(symbol="TTWO", time=T0 + timedelta(minutes=1), open=Dc("101"), high=Dc("115"), low=Dc("100.5"), close=Dc("102")),  # confirm=2 at close=102
+    ]
+    evs_peak = eng3.evaluate_offline_bars(s_noisy, bars, cal, T0 + timedelta(minutes=2))
+    assert len(evs_peak) == 1
+    assert evs_peak[0].price == Dc("102") and evs_peak[0].peak_price == Dc("102")
+
+
+def test_m4_crossing_rearm_inside_band_does_not_fire_on_rearm_tick():
+    from market_clock import MarketCalendar
+    from models import OHLCBar
+
+    # Live _eval_alert: 98 -> 100.2 (fires inside 0.5% band [99.5, 100.5]) -> 99.4 (rearms, must NOT fire) -> 100.6 (fires)
+    eng = AlertEngine(Config(level_rearm_band_pct=Dc("0.5")))
+    s = watch([al("x", "crossing", "100", trigger="rearm")])
+    f = Feed(eng, s)
+    assert f.push("98") == []
+    assert [e.alert_id for e in f.push("100.2")] == ["x"]
+    assert state_of(eng, "TTWO", "x") == DISARMED
+    assert f.push("99.4") == []
+    assert state_of(eng, "TTWO", "x") == ARMED
+    assert [e.alert_id for e in f.push("100.6")] == ["x"]
+
+    # Offline replay: same behavior with trigger="every_time" or "rearm"
+    cal = MarketCalendar()
+    eng2 = AlertEngine(Config(level_rearm_band_pct=Dc("0.5")))
+    s2 = watch([al("x2", "crossing", "100", trigger="rearm")])
+    eng2.sym_state("TTWO")["last_price"] = "98"
+    bars = [
+        OHLCBar(symbol="TTWO", time=T0, open=Dc("98"), high=Dc("100.2"), low=Dc("98"), close=Dc("100.2")),
+        OHLCBar(symbol="TTWO", time=T0 + timedelta(minutes=1), open=Dc("100.2"), high=Dc("100.2"), low=Dc("99.4"), close=Dc("99.4")),
+    ]
+    evs = eng2.evaluate_offline_bars(s2, bars, cal, T0 + timedelta(minutes=2))
+    assert len(evs) == 1 and evs[0].price == Dc("100.2")
+    assert state_of(eng2, "TTWO", "x2") == ARMED
+
+
+def test_m5_expiry_during_closed_and_prev_price_seeded_from_last_price():
+    # 1. expires_at transitions to EXPIRED even when Session.CLOSED
+    eng = AlertEngine(Config())
+    exp_past = (T0 - timedelta(minutes=5)).isoformat()
+    s = watch([al("exp_c", "greater_than", "100", trigger="once", expiration="custom", expires_at=exp_past)])
+    assert eng.process_tick(s, tick("150", "TTWO", T0), T0, Session.CLOSED) == []
+    assert state_of(eng, "TTWO", "exp_c") == EXPIRED
+
+    # 2. First live tick after restart seeds rt.prev_price from ss["last_price"]
+    eng2 = AlertEngine(Config(), {"version": 1, "symbols": {"TTWO": {"last_price": "98", "alerts": {}}}})
+    s2 = watch([al("cu", "crossing_up", "100", trigger="once")])
+    evs = eng2.process_tick(s2, tick("102", "TTWO", T0), T0, Session.REGULAR)
+    assert [e.alert_id for e in evs] == ["cu"]

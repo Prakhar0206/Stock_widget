@@ -50,6 +50,18 @@ def _fmt_trigger_time(iso_raw: str) -> str:
         return str(iso_raw)
 
 
+def _format_price_line(rec: dict) -> str:
+    is_off = bool(rec.get("offline"))
+    trig_p = _fmt_price(rec.get("trigger_price"))
+    peak_p = _fmt_price(rec.get("peak_price"))
+    live_p = rec.get("live_price_text", "—")
+    parts = [f"Triggered {trig_p}"]
+    if is_off and peak_p != "—" and peak_p != trig_p:
+        parts.append(f"Peak {peak_p}")
+    parts.append(f"Now {live_p}")
+    return " · ".join(parts)
+
+
 class AlertInboxDialog(tk.Toplevel):
     """Compact, scrollable dark-themed Inbox showing unacknowledged live & offline alerts."""
 
@@ -159,13 +171,33 @@ class AlertInboxDialog(tk.Toplevel):
             self._notify_parent()
 
     def _rearm(self, symbol: str, alert_id: str) -> None:
-        if self.ctrl.rearm_alert(symbol, alert_id):
-            self.refresh()
-            self._notify_parent()
+        self.ctrl.rearm_alert(symbol, alert_id)
+        self.refresh()
+        self._notify_parent()
 
     def _edit_rule(self, symbol: str, alert_id: str) -> None:
         if callable(self._on_edit_rule):
             self._on_edit_rule(symbol, alert_id)
+
+    def refresh_prices(self) -> None:
+        """Update 'Now $...' price labels in-place without rebuilding cards or resetting scroll."""
+        if not self.winfo_exists() or not self.cards:
+            return
+        records = self.ctrl.unacked_alerts("all")
+        by_id = {r.get("event_id"): r for r in records if r.get("event_id")}
+        for card_info in self.cards:
+            eid = card_info.get("event_id")
+            rec = by_id.get(eid)
+            if rec is None:
+                continue
+            card_info["rec"] = rec
+            lbl = card_info.get("price_lbl")
+            if lbl is not None:
+                try:
+                    if lbl.winfo_exists():
+                        lbl.config(text=_format_price_line(rec))
+                except tk.TclError:
+                    pass
 
     def refresh(self) -> None:
         if not self.winfo_exists():
@@ -268,14 +300,8 @@ class AlertInboxDialog(tk.Toplevel):
         foot = tk.Frame(card, bg=BG2)
         foot.pack(fill="x", padx=10, pady=(0, 8))
 
-        trig_p = _fmt_price(rec.get("trigger_price"))
-        peak_p = _fmt_price(rec.get("peak_price"))
-        live_p = rec.get("live_price_text", "—")
-        parts = [f"Triggered {trig_p}"]
-        if is_off and peak_p != "—" and peak_p != trig_p:
-            parts.append(f"Peak {peak_p}")
-        parts.append(f"Now {live_p}")
-        label(foot, " · ".join(parts), fg=MUTED, bg=BG2).pack(side="left")
+        price_lbl = label(foot, _format_price_line(rec), fg=MUTED, bg=BG2)
+        price_lbl.pack(side="left")
 
         btns: dict[str, tk.Button] = {}
         b_ack = button(foot, "✓ Ack", lambda e=eid: self._ack_one(e), bg=BTN)
@@ -292,4 +318,10 @@ class AlertInboxDialog(tk.Toplevel):
             b_rearm.pack(side="right", padx=(0, 6))
             btns["rearm"] = b_rearm
 
-        self.cards.append({"event_id": eid, "frame": card, "buttons": btns, "rec": rec})
+        self.cards.append({
+            "event_id": eid,
+            "frame": card,
+            "price_lbl": price_lbl,
+            "buttons": btns,
+            "rec": rec,
+        })

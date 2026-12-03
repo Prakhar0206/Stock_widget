@@ -91,7 +91,12 @@ def _obj(d, key):
 
 def _int(d, key, default, lo=1):
     v = d.get(key, default)
-    if isinstance(v, bool) or not isinstance(v, (int, Decimal)) or int(v) != v or v < lo:
+    if isinstance(v, bool) or not isinstance(v, (int, Decimal)):
+        raise ValueError(f"{key} must be a whole number >= {lo}")
+    if isinstance(v, Decimal):
+        if not v.is_finite() or v != v.to_integral_value() or v.adjusted() > 12:
+            raise ValueError(f"{key} must be a whole number >= {lo}")
+    if v < lo:
         raise ValueError(f"{key} must be a whole number >= {lo}")
     return int(v)
 
@@ -156,16 +161,20 @@ def parse_config(d: dict, num_env_keys: int = 0) -> Config:
         raise ValueError("default_priority must be LOW, MEDIUM, HIGH or CUSTOM")
     api_keys = _parse_api_keys(d.get("api_keys"))
     num_keys = max(1, num_env_keys if num_env_keys > 0 else max(1, len(api_keys)))
-    default_poll = 15 if num_keys >= 4 else 60
+    max_symbols = _int(d, "max_symbols", 30)
+    fits_15s = (num_keys >= 4 and calls_per_minute(max_symbols, 15) <= max_calls_per_minute(num_keys))
+    default_poll = 15 if fits_15s else 60
     raw_poll = d.get("poll_seconds")
-    if raw_poll is None or (raw_poll == 60 and num_keys >= 4):
+    if raw_poll is None:
         poll_s = default_poll
     else:
         poll_s = _int(d, "poll_seconds", default_poll)
+        if poll_s == 60 and fits_15s:
+            poll_s = 15
     cfg = Config(
         poll_seconds=poll_s,
         stale_after_seconds=_int(d, "stale_after_seconds", 180),
-        max_symbols=_int(d, "max_symbols", 30),
+        max_symbols=max_symbols,
         level_rearm_band_pct=rearm_band,
         default_priority=prio,
         pop_seconds=_int(d, "pop_seconds", 10),
@@ -183,6 +192,60 @@ def parse_config(d: dict, num_env_keys: int = 0) -> Config:
     return cfg
 
 
+def _recover_config(data: dict, num_env_keys: int = 0) -> Config:
+    """Recover valid config fields (especially api_keys and look) when another field is invalid."""
+    clean: dict = {}
+    try:
+        api_keys = _parse_api_keys(data.get("api_keys"))
+        clean["api_keys"] = api_keys
+    except Exception:
+        api_keys = []
+    try:
+        look = dict(_obj(data, "look"))
+        clean["look"] = look
+    except Exception:
+        look = {}
+
+    num_keys = max(1, num_env_keys if num_env_keys > 0 else max(1, len(api_keys)))
+    for key in (
+        "level_rearm_band_pct",
+        "default_priority",
+        "max_symbols",
+        "poll_seconds",
+        "stale_after_seconds",
+        "pop_seconds",
+        "escalation_seconds",
+        "sound",
+        "toast",
+        "quiet_hours_ist",
+        "hotkeys_enabled",
+        "extended_hours",
+    ):
+        if key not in data:
+            continue
+        candidate = dict(clean)
+        candidate[key] = data[key]
+        try:
+            parse_config(candidate, num_env_keys=num_env_keys)
+            clean[key] = data[key]
+        except Exception:
+            pass
+
+    try:
+        return parse_config(clean, num_env_keys=num_env_keys)
+    except Exception:
+        clean.pop("poll_seconds", None)
+        try:
+            return parse_config(clean, num_env_keys=num_env_keys)
+        except Exception:
+            clean.pop("max_symbols", None)
+            try:
+                return parse_config(clean, num_env_keys=num_env_keys)
+            except Exception:
+                default_poll = 15 if num_keys >= 4 else 60
+                return Config(poll_seconds=default_poll, num_keys=num_keys, api_keys=api_keys, look=look)
+
+
 def load_config(path: Path, num_env_keys: int = 0):
     """Returns (Config, warnings). Missing file -> defaults, no warning. Invalid -> defaults + warning."""
     path = Path(path)
@@ -192,8 +255,14 @@ def load_config(path: Path, num_env_keys: int = 0):
         return Config(poll_seconds=default_poll, num_keys=num_keys), []
     try:
         data = json.loads(path.read_text(encoding="utf-8"), parse_float=Decimal)
+    except Exception as exc:
+        return Config(poll_seconds=default_poll, num_keys=num_keys), [f"config.json is invalid ({exc}); using built-in defaults."]
+    try:
         return parse_config(data, num_env_keys=num_env_keys), []
     except Exception as exc:
+        if isinstance(data, dict):
+            recovered = _recover_config(data, num_env_keys=num_env_keys)
+            return recovered, [f"config.json is invalid ({exc}); using built-in defaults for invalid fields."]
         return Config(poll_seconds=default_poll, num_keys=num_keys), [f"config.json is invalid ({exc}); using built-in defaults."]
 
 

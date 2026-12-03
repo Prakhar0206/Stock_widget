@@ -210,7 +210,7 @@ class _Runtime:
     def __init__(self):
         self.filter = PriceFilter()
         self.prev_price: Optional[Decimal] = None
-        self.history: deque[tuple[datetime, Decimal]] = deque(maxlen=1500)
+        self.history: deque[tuple[datetime, Decimal]] = deque(maxlen=6000)
         self.confirm: dict[str, int] = {}
 
     @property
@@ -263,6 +263,13 @@ class AlertEngine:
         self.sym_state(symbol)["alerts"].pop(alert_id, None)
         self.runtime(symbol).confirm.pop(alert_id, None)
 
+    @staticmethod
+    def _record_history(rt: _Runtime, ts: datetime, price: Decimal) -> None:
+        rt.history.append((ts, price))
+        cutoff = ts - timedelta(hours=24)
+        while rt.history and rt.history[0][0] < cutoff:
+            rt.history.popleft()
+
     # ---- main entry ------------------------------------------------------------------------
     def process_tick(self, stock: StockConfig, tick: PriceTick, now: datetime, session: Session) -> list:
         if (tick.price is None or not isinstance(tick.price, Decimal)
@@ -276,6 +283,8 @@ class AlertEngine:
 
         price = tick.price
         ss = self.sym_state(stock.symbol)
+        if rt.prev_price is None:
+            rt.prev_price = _safe_dec(ss.get("last_price"))
         ss["last_price"] = str(price)
         ss["prev_close"] = str(tick.prev_close) if tick.prev_close else None
         if tick.pre_price is not None:
@@ -291,16 +300,7 @@ class AlertEngine:
         elif session == Session.AFTER:
             ss["ah_price"] = str(price)
 
-        if session == Session.CLOSED:
-            return []
-
         now_utc = now.replace(tzinfo=timezone.utc) if now.tzinfo is None else now.astimezone(timezone.utc)
-        rt.history.append((now_utc, price))
-        cutoff = now_utc - timedelta(hours=24)
-        while rt.history and rt.history[0][0] < cutoff:
-            rt.history.popleft()
-
-        events = []
         for a in stock.alerts:
             st = self.alert_state(stock.symbol, a.id)
             if not a.enabled:
@@ -308,14 +308,21 @@ class AlertEngine:
                 continue
             if st["state"] == DISABLED:
                 st["state"] = ARMED
-
             exp_dt = _parse_iso_utc(a.expires_at)
             if exp_dt is not None and now_utc >= exp_dt:
                 st["state"] = EXPIRED
                 st["cooldown_until"] = None
                 rt.confirm.pop(a.id, None)
-                continue
-            if st["state"] in (DONE, EXPIRED):
+
+        if session == Session.CLOSED:
+            return []
+
+        self._record_history(rt, now_utc, price)
+
+        events = []
+        for a in stock.alerts:
+            st = self.alert_state(stock.symbol, a.id)
+            if not a.enabled or st["state"] in (DONE, EXPIRED, DISABLED):
                 continue
 
             if not session_matches_scope(session, a.session_scope, self.cfg.extended_hours):
@@ -358,28 +365,6 @@ class AlertEngine:
                 continue
             bar_utc = bar.time.replace(tzinfo=timezone.utc) if bar.time.tzinfo is None else bar.time.astimezone(timezone.utc)
             session = calendar.session_at(bar_utc)
-            if session == Session.CLOSED:
-                rt.prev_price = bar.close
-                rt.filter.last_trusted = bar.close
-                rt.filter.suspicious = None
-                ss["last_price"] = str(bar.close)
-                continue
-
-            rt.history.append((bar_utc, bar.close))
-            cutoff = bar_utc - timedelta(hours=24)
-            while rt.history and rt.history[0][0] < cutoff:
-                rt.history.popleft()
-
-            if bar.close >= bar.open:
-                raw_probes = (bar.open, bar.low, bar.high, bar.close)
-            else:
-                raw_probes = (bar.open, bar.high, bar.low, bar.close)
-            probes: list[Decimal] = []
-            for p in raw_probes:
-                if not probes or probes[-1] != p:
-                    probes.append(p)
-
-            pc = bar.prev_close or fallback_pc
             for a in stock.alerts:
                 st = self.alert_state(stock.symbol, a.id)
                 if not a.enabled:
@@ -392,16 +377,65 @@ class AlertEngine:
                     st["state"] = EXPIRED
                     st["cooldown_until"] = None
                     rt.confirm.pop(a.id, None)
+            if session == Session.CLOSED:
+                rt.prev_price = bar.close
+                rt.filter.last_trusted = bar.close
+                rt.filter.suspicious = None
+                ss["last_price"] = str(bar.close)
+                continue
+
+            cutoff = bar_utc - timedelta(hours=24)
+            if bar.close >= bar.open:
+                raw_probes = (bar.open, bar.low, bar.high, bar.close)
+            else:
+                raw_probes = (bar.open, bar.high, bar.low, bar.close)
+            probes: list[Decimal] = []
+            for p in raw_probes:
+                if not probes or probes[-1] != p:
+                    probes.append(p)
+
+            pc = bar.prev_close or fallback_pc
+            channel_mids: list[tuple[Decimal, Decimal, Decimal]] = []
+            for a in stock.alerts:
+                if a.operator not in ("entering_channel", "inside_channel"):
                     continue
-                if st["state"] in (DONE, EXPIRED):
+                st = self.alert_state(stock.symbol, a.id)
+                if not a.enabled or st["state"] in (DONE, EXPIRED, DISABLED):
                     continue
                 if not session_matches_scope(session, a.session_scope, self.cfg.extended_hours):
                     continue
+                _, bounds, _, _ = resolve_alert_targets(stock, a, pc)
+                if bounds is not None:
+                    lo, hi = bounds
+                    if lo <= hi:
+                        channel_mids.append((lo, hi, (lo + hi) / Decimal("2")))
+
+            probe_items: list[tuple[Decimal, bool]] = []
+            for idx, p in enumerate(probes):
+                probe_items.append((p, False))
+                if idx + 1 < len(probes) and channel_mids:
+                    p_next = probes[idx + 1]
+                    mids: list[Decimal] = []
+                    for lo, hi, mid in channel_mids:
+                        if (p < lo and p_next > hi) or (p > hi and p_next < lo):
+                            if mid != p and mid != p_next and mid not in mids:
+                                mids.append(mid)
+                    mids.sort(reverse=(p_next < p))
+                    for mid in mids:
+                        probe_items.append((mid, True))
 
             prev_before_bar = rt.prev_price
-            last_probe_idx = len(probes) - 1
-            for probe_idx, p in enumerate(probes):
+            last_probe_idx = len(probe_items) - 1
+            for probe_idx, (p, is_synthetic) in enumerate(probe_items):
                 is_bar_close = (probe_idx == last_probe_idx)
+                if not is_synthetic:
+                    self._record_history(rt, bar_utc, p)
+                for aid, ev in dedup.items():
+                    alert_obj = alert_by_id.get(aid)
+                    if alert_obj is not None and session_matches_scope(
+                        session, alert_obj.session_scope, self.cfg.extended_hours
+                    ):
+                        self._update_offline_peak_price(ev, p)
                 probe_tick = PriceTick(
                     symbol=stock.symbol,
                     price=p,
@@ -432,6 +466,10 @@ class AlertEngine:
                         if not rearm_ok:
                             continue
                         st["state"] = ARMED
+                        if a.operator == "crossing" and not self._crossing_prev_outside_band(
+                            stock, a, rt.prev_price, pc
+                        ):
+                            continue
                     if st["state"] == COOLDOWN:
                         cd_until = _parse_iso_utc(st.get("cooldown_until"))
                         if cd_until is not None and bar_utc < cd_until:
@@ -460,28 +498,26 @@ class AlertEngine:
             rt.filter.last_trusted = bar.close
             rt.filter.suspicious = None
             ss["last_price"] = str(bar.close)
-            for aid, ev in dedup.items():
-                alert_obj = alert_by_id.get(aid)
-                if alert_obj is not None and session_matches_scope(
-                    session, alert_obj.session_scope, self.cfg.extended_hours
-                ):
-                    self._update_offline_peak(ev, bar)
 
         return sort_by_priority(list(dedup.values()))
 
     @staticmethod
-    def _update_offline_peak(ev: AlertEvent, bar: OHLCBar) -> None:
+    def _update_offline_peak_price(ev: AlertEvent, price: Decimal) -> None:
         cur = ev.peak_price if ev.peak_price is not None else ev.price
         if ev.kind in ("less_than", "crossing_down", "moving_down", "moving_down_pct"):
-            if bar.low < cur:
-                ev.peak_price = bar.low
+            if price < cur:
+                ev.peak_price = price
         elif ev.kind in ("greater_than", "crossing_up", "moving_up", "moving_up_pct"):
-            if bar.high > cur:
-                ev.peak_price = bar.high
+            if price > cur:
+                ev.peak_price = price
         else:
-            cand = bar.high if abs(bar.high - ev.price) >= abs(bar.low - ev.price) else bar.low
-            if abs(cand - ev.price) > abs(cur - ev.price):
-                ev.peak_price = cand
+            if abs(price - ev.price) > abs(cur - ev.price):
+                ev.peak_price = price
+
+    @staticmethod
+    def _update_offline_peak(ev: AlertEvent, bar: OHLCBar) -> None:
+        AlertEngine._update_offline_peak_price(ev, bar.high)
+        AlertEngine._update_offline_peak_price(ev, bar.low)
 
     def _eval_condition(
         self,
@@ -539,16 +575,20 @@ class AlertEngine:
                 cond = bool(inside_prev is False and inside_now)
                 rearm_ok = price <= lo * (1 - band) or price >= hi * (1 + band) if band > 0 else (not inside_now)
                 return cond, rearm_ok, False, tgt_txt
+            mid = (lo + hi) / Decimal("2")
+            rearm_inside = (
+                min(lo * (1 + band), mid) <= price <= max(hi * (1 - band), mid)
+                if band > 0 else inside_now
+            )
             if op == "exiting_channel":
                 cond = bool(inside_prev is True and not inside_now)
-                rearm_ok = inside_now
-                return cond, rearm_ok, False, tgt_txt
+                return cond, rearm_inside, False, tgt_txt
             if op == "inside_channel":
                 rearm_ok = price <= lo * (1 - band) or price >= hi * (1 + band) if band > 0 else (not inside_now)
                 return inside_now, rearm_ok, True, tgt_txt
             # outside_channel
             outside_now = not inside_now
-            return outside_now, inside_now, True, tgt_txt
+            return outside_now, rearm_inside, True, tgt_txt
 
         if tgt is None or tgt <= 0:
             return False, False, False, ""
@@ -574,6 +614,21 @@ class AlertEngine:
         rearm_ok = (price >= tgt * (1 + band)) if band > 0 else (price >= tgt)
         return cond, rearm_ok, True, tgt_txt
 
+    def _crossing_prev_outside_band(
+        self,
+        stock: StockConfig,
+        a: Alert,
+        prev: Optional[Decimal],
+        prev_close: Optional[Decimal],
+    ) -> bool:
+        if prev is None:
+            return False
+        tgt, _, _, _ = resolve_alert_targets(stock, a, prev_close)
+        if tgt is None or tgt <= 0:
+            return False
+        band = self.cfg.level_rearm_band_pct / Decimal("100")
+        return (abs(prev - tgt) >= tgt * band) if band > 0 else (prev != tgt)
+
     def _eval_alert(
         self,
         stock: StockConfig,
@@ -598,6 +653,10 @@ class AlertEngine:
             if not rearm_ok:
                 return None
             st["state"] = state = ARMED
+            if a.operator == "crossing" and not self._crossing_prev_outside_band(
+                stock, a, rt.prev_price, tick.prev_close
+            ):
+                return None
 
         if state == COOLDOWN:
             cd_until = _parse_iso_utc(st.get("cooldown_until"))

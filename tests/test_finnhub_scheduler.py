@@ -192,3 +192,33 @@ def test_run_call_returns_result_and_exception_on_queue():
         m = q.get(timeout=2)
         got[m[1]] = m
     assert got["cb1"][2] == 42 and isinstance(got["cb2"][3], ZeroDivisionError)
+
+
+def test_m6_scheduler_widens_delay_when_usable_keys_drop_without_false_budget_error():
+    from dataclasses import replace
+
+    class _PoolStub(FakeSession):
+        pass
+
+    p = FinnhubProvider(
+        ["k1", "k2", "k3", "k4"],
+        session=_PoolStub([Resp(200, QUOTE)] * 30),
+        now_fn=lambda: NOW,
+        sleep_fn=lambda _s: None,
+        clock_fn=lambda: 100.0,
+    )
+    # Quarantine 2 of 4 keys so usable=2 (max 96 calls/min < 124 calls/min for 30 symbols @ 15s)
+    p.quarantined_until["k1"] = 200.0
+    p.quarantined_until["k2"] = 200.0
+    assert p.key_count == 4 and p.usable_key_count() == 2
+
+    q = queue.Queue()
+    syms = [f"S{i}" for i in range(30)]
+    cfg = replace(Config(), poll_seconds=15, num_keys=4)
+    sc = Scheduler(p, lambda: syms, q, cfg, now_fn=lambda: NOW, jitter_fn=lambda: 0.0, epoch_fn=lambda: 1000.0)
+    sc.provider_session = Session.REGULAR
+
+    delay = sc.poll_once()
+    msgs = drain(q)
+    assert [m[0] for m in msgs] == ["ticks"]  # no false budget error
+    assert delay >= 20.0                      # widened to min_poll_seconds(30, 2) == 20s

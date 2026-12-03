@@ -170,6 +170,11 @@ class FinnhubProvider(QuoteProvider):
         return (self.quarantined_until.get(key, 0.0) <= now
                 and self.rejected_until.get(key, 0.0) <= now)
 
+    def usable_key_count(self) -> int:
+        now = self._clock()
+        with self._pool_lock:
+            return sum(1 for k in self._keys if self._usable(k, now))
+
     def healthy_key_count(self) -> int:
         now = self._clock()
         with self._pool_lock:
@@ -394,13 +399,17 @@ class FinnhubProvider(QuoteProvider):
                 wait = MIN_GAP_S - (self._clock() - self._last_call)
                 if wait > 0:
                     self._sleep(wait)
-            if self._multi:                                   # one session, one header per call
+            if not self._uses_real_http and self._multi:      # fake session reads self._s.headers
                 self._s.headers.update({TOKEN_HEADER: key})
             self._last_call = self._clock()
-            try:
+        try:
+            if self._uses_real_http:
+                req_headers = {TOKEN_HEADER: key} if key is not None else None
+                r = self._s.get(BASE + path, params=params, timeout=self._timeout, headers=req_headers)
+            else:
                 r = self._s.get(BASE + path, params=params, timeout=self._timeout)
-            except Exception as exc:                          # requests errors: never echo the text
-                raise NetworkFailure(type(exc).__name__)
+        except Exception as exc:                              # requests errors: never echo the text
+            raise NetworkFailure(type(exc).__name__)
         code = r.status_code
         if code == 429:
             raise self._on_rate_limited(idx)
@@ -429,6 +438,8 @@ class FinnhubProvider(QuoteProvider):
                 data = self._request_with_key(idx, path, params)
                 self._on_slot_key_succeeded(idx, status=True)
                 return data
+            except (NetworkFailure, MalformedResponse):
+                raise
             except (RateLimited, ProviderError) as exc:
                 last = exc
                 if not self._multi:
@@ -614,6 +625,8 @@ class FinnhubProvider(QuoteProvider):
                         best_p, best_t = p, ts
                 if best_p is not None:
                     return best_p, best_t
+            if key == "post" and self.current_session == "PRE":
+                return None, None
 
             # Fallback when currentTradingPeriod bounds are on another date (e.g. weekend/holiday)
             dated_bars: list[tuple[str, int, int, Decimal]] = []
@@ -657,7 +670,8 @@ class FinnhubProvider(QuoteProvider):
         pre_price, pre_ts = _extract("preMarketPrice", "preMarketTime", "pre", allow_outside_window=True)
         reg_price, reg_ts = _extract("regularMarketPrice", "regularMarketTime", "regular",
                                      allow_outside_window=True)
-        ah_price, ah_ts = _extract("postMarketPrice", "postMarketTime", "post", allow_outside_window=True)
+        ah_price, ah_ts = _extract("postMarketPrice", "postMarketTime", "post",
+                                   allow_outside_window=(self.current_session != "PRE"))
         prev_close = _pos_dec(meta.get("chartPreviousClose")) or _pos_dec(meta.get("previousClose"))
         return {
             "pre_price": pre_price, "pre_ts": pre_ts,

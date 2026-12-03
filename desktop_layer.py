@@ -7,6 +7,7 @@ need clicks and focus), WM_HOTKEY handling for the new hotkeys (RegisterHotKey, 
 notifications for display / DPI changes, lock-unlock, remote-desktop reconnect and resume.
 """
 import ctypes
+import logging
 import sys
 import threading
 from ctypes import wintypes
@@ -14,6 +15,8 @@ from typing import Tuple
 
 if sys.platform != "win32":
     raise ImportError("desktop_layer only runs on Windows")
+
+log = logging.getLogger("saw.desktop_layer")
 
 PEEK_KEY = "W"              # held together with Alt (carried over from the clock; it works)
 QUIT_KEY = "Q"              # Ctrl+Alt+Shift+<key> exits (carried over from the clock)
@@ -88,6 +91,8 @@ CallNextHookEx = _proto(user32.CallNextHookEx, LRESULT, ctypes.c_void_p, ctypes.
 UnhookWindowsHookEx = _proto(user32.UnhookWindowsHookEx, wintypes.BOOL, ctypes.c_void_p)
 GetMessageW = _proto(user32.GetMessageW, wintypes.BOOL, ctypes.POINTER(wintypes.MSG),
                      HWND, wintypes.UINT, wintypes.UINT)
+PeekMessageW = _proto(user32.PeekMessageW, wintypes.BOOL, ctypes.POINTER(wintypes.MSG),
+                      HWND, wintypes.UINT, wintypes.UINT, wintypes.UINT)
 TranslateMessage = _proto(user32.TranslateMessage, wintypes.BOOL, ctypes.POINTER(wintypes.MSG))
 DispatchMessageW = _proto(user32.DispatchMessageW, LRESULT, ctypes.POINTER(wintypes.MSG))
 PostThreadMessageW = _proto(user32.PostThreadMessageW, wintypes.BOOL, wintypes.DWORD,
@@ -114,6 +119,7 @@ GW_HWNDPREV = 3
 WM_CLOSE, WM_MOUSEACTIVATE, WM_WINDOWPOSCHANGING = 0x0010, 0x0021, 0x0046
 WM_SETTINGCHANGE, WM_DISPLAYCHANGE, WM_NCHITTEST = 0x001A, 0x007E, 0x0084
 WM_SYSCOMMAND, WM_QUIT = 0x0112, 0x0012
+PM_NOREMOVE = 0x0000
 WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP = 0x100, 0x101, 0x104, 0x105
 MA_NOACTIVATE, HTCLIENT, HTTRANSPARENT = 3, 1, -1
 SC_SIZE, SC_MOVE, SC_MINIMIZE, SC_MAXIMIZE = 0xF000, 0xF010, 0xF020, 0xF030
@@ -205,15 +211,20 @@ class HotkeyListener(threading.Thread):
 
     def run(self):
         self._thread_id = GetCurrentThreadId()
+        msg = wintypes.MSG()
+        # Force Win32 thread message queue creation before stop() can post WM_QUIT.
+        PeekMessageW(ctypes.byref(msg), None, 0, 0, PM_NOREMOVE)
         self._ready.set()
         hook = SetWindowsHookExW(WH_KEYBOARD_LL, self._proc, GetModuleHandleW(None), 0)
-        msg = wintypes.MSG()
+        if not hook:
+            log.warning("SetWindowsHookExW failed (err=%s); hotkey listener exiting",
+                        ctypes.get_last_error())
+            return
         # A message loop is required for low-level hooks to be called.
         while GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
             TranslateMessage(ctypes.byref(msg))
             DispatchMessageW(ctypes.byref(msg))
-        if hook:
-            UnhookWindowsHookEx(hook)
+        UnhookWindowsHookEx(hook)
 
     def stop(self):
         if self.is_alive():
@@ -278,24 +289,59 @@ try:
 except OSError:                                    # very old / stripped Windows: skip lock notifications
     WTSRegisterSessionNotification = WTSUnRegisterSessionNotification = None
 
+DWMWA_CLOAKED = 14
+try:
+    _dwmapi = ctypes.WinDLL("dwmapi", use_last_error=True)
+    DwmGetWindowAttribute = _proto(
+        _dwmapi.DwmGetWindowAttribute,
+        ctypes.c_long, HWND, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD,
+    )
+except Exception:
+    DwmGetWindowAttribute = None
+
 WM_POWERBROADCAST, WM_HOTKEY, WM_WTSSESSION_CHANGE, WM_DPICHANGED = 0x0218, 0x0312, 0x02B1, 0x02E0
 PBT_APMRESUMESUSPEND, PBT_APMRESUMEAUTOMATIC = 0x0007, 0x0012
 WTS_CONSOLE_CONNECT, WTS_REMOTE_CONNECT, WTS_SESSION_UNLOCK = 0x1, 0x3, 0x8
 MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_NOREPEAT = 0x1, 0x2, 0x4, 0x4000
 VK_BY_NAME = {"W": 0x57, "A": 0x41, "M": 0x4D, "H": 0x48}
+DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = ctypes.c_void_p(-4)
+
+
+def _is_cloaked(hwnd) -> bool:
+    """Return True if DWM reports hwnd as cloaked; False when dwmapi is absent or fails."""
+    if not DwmGetWindowAttribute:
+        return False
+    cloaked = wintypes.DWORD(0)
+    try:
+        hr = DwmGetWindowAttribute(
+            hwnd, DWMWA_CLOAKED, ctypes.byref(cloaked), ctypes.sizeof(cloaked)
+        )
+        return hr == 0 and bool(cloaked.value)
+    except Exception:
+        return False
 
 
 def set_dpi_aware():
     """Crisp text and correct pixel positions on high-DPI screens (call before creating Tk)."""
     try:
-        hr = ctypes.windll.shcore.SetProcessDpiAwareness(1)
-        if hr not in (0, -2147024891):             # S_OK, or E_ACCESSDENIED (already set)
-            raise OSError(hr)
+        fn = _proto(user32.SetProcessDpiAwarenessContext, wintypes.BOOL, ctypes.c_void_p)
+        if fn(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2):
+            return
     except Exception:
-        try:
-            user32.SetProcessDPIAware()
-        except Exception:
-            pass
+        pass
+    try:
+        shcore = ctypes.WinDLL("shcore", use_last_error=True)
+        fn = _proto(shcore.SetProcessDpiAwareness, ctypes.c_long, ctypes.c_int)
+        hr = fn(2)                                 # PROCESS_PER_MONITOR_DPI_AWARE
+        if hr in (0, -2147024891):                 # S_OK, or E_ACCESSDENIED (already set)
+            return
+    except Exception:
+        pass
+    try:
+        fn = _proto(user32.SetProcessDPIAware, wintypes.BOOL)
+        fn()
+    except Exception:
+        pass
 
 
 def single_instance(name: str = "Local\\StockAlertWidget_SingleInstance"):
@@ -662,12 +708,21 @@ class DesktopLayer:
             wp.hwndInsertAfter = target              # force onto the desktop layer
 
     # ---------- z-order logic (from the clock) ----------------------------------
+    def _first_visible_above(self, desk):
+        """Return the first visible, non-cloaked window (or self.hwnd) above desk, or None."""
+        w = GetWindow(desk, GW_HWNDPREV)
+        for _ in range(500):                         # skip invisible / DWM-cloaked windows
+            if not w or w == self.hwnd or (IsWindowVisible(w) and not _is_cloaked(w)):
+                return w or None
+            w = GetWindow(w, GW_HWNDPREV)
+        return None
+
     def _zorder_target(self):
         """The 'insert after' value that puts us directly above the desktop window."""
         desk = find_desktop_window()
         if not desk:
             return None
-        prev = GetWindow(desk, GW_HWNDPREV)          # window just above the desktop
+        prev = self._first_visible_above(desk)
         if prev == self.hwnd:
             return None
         desk_top = is_topmost(desk)
@@ -682,12 +737,7 @@ class DesktopLayer:
     def _zorder_ok(self, desk):
         if is_topmost(self.hwnd) != is_topmost(desk):
             return False
-        w = GetWindow(desk, GW_HWNDPREV)
-        for _ in range(500):                         # skip invisible windows
-            if not w or w == self.hwnd or IsWindowVisible(w):
-                break
-            w = GetWindow(w, GW_HWNDPREV)
-        return w == self.hwnd
+        return bool(self.hwnd) and self._first_visible_above(desk) == self.hwnd
 
     def _hide_native(self) -> None:
         self.allow_geometry = True
@@ -825,6 +875,9 @@ class DesktopLayer:
     # ---------- periodic work -----------------------------------------------------------
     def poll(self):
         """Call every KEY_POLL_MS from the Tk loop."""
+        if self.interactive or not key_down(VK_MENU):
+            self.hotkeys.peek_key_down = False
+            self.hotkeys._swallowing = False
         if not self.interactive:
             want_peek = (self.hotkeys.peek_key_down and key_down(VK_MENU)
                          and not key_down(VK_CONTROL) and not key_down(VK_SHIFT))

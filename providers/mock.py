@@ -204,6 +204,7 @@ class DemoProvider(QuoteProvider):
     Any ticker works (its wave is derived from the ticker); 'NOPE' answers with a zero price so the
     'unknown ticker' check can be tried."""
     name = "mock"
+    key_count = 4
 
     def __init__(self, now_fn: Optional[Callable[[], datetime]] = None, specs: Optional[dict] = None):
         self.now_fn = now_fn or (lambda: datetime.now(timezone.utc))

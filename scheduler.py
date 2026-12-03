@@ -10,7 +10,7 @@ import time
 from datetime import datetime
 from typing import Callable, Optional
 
-from config import BudgetError, Config, check_budget
+from config import BudgetError, Config, check_budget, min_poll_seconds
 from data_checks import Backoff
 from market_clock import MarketCalendar, is_active_session, resolve_session, utcnow
 from providers.base import MalformedResponse, NetworkFailure, ProviderError, QuoteProvider, RateLimited
@@ -131,11 +131,24 @@ class Scheduler(threading.Thread):
         if not symbols:
             return _calc_nominal()
         num_keys = max(1, getattr(self.provider, "key_count", 1) or 1)
+        interval = self.cfg.poll_seconds if active else CLOSED_POLL_S
         try:
-            check_budget(len(symbols), self.cfg.poll_seconds if active else CLOSED_POLL_S, num_keys=num_keys)
+            check_budget(len(symbols), interval, num_keys=num_keys)
         except BudgetError as exc:
             self.out.put(("error", "budget", str(exc), now))
             return _calc_nominal()
+
+        def _widened_delay() -> float:
+            d = _calc_nominal()
+            usable_fn = getattr(self.provider, "usable_key_count", None)
+            if callable(usable_fn):
+                usable = max(1, usable_fn())
+                try:
+                    check_budget(len(symbols), interval, num_keys=usable)
+                except BudgetError:
+                    d = max(d, float(min_poll_seconds(len(symbols), usable)))
+            return d
+
         try:
             setattr(self.provider, "current_session", session.value)
             ticks = self.provider.fetch_quotes(symbols)
@@ -151,7 +164,7 @@ class Scheduler(threading.Thread):
             # Multi-key slot rotation pauses until the next slot when all keys fail;
             # single-key retains exponential backoff compatibility.
             if num_keys > 1:
-                return _calc_nominal()
+                return _widened_delay()
             delay = float(self.backoff.next_delay())
             return min(_calc_nominal(), delay) if not active else delay
         except NetworkFailure as exc:
@@ -162,13 +175,13 @@ class Scheduler(threading.Thread):
         except MalformedResponse as exc:
             self._emit_invalid_keys(now)
             self.out.put(("error", "malformed", str(exc), now))
-            return _calc_nominal()
+            return _widened_delay()
         except ProviderError as exc:
             self._emit_invalid_keys(now)
             self._emit_partial(exc, self.now_fn())
             self.out.put(("error", "auth", str(exc), now))
             if num_keys > 1:
-                return _calc_nominal()
+                return _widened_delay()
             return max(_calc_nominal(), 300.0)          # do not hammer with a rejected key
         except Exception as exc:                # never let the worker die
             log.exception("unexpected poll failure")
@@ -182,4 +195,4 @@ class Scheduler(threading.Thread):
             except Exception as exc:
                 log.info("market status unavailable: %s", type(exc).__name__)
         self.out.put(("ticks", ticks, ticks_now))
-        return _calc_nominal()
+        return _widened_delay()

@@ -109,3 +109,32 @@ def test_load_config_roundtrip_and_invalid_message_has_no_key(tmp_path):
     assert warns == [] and cfg.poll_seconds == 15
     p.write_text(json.dumps({"api_keys": [12345678]}))
     assert "12345678" not in load_config(p)[1][0]
+
+
+def test_m9_int_rejects_non_finite_and_huge_decimals():
+    for bad in (Decimal("Infinity"), Decimal("-Infinity"), Decimal("NaN"), Decimal("1e99999999"), Decimal("2.5")):
+        with pytest.raises(ValueError, match="whole number"):
+            parse_config({"pop_seconds": bad})
+
+
+def test_m9_does_not_auto_upgrade_60s_when_max_symbols_exceeds_15s_budget():
+    # 60 symbols @ 15s = 244 calls/min > 192 (4 keys * 48) -> must keep 60s
+    cfg = parse_config({"max_symbols": 60, "poll_seconds": 60, "api_keys": ["a", "b", "c", "d"]})
+    assert cfg.poll_seconds == 60 and cfg.max_symbols == 60
+    # Omitted poll_seconds with max_symbols=60 also stays at 60s
+    cfg2 = parse_config({"max_symbols": 60, "api_keys": ["a", "b", "c", "d"]})
+    assert cfg2.poll_seconds == 60
+
+
+def test_m9_load_config_partial_field_recovery_preserves_api_keys_and_look(tmp_path):
+    p = tmp_path / "config.json"
+    p.write_text(json.dumps({
+        "api_keys": ["k1", "k2"],
+        "look": {"opacity": 0.85, "bg": "#111111"},
+        "pop_seconds": -5,
+    }))
+    cfg, warns = load_config(p)
+    assert len(warns) == 1 and "config.json is invalid" in warns[0]
+    assert cfg.api_keys == ["k1", "k2"]
+    assert cfg.look == {"opacity": Decimal("0.85"), "bg": "#111111"}
+    assert cfg.pop_seconds == 10

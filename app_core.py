@@ -319,6 +319,11 @@ class AppController:
             ss = self.engine.state.setdefault("symbols", {}).setdefault(stock.symbol, {})
             if ss.get("session_date") != et_date:
                 ss["session_date"] = et_date
+                if session != Session.CLOSED:
+                    ss.pop("pre_price", None)
+                    ss.pop("ah_price", None)
+                    row.pre_price = None
+                    row.ah_price = None
             if t.price > 0 and not row.paused:
                 t_pre = _safe_dec(getattr(t, "pre_price", None))
                 t_reg = _safe_dec(getattr(t, "reg_price", None))
@@ -938,6 +943,7 @@ class AppController:
         self.dispatch(events)
         self._save_state()
         self._notify_quote_listeners()
+        self._notify_inbox_listeners()
 
     def save_alert(self, symbol: str, alert: Alert, choice: Optional[str] = None) -> None:
         """Immediately add or update a single alert on `symbol` and persist atomically."""
@@ -975,6 +981,7 @@ class AppController:
         self.dispatch(events)
         self._save_state()
         self._notify_quote_listeners()
+        self._notify_inbox_listeners()
 
     def delete_alert(self, symbol: str, alert_id: str) -> None:
         """Immediately remove an alert from `symbol` and persist atomically."""
@@ -987,6 +994,7 @@ class AppController:
         self.engine.remove_alert(symbol, alert_id)
         self._save_state()
         self._notify_quote_listeners()
+        self._notify_inbox_listeners()
 
     def toggle_alert(self, symbol: str, alert_id: str, enabled: bool) -> None:
         """Immediately enable/disable an alert (re-arming DONE/EXPIRED alerts) and persist."""
@@ -1014,6 +1022,7 @@ class AppController:
         self.engine.register_alert(committed_stock, committed_alert, tick, now, choice="wait_cross", session=sess)
         self._save_state()
         self._notify_quote_listeners()
+        self._notify_inbox_listeners()
 
     def alert_status_label(self, symbol: str, alert: Alert) -> str:
         if not alert.enabled:
@@ -1038,6 +1047,7 @@ class AppController:
         self.rows.pop(symbol, None)
         self._save_state()
         self._notify_quote_listeners()
+        self._notify_inbox_listeners()
 
     def _save_state(self) -> None:
         try:

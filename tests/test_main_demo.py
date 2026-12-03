@@ -126,3 +126,29 @@ def test_demo_end_to_end_alerts_fire_in_a_few_minutes(tmp_path):
     prios = {e.priority for n in rec.notes for e in n.events}
     assert fired and {"HIGH", "MEDIUM"} & prios
     assert c.header(clock[0]).market == "OPEN" and "DEMO" in c.all_warnings()[0]
+
+
+def test_h22_demo_provider_key_count_is_4_and_scheduler_budget_allows_12_plus_symbols():
+    dp = DemoProvider(now_fn=lambda: T0)
+    assert dp.key_count == 4
+    q = queue.Queue()
+    syms = [f"S{i}" for i in range(20)]
+    cfg = Config(poll_seconds=15, num_keys=4)
+    sc = Scheduler(dp, lambda: syms, q, cfg, now_fn=lambda: T0, jitter_fn=lambda: 0.0, epoch_fn=lambda: 0.0)
+    sc.provider_session = Session.REGULAR
+    sc.poll_once()
+    msg = q.get_nowait()
+    assert msg[0] == "ticks" and len(msg[1]) == 20
+
+
+def test_h23_launcher_bat_copies_identical_and_demo_omits_positional_speed():
+    from pathlib import Path
+    root = Path(__file__).resolve().parent.parent
+    inner_bat = root / "run_stock_alert_widget.bat"
+    outer_bat = root.parent / "run_stock_alert_widget.bat"
+    assert inner_bat.read_bytes() == outer_bat.read_bytes()
+    text = inner_bat.read_text(encoding="utf-8")
+    assert ":run_demo" in text
+    assert 'set "MOCK_SPEED=%DEMO_ARG2%"' in text
+    assert '--mock %3 %4 %5 %6 %7 %8 %9' in text
+    assert 'if "%DEMO_ARG2:~0,1%"=="-" goto :run_demo_all_args' in text

@@ -144,7 +144,7 @@ def build_runtime(args, environ=os.environ) -> Runtime:
         provider = DemoProvider()
         provider.key_source = "demo"
         return Runtime(replace(cfg, poll_seconds=DEMO_POLL_S, num_keys=4), folder, provider, True, Session.REGULAR,
-                       [DEMO_BANNER] + warnings, mutex_name, True)
+                       [DEMO_BANNER] + warnings, mutex_name, True, num_keys=4)
     keys = env_keys or list(cfg.api_keys)                    # env wins; config.json "api_keys" is the fallback
     redact_keys = list(dict.fromkeys(env_keys + list(cfg.api_keys)))
     if redact_keys:
@@ -153,7 +153,12 @@ def build_runtime(args, environ=os.environ) -> Runtime:
     if keys:
         cfg = replace(cfg, num_keys=max(1, len(keys)))
         if len(keys) >= 4 and cfg.poll_seconds == 60:
-            cfg = replace(cfg, poll_seconds=15)
+            try:
+                check_budget(cfg.max_symbols, 15, num_keys=len(keys))
+            except BudgetError:
+                pass
+            else:
+                cfg = replace(cfg, poll_seconds=15)
         cfg, warnings = enforce_budget(cfg, folder, len(keys), warnings)
     provider = FinnhubProvider(keys) if keys else MockProvider({})
     provider.key_source = "environment" if env_keys else ("config.json" if cfg.api_keys else "none")
@@ -220,7 +225,7 @@ def run(argv=None) -> None:
     if raw_mutex is None:
         return                                  # a second copy exits silently
     res = {"mutex": MutexGuard(raw_mutex), "sched": None, "layer": None, "ctrl": None, "root": None,
-           "provider": None, "done": False, "restart": False}
+           "provider": None, "notifier": None, "view": None, "q": None, "done": False, "restart": False}
 
     def step(label, fn):                        # one failing teardown step must not skip the rest
         try:
@@ -232,12 +237,45 @@ def run(argv=None) -> None:
         if res["done"]:
             return
         res["done"] = True
+
+        def _stop_notifier():
+            n = res["notifier"]
+            if n is None:
+                return
+            stop_sound = getattr(n, "_stop_sound", None)
+            if callable(stop_sound):
+                stop_sound()
+            esc_h = getattr(n, "_esc_h", None)
+            if esc_h is not None and getattr(n, "t", None) is not None:
+                n.t.cancel(esc_h)
+                n._esc_h = None
+            b = getattr(n, "b", None)
+            if b is not None and callable(getattr(b, "popup_close", None)):
+                b.popup_close()
+
+        step("notifier", _stop_notifier)
+        if res["view"] is not None:
+            step("view cleanup", res["view"].cleanup)
         if res["sched"] is not None:
             step("scheduler", res["sched"].close)          # stops polling and closes the provider session
+            join_fn = getattr(res["sched"], "join", None)
+            if callable(join_fn):
+                is_alive = getattr(res["sched"], "is_alive", None)
+                if not callable(is_alive) or is_alive():
+                    step("scheduler join", lambda: join_fn(timeout=2.0))
         else:
             closer = getattr(res["provider"], "close", None)
             if callable(closer):
                 step("provider", closer)
+        if res["q"] is not None:
+            def _drain_q():
+                if res["ctrl"] is not None:
+                    res["ctrl"].drain(res["q"])
+                else:
+                    while not res["q"].empty():
+                        res["q"].get_nowait()
+            step("drain queue", _drain_q)
+            step("notifier", _stop_notifier)
         if res["layer"] is not None:
             step("layer", res["layer"].quit)
         if res["ctrl"] is not None:
@@ -266,7 +304,9 @@ def run(argv=None) -> None:
         holder = {}
         backends = WindowsBackends(popup=popup, flash_cb=lambda s, ms: holder["view"].flash(s, ms))
         notifier = Notifier(cfg, backends, TkTimers(root), utcnow)
+        res["notifier"] = notifier
         q = queue.Queue()
+        res["q"] = q
         ctrl = AppController(cfg, store, rt.provider, notifier, warnings=rt.warnings, polling_enabled=rt.polling,
                              session_override=rt.session_override)
         res["ctrl"] = ctrl
@@ -284,17 +324,7 @@ def run(argv=None) -> None:
 
         view = WidgetView(root, ctrl, layer, cfg.look, request_quit=quit_app, request_restart=restart_app)
         holder["view"] = view
-
-        def _on_notifier_change():
-            if not res["done"]:
-                root.after(0, view._refresh_mini)
-
-        def _on_inbox_change():
-            if not res["done"]:
-                root.after(0, view.refresh)
-
-        notifier.add_listener(_on_notifier_change)
-        ctrl.add_inbox_listener(_on_inbox_change)
+        res["view"] = view
         w, h = view.render()
         layer.attach(w, h, hook=cfg.hotkeys_enabled)
         if cfg.hotkeys_enabled:

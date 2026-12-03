@@ -188,16 +188,23 @@ if "%IS_DEMO%"=="0" if "%HAS_API_KEY%"=="0" (
 rem ---------------------------------------------------------------------------
 rem 7. Launch widget (demo, console/debug, or background pythonw)
 rem ---------------------------------------------------------------------------
-if /i "%CMD%"=="demo" (
-  if not "%~2"=="" set "MOCK_SPEED=%~2"
-  start "" ".venv\Scripts\pythonw.exe" "main.py" --mock %2 %3 %4 %5 %6 %7 %8 %9
-  exit /b 0
-)
-
+if /i "%CMD%"=="demo" goto :run_demo
 if /i "%CMD%"=="debug" goto :run_console
 if /i "%CMD%"=="console" goto :run_console
 
 start "" ".venv\Scripts\pythonw.exe" "main.py" %*
+exit /b 0
+
+:run_demo
+set "DEMO_ARG2=%~2"
+if "%DEMO_ARG2%"=="" goto :run_demo_all_args
+if "%DEMO_ARG2:~0,1%"=="-" goto :run_demo_all_args
+set "MOCK_SPEED=%DEMO_ARG2%"
+start "" ".venv\Scripts\pythonw.exe" "main.py" --mock %3 %4 %5 %6 %7 %8 %9
+exit /b 0
+
+:run_demo_all_args
+start "" ".venv\Scripts\pythonw.exe" "main.py" --mock %2 %3 %4 %5 %6 %7 %8 %9
 exit /b 0
 
 :run_console

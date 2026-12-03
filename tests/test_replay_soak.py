@@ -63,8 +63,8 @@ def test_soak_simulated_8_hours_memory_flat():
 
     def one_pass(n):
         nonlocal now
-        for i in range(n):
-            now = START + timedelta(minutes=i)
+        for _ in range(n):
+            now = now + timedelta(minutes=1)
             for t in mp.fetch_quotes(["AAPL", "TTWO"]):
                 s = next(x for x in st if x.symbol == t.symbol)
                 engine.process_tick(s, t, now, Session.REGULAR)

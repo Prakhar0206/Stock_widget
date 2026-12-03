@@ -668,14 +668,15 @@ def test_m9_validation_guards():
 
 
 # ---- M10: Tooltip clamping and idle pause while child dialog is open ------------------------
-def test_m10_tooltip_clamp_and_idle_pause_on_child_dialog(tmp_path, tk_root):
+def test_m10_tooltip_clamp_and_idle_pause_on_child_dialog(tmp_path, tk_root, monkeypatch):
+    import ui.widget as widget_mod
     ctrl, _, _, _ = _setup_controller(tmp_path, [_make_stock("AAPL", "SELL")])
     ctrl.on_ticks([_tick("AAPL", "205")], T0)
     view = WidgetView(tk_root, ctrl, _FakeLayer(), {})
     try:
         view.render()
         tk_root.update()
-        view._primary_work_area = lambda: (0, 0, 800, 600)
+        monkeypatch.setattr(widget_mod, "work_area_for_point", lambda _x, _y: (0, 0, 800, 600))
         view.show_tooltip("status_sun_moon", SimpleNamespace(x_root=795, y_root=595))
         tk_root.update_idletasks()
         assert view._tip_win is not None
@@ -861,13 +862,13 @@ def test_extended_hours_ph_rh_ah_columns_rollover_and_icons(tmp_path, tk_root):
     rv = ctrl.row_views(t_closed)[0]
     assert (rv.ph_price_text, rv.rh_price_text, rv.ah_price_text) == ("201.50", "204.00", "206.25")
 
-    # ET date rollover into next day's PRE updates PH while retaining last trading day's RH and AH
+    # ET date rollover into next day's PRE updates PH, clears stale previous-day AH, and retains last RH
     t_next_pre = datetime(2026, 10, 27, 8, 0, tzinfo=ET)
     ctrl.on_ticks([_tick("AAPL", "207.10", t=t_next_pre)], t_next_pre)
     rv = ctrl.row_views(t_next_pre)[0]
     assert rv.ph_price_text == "207.10"
     assert rv.rh_price_text == "204.00"
-    assert rv.ah_price_text == "206.25"
+    assert rv.ah_price_text == "—"
 
     # WidgetView canvas renders PH / RH / AH columns; MiniTrackerWindow shows compact single price
     view = WidgetView(tk_root, ctrl, _FakeLayer(), {}, now_fn=lambda: t_next_pre)
@@ -1006,7 +1007,7 @@ def test_h5_m10_editor_alert_dlg_dirty_idle_and_wheel_cleanup(tmp_path, tk_root)
         assert view.editing is True
     finally:
         if view.editing:
-            view.exit_edit()
+            view.exit_edit(force=True)
         assert tk_root.bind_all("<MouseWheel>")
         try:
             tk_root.unbind_all("<MouseWheel>")
@@ -1946,3 +1947,218 @@ def test_main_widget_header_gear_row_chips_closed_colors_and_legacy_look(tmp_pat
     finally:
         if view.editing:
             view.exit_edit()
+
+
+def test_h21_tooltip_work_area_for_point_and_fallbacks(tmp_path, tk_root, monkeypatch):
+    import ui.widget as widget_mod
+
+    ctrl, _, _, _ = _setup_controller(tmp_path, [_make_stock("AAPL", "SELL")])
+    ctrl.on_ticks([_tick("AAPL", "205")], T0)
+    sec_area = (1920, 0, 3840, 1040)
+    points = []
+    monkeypatch.setattr(widget_mod, "work_area_for_point", lambda x, y: (points.append((x, y)), sec_area)[1])
+
+    layer = _FakeLayer()
+    view = WidgetView(tk_root, ctrl, layer, {})
+    try:
+        view.render()
+        tk_root.update()
+        view.show_tooltip("status_sun_moon", SimpleNamespace(x_root=3835, y_root=1035))
+        tk_root.update_idletasks()
+        assert points == [(3835, 1035)]
+        tw, th = view._tip_win.winfo_reqwidth(), view._tip_win.winfo_reqheight()
+        assert 1920 <= view._tip_win.winfo_x() <= 3840 - tw
+        assert 0 <= view._tip_win.winfo_y() <= 1040 - th
+
+        # Fallback to layer.target_work_area() when work_area_for_point is unavailable
+        monkeypatch.setattr(widget_mod, "work_area_for_point", None)
+        layer.target_work_area = lambda: (100, 50, 900, 700)
+        view.show_tooltip("status_sun_moon", SimpleNamespace(x_root=895, y_root=695))
+        tk_root.update_idletasks()
+        tw, th = view._tip_win.winfo_reqwidth(), view._tip_win.winfo_reqheight()
+        assert 100 <= view._tip_win.winfo_x() <= 900 - tw
+        assert 50 <= view._tip_win.winfo_y() <= 700 - th
+
+        # Fallback to _primary_work_area() when layer has no target_work_area
+        delattr(layer, "target_work_area")
+        view._primary_work_area = lambda: (0, 0, 640, 480)
+        view.show_tooltip("status_sun_moon", SimpleNamespace(x_root=635, y_root=475))
+        tk_root.update_idletasks()
+        tw, th = view._tip_win.winfo_reqwidth(), view._tip_win.winfo_reqheight()
+        assert 0 <= view._tip_win.winfo_x() <= 640 - tw
+        assert 0 <= view._tip_win.winfo_y() <= 480 - th
+    finally:
+        view.cleanup()
+
+
+def test_m15_m18_view_cleanup_and_main_shutdown_lifecycle(tmp_path, tk_root, monkeypatch):
+    import desktop_layer as dl
+    import store as store_mod
+    import ui.widget as widget_mod
+
+    ctrl, _, _, _ = _setup_controller(tmp_path, [_make_stock("AAPL", "SELL")])
+    view = WidgetView(tk_root, ctrl, _FakeLayer(), {})
+    assert len(ctrl._quote_listeners) == 1
+    assert len(ctrl._inbox_listeners) == 1
+    assert len(ctrl.notifier._listeners) == 1
+    view.cleanup()
+    assert len(ctrl._quote_listeners) == 0
+    assert len(ctrl._inbox_listeners) == 0
+    assert len(ctrl.notifier._listeners) == 0
+    # Idempotent and safe if scheduled callback runs after cleanup
+    view.cleanup()
+    view._on_quote_changed()
+    view._on_inbox_changed()
+    view._safe_refresh_mini()
+
+    # Verify main.run() has no duplicate listeners and shutdown() stops notifier, cleans up view, joins sched, drains q
+    events_order = []
+
+    class _DummyMutex:
+        def close(self):
+            events_order.append("mutex")
+
+    class _FakeLayerMain:
+        def __init__(self, root, look):
+            self.on_peek_change = None
+            self.quit_requested = False
+            self.wake_pending = False
+
+        def attach(self, w, h, hook=True):
+            pass
+
+        def register_hotkeys(self, spec):
+            return []
+
+        def poll(self):
+            pass
+
+        def pop_hotkeys(self):
+            return []
+
+        def fit(self, w, h):
+            pass
+
+        def quit(self):
+            events_order.append("layer_quit")
+
+    class _FakeSched:
+        def __init__(self, provider, get_symbols, q, cfg):
+            self.q = q
+            self.provider_session = None
+
+        def start(self):
+            pass
+
+        def run_call(self, fn, cb):
+            pass
+
+        def request_now(self):
+            pass
+
+        def close(self):
+            events_order.append("sched_close")
+
+        def is_alive(self):
+            return True
+
+        def join(self, timeout=None):
+            events_order.append(("sched_join", timeout))
+            self.q.put(("status", {"holiday": False}, T0))
+
+    class _SpyRoot(tk.Tk):
+        def mainloop(self, n=0):
+            # Trigger quit immediately after verifying no duplicate listener registration
+            events_order.append(("listeners", len(captured_ctrl._inbox_listeners), len(captured_notifier._listeners)))
+            captured_notifier._esc_h = self.after(5000, lambda: None)
+            captured_quit()
+
+        def destroy(self):
+            events_order.append("root_destroy")
+            super().destroy()
+
+    captured_ctrl = None
+    captured_notifier = None
+    captured_quit = None
+
+    orig_view_cls = widget_mod.WidgetView
+
+    class _SpyView(orig_view_cls):
+        def __init__(self, root, c, layer, look, request_quit=lambda: None, request_restart=None):
+            nonlocal captured_ctrl, captured_notifier, captured_quit
+            captured_ctrl = c
+            captured_notifier = c.notifier
+            captured_quit = request_quit
+            super().__init__(root, c, layer, look, request_quit=request_quit, request_restart=request_restart)
+
+        def cleanup(self):
+            events_order.append("view_cleanup")
+            super().cleanup()
+
+    monkeypatch.setattr(dl, "set_dpi_aware", lambda: None)
+    monkeypatch.setattr(dl, "single_instance", lambda _n: _DummyMutex())
+    monkeypatch.setattr(dl, "DesktopLayer", _FakeLayerMain)
+    monkeypatch.setattr(dl, "make_popup_window", lambda *a: 1)
+    monkeypatch.setattr(store_mod, "setup_logging", lambda _f: None)
+    monkeypatch.setattr(tk, "Tk", _SpyRoot)
+    import scheduler as sched_mod
+    monkeypatch.setattr(sched_mod, "Scheduler", _FakeSched)
+    monkeypatch.setattr(widget_mod, "WidgetView", _SpyView)
+
+    main_mod.run(["--mock", "--data-dir", str(tmp_path / "run_data")])
+
+    assert ("listeners", 1, 1) in events_order
+    assert "view_cleanup" in events_order
+    assert "sched_close" in events_order
+    assert ("sched_join", 2.0) in events_order
+    assert events_order.index("view_cleanup") < events_order.index("root_destroy")
+    assert events_order.index(("sched_join", 2.0)) < events_order.index("root_destroy")
+    assert captured_ctrl.provider_status == {"holiday": False}
+    assert captured_notifier._esc_h is None
+
+
+def test_h22_m9_m1_backend_hookups_in_main_and_app_core(tmp_path):
+    # H22: demo Runtime sets num_keys=4
+    rt_demo = main_mod.build_runtime(main_mod.parse_args(["--mock", "--data-dir", str(tmp_path / "demo")]), environ={})
+    assert rt_demo.num_keys == 4
+    assert rt_demo.cfg.num_keys == 4
+    assert rt_demo.cfg.poll_seconds == main_mod.DEMO_POLL_S
+
+    # M9: 4 keys with max_symbols exceeding 15s budget does NOT auto-upgrade 60 -> 15
+    d_big = tmp_path / "big_cap"
+    d_big.mkdir()
+    (d_big / "config.json").write_text(json.dumps({"max_symbols": 100, "poll_seconds": 60}), encoding="utf-8")
+    rt_big = main_mod.build_runtime(
+        main_mod.parse_args(["--data-dir", str(d_big)]),
+        environ={"FINNHUB_API_KEY": "k1,k2,k3,k4"},
+    )
+    try:
+        assert rt_big.cfg.poll_seconds == 60
+    finally:
+        rt_big.provider.close()
+
+    # M9: 4 keys with default max_symbols=30 fits 15s budget -> upgrades 60 -> 15
+    d_ok = tmp_path / "ok_cap"
+    d_ok.mkdir()
+    (d_ok / "config.json").write_text(json.dumps({"max_symbols": 30, "poll_seconds": 60}), encoding="utf-8")
+    rt_ok = main_mod.build_runtime(
+        main_mod.parse_args(["--data-dir", str(d_ok)]),
+        environ={"FINNHUB_API_KEY": "k1,k2,k3,k4"},
+    )
+    try:
+        assert rt_ok.cfg.poll_seconds == 15
+    finally:
+        rt_ok.provider.close()
+
+    # M1: ET date rollover clears pre_price/ah_price when session != CLOSED, preserves when CLOSED
+    ctrl, _, _, _ = _setup_controller(tmp_path / "m1", [_make_stock("AAPL", "SELL")], session_override=None)
+    fri_ah = datetime(2026, 10, 23, 17, 0, tzinfo=ET)
+    ctrl.on_ticks([_tick("AAPL", "205.50", pre="201.00", reg="204.00", ah="205.50", t=fri_ah)], fri_ah)
+    sat_closed = datetime(2026, 10, 24, 12, 0, tzinfo=ET)
+    ctrl.on_ticks([_tick("AAPL", "205.50", t=sat_closed)], sat_closed)
+    assert ctrl.rows["AAPL"].pre_price == Decimal("201.00")
+    assert ctrl.rows["AAPL"].ah_price == Decimal("205.50")
+    mon_pre = datetime(2026, 10, 26, 7, 0, tzinfo=ET)
+    ctrl.on_ticks([_tick("AAPL", "208.00", t=mon_pre)], mon_pre)
+    assert ctrl.rows["AAPL"].pre_price == Decimal("208.00")
+    assert ctrl.rows["AAPL"].ah_price is None

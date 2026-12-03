@@ -647,3 +647,124 @@ def test_threads_share_the_pool_without_losing_ticks():
     [t.join() for t in threads]
     assert not errs and len(out) == 20
     assert p.healthy_key_count() >= 3
+
+
+def test_m1_pre_market_does_not_leak_yesterday_post_price_while_closed_preserves():
+    import json as _json
+    from market_clock import ET
+    from models import PriceTick
+
+    fri = datetime(2026, 11, 13, 0, 0, tzinfo=ET)
+    mon = datetime(2026, 11, 16, 0, 0, tzinfo=ET)
+    ts_fri_post = int(fri.replace(hour=19, minute=45).timestamp())
+    ts_mon_pre = int(mon.replace(hour=8, minute=15).timestamp())
+    payload = {
+        "chart": {
+            "result": [{
+                "meta": {
+                    "chartPreviousClose": 195.0,
+                    "preMarketPrice": 198.50,
+                    "preMarketTime": ts_mon_pre,
+                    "postMarketPrice": 201.75,
+                    "postMarketTime": ts_fri_post,
+                    "currentTradingPeriod": {
+                        "pre": {"start": int(mon.replace(hour=4, minute=0).timestamp()),
+                                "end": int(mon.replace(hour=9, minute=30).timestamp())},
+                        "regular": {"start": int(mon.replace(hour=9, minute=30).timestamp()),
+                                    "end": int(mon.replace(hour=16, minute=0).timestamp())},
+                        "post": {"start": int(mon.replace(hour=16, minute=0).timestamp()),
+                                 "end": int(mon.replace(hour=20, minute=0).timestamp())},
+                    },
+                },
+                "timestamp": [ts_fri_post, ts_mon_pre],
+                "indicators": {"quote": [{"close": [201.75, 198.50]}]},
+            }]
+        }
+    }
+
+    class _YahooStub:
+        def get(self, url, params=None, timeout=None):
+            return Resp(200, _json.dumps(payload))
+
+        def close(self):
+            pass
+
+    p, _, clock = make(["k1"])
+    p._uses_real_http = True
+    p._yahoo_s = _YahooStub()
+    base = PriceTick("AAPL", Decimal("200.00"), Decimal("195.00"), None, None, None, None,
+                     clock.now(), clock.now(), "finnhub")
+
+    p.current_session = "PRE"
+    t_pre = p._apply_yahoo_extended("AAPL", base)
+    assert t_pre.pre_price == Decimal("198.50")
+    assert t_pre.ah_price is None
+    assert t_pre.price == Decimal("198.50")
+
+    p.current_session = "CLOSED"
+    t_closed = p._apply_yahoo_extended("AAPL", base)
+    assert t_closed.ah_price == Decimal("201.75")
+
+
+def test_m6_usable_key_count_vs_healthy_key_count():
+    s = FakeSession(by_key={"k1": Resp(429, "{}")})
+    p, _, clock = make(["k1", "k2", "k3", "k4"], session=s)
+    p.fetch_quotes(["AAPL"])
+    assert p.usable_key_count() == 3
+    assert p.healthy_key_count() == 3
+
+    # Cooldown timer expires before k1's next attempt: usable returns to 4 while healthy stays 3 (Spec 3.4)
+    clock.advance(61.0)
+    assert p.usable_key_count() == 4
+    assert p.healthy_key_count() == 3
+
+
+def test_m7_get_does_not_fail_over_on_network_or_malformed():
+    s_net = FakeSession(by_key={"k1": TimeoutError("boom")})
+    p_net, _, _ = make(["k1", "k2", "k3"], session=s_net)
+    with pytest.raises(NetworkFailure):
+        p_net.fetch_market_status()
+    assert tokens(s_net) == ["k1"]
+
+    s_mal = FakeSession(by_key={"k1": Resp(200, "not-json")})
+    p_mal, _, _ = make(["k1", "k2", "k3"], session=s_mal)
+    with pytest.raises(MalformedResponse):
+        p_mal.fetch_market_status()
+    assert tokens(s_mal) == ["k1"]
+
+    # RateLimited still fails over in _get()
+    s_rl = FakeSession(by_key={"k1": Resp(429, "{}"), "k2": Resp(200, '{"isOpen": true}')})
+    p_rl, _, _ = make(["k1", "k2"], session=s_rl)
+    assert p_rl.fetch_market_status()["isOpen"] is True
+    assert tokens(s_rl) == ["k1", "k2"]
+
+
+def test_m8_lock_released_before_io_and_real_http_passes_per_request_headers():
+    seen = []
+
+    class _LockProbeSession:
+        def __init__(self, accept_headers):
+            self.headers = {}
+            self.accept_headers = accept_headers
+            self.provider = None
+
+        def get(self, url, params=None, timeout=None, **kw):
+            seen.append((self.provider._lock.locked(), kw.get("headers")))
+            return Resp(200, GOOD)
+
+        def close(self):
+            pass
+
+    s_fake = _LockProbeSession(accept_headers=False)
+    p_fake, _, _ = make(["k1", "k2"], session=s_fake)
+    s_fake.provider = p_fake
+    p_fake.fetch_quotes(["AAPL"])
+    assert seen[-1] == (False, None)
+    assert s_fake.headers["X-Finnhub-Token"] == "k1"
+
+    s_real = _LockProbeSession(accept_headers=True)
+    p_real, _, _ = make(["k1", "k2"], session=s_real)
+    p_real._uses_real_http = True
+    s_real.provider = p_real
+    p_real.fetch_quotes(["AAPL"])
+    assert seen[-1] == (False, {"X-Finnhub-Token": "k1"})

@@ -5,6 +5,7 @@ from __future__ import annotations
 import time
 import tkinter as tk
 import tkinter.font as tkfont
+from tkinter import messagebox
 from typing import Callable
 
 from ui.common import (ACCENT, AMBER, BG, BG2, BTN, DIM, FG, GREEN, GREY,
@@ -13,6 +14,11 @@ from ui.editor import AddStockDialog, AlertDialog, ApiKeysStatusDialog, ChoiceDi
 from ui.inbox import AlertInboxDialog
 from ui.mini_tracker import MiniTrackerWindow, rounded_rect_points
 from market_clock import utcnow
+
+try:
+    from desktop_layer import work_area_for_point
+except ImportError:
+    work_area_for_point = None
 
 # "monitor" is optional: None = stay on the monitor the widget is on, "primary", or a 0-based index
 # (0 = primary, then left-to-right). It is ignored when pos_x/pos_y are set.
@@ -32,7 +38,17 @@ TOGGLE_W, TOGGLE_H, TOGGLE_GAP = 32, 16, 12      # Mini Tracker switch (far righ
 TOGGLE_OFF = {"track": BG2, "outline": MUTED, "thumb": FG, "thumb_outline": ""}
 TOGGLE_ON = {"track": ACCENT, "outline": ACCENT, "thumb": "#FFFFFF", "thumb_outline": ""}
 IDLE_EDIT_S = 60
-_EDIT_DIALOG_TYPES = (AddStockDialog, AlertDialog, ApiKeysStatusDialog, ChoiceDialog, AlertInboxDialog)
+_EDIT_DIALOG_TYPES = (AddStockDialog, AlertDialog, ApiKeysStatusDialog, ChoiceDialog)
+_STATIC_TOOLTIP_TAGS = (
+    "status_sun_moon",
+    "status_heartbeat",
+    "status_clocks",
+    "status_problem_0",
+    "status_problem_1",
+    "status_problem_2",
+    "status_problem_overflow",
+    "status_muted",
+)
 
 
 def merged_look(cfg_look: dict) -> dict:
@@ -78,11 +94,13 @@ class EditPanel(tk.Frame):
         self.lbl_warn.pack(fill="x", padx=12)
         bottom = tk.Frame(self, bg=BG)
         bottom.pack(side="bottom", fill="x", padx=10, pady=(0, 8))
-        self.btn_restart = button(bottom, "↻", view.request_restart)
+        self._restart_tip_win: tk.Toplevel | None = None
+        self._restart_tip_lbl: tk.Label | None = None
+        self.btn_restart = button(bottom, "↻", view._on_restart_click)
         self.btn_restart.config(padx=8)
         self.btn_restart.pack(side="right")
-        self.btn_restart.bind("<Enter>", lambda _e: self.lbl_head.config(text="Restart widget"))
-        self.btn_restart.bind("<Leave>", lambda _e: self.refresh())
+        self.btn_restart.bind("<Enter>", self._show_restart_tip)
+        self.btn_restart.bind("<Leave>", self._hide_restart_tip)
         wrap = tk.Frame(self, bg=BG)
         wrap.pack(fill="both", expand=True, padx=6, pady=6)
         self.canvas = tk.Canvas(wrap, bg=BG, highlightthickness=0, width=660, height=100)
@@ -103,7 +121,7 @@ class EditPanel(tk.Frame):
             except tk.TclError:
                 pass
             self._wheel_bind_id = None
-        for attr in ("_add_dlg", "_keys_dlg"):
+        for attr in ("_add_dlg", "_keys_dlg", "_restart_tip_win"):
             dlg = getattr(self, attr, None)
             if dlg is not None:
                 try:
@@ -113,6 +131,47 @@ class EditPanel(tk.Frame):
                     pass
                 setattr(self, attr, None)
         super().destroy()
+
+    def _show_restart_tip(self, event=None) -> None:
+        try:
+            if not self.btn_restart.winfo_exists():
+                return
+            if self._restart_tip_win is None or not self._restart_tip_win.winfo_exists():
+                self._restart_tip_win = tk.Toplevel(self.view.root, bg="#111827", bd=1, relief="solid")
+                self._restart_tip_win.overrideredirect(True)
+                try:
+                    self._restart_tip_win.attributes("-topmost", True)
+                except tk.TclError:
+                    pass
+                self._restart_tip_lbl = tk.Label(
+                    self._restart_tip_win, text="Restart widget", bg="#111827", fg="#F9FAFB",
+                    font=self.view.fs, padx=6, pady=2, justify="left",
+                )
+                self._restart_tip_lbl.pack()
+            if event is not None and hasattr(event, "x_root") and hasattr(event, "y_root"):
+                px, py = int(event.x_root), int(event.y_root)
+                x, y = px + 10, py + 16
+            else:
+                px = self.btn_restart.winfo_rootx()
+                py = self.btn_restart.winfo_rooty() - 26
+                x, y = px, py
+            self._restart_tip_win.update_idletasks()
+            tw = self._restart_tip_win.winfo_reqwidth()
+            th = self._restart_tip_win.winfo_reqheight()
+            l, t, r, b = self.view._tooltip_work_area(px, py)
+            x = max(l, min(x, r - tw))
+            y = max(t, min(y, b - th))
+            self._restart_tip_win.geometry(f"+{x}+{y}")
+            self._restart_tip_win.deiconify()
+        except tk.TclError:
+            pass
+
+    def _hide_restart_tip(self, _event=None) -> None:
+        if self._restart_tip_win is not None:
+            try:
+                self._restart_tip_win.withdraw()
+            except tk.TclError:
+                pass
 
     def _wheel(self, e):
         try:
@@ -250,6 +309,7 @@ class EditPanel(tk.Frame):
             head.config(text=text, fg=COLORS.get(rv.color, FG), bg=FLASH_BG if rv.symbol in flashing else BG2)
         if self.editor is not None and self.editor.winfo_exists():
             self.editor.refresh_price_line()
+            self.editor.refresh_alerts_if_changed()
 
     def schedule_resize(self):
         if self._resize_job is None:
@@ -301,10 +361,13 @@ class WidgetView:
         self.canvas.pack()
         self.panel = None
         self._flash: dict = {}
+        self._flash_jobs: list[str] = []
         self._last_activity = time.monotonic()
         self._idle_job = None
         self._clock_job = None
         self._pulse_job = None
+        self._mini_init_job = None
+        self._cleaned_up = False
         self._last_seen_heartbeat = None
         self._hb_core_id = None
         self._hb_ring_id = None
@@ -313,29 +376,122 @@ class WidgetView:
         self._hb_color = "green"
         self._hb_dim = False
         self.tooltips: dict[str, str] = {}         # canvas tag -> tooltip text
+        self._bound_tooltip_tags: set[str] = set()
+        self._inbox_items: dict | None = None
+        self._gear_items: dict | None = None
         self._active_tooltip_tag: str | None = None
         self._tip_win: tk.Toplevel | None = None
         self._tip_lbl: tk.Label | None = None
         self.mini: MiniTrackerWindow | None = None
         self.inbox_dlg: AlertInboxDialog | None = None
         self.hidden: bool = False
+        self._bind_static_tags()
         try:
             self.layer.on_peek_change = self._on_peek_change
         except Exception:
             pass
-        self.ctrl.add_quote_listener(lambda: self.root.after(0, self._refresh_mini))
+        self._quote_listener = self._schedule_quote_refresh
+        self._inbox_listener = self._schedule_inbox_refresh
+        self._notifier_listener = self._schedule_mini_refresh
+        self.ctrl.add_quote_listener(self._quote_listener)
         if callable(getattr(self.ctrl, "add_inbox_listener", None)):
-            self.ctrl.add_inbox_listener(lambda: self.root.after(0, self._on_inbox_changed))
+            self.ctrl.add_inbox_listener(self._inbox_listener)
         if callable(getattr(getattr(self.ctrl, "notifier", None), "add_listener", None)):
-            self.ctrl.notifier.add_listener(lambda: self.root.after(0, self._refresh_mini))
+            self.ctrl.notifier.add_listener(self._notifier_listener)
         try:
             if self.ctrl.get_mini_tracker_state().get("enabled"):
-                self.root.after(100, self.toggle_mini)
+                self._mini_init_job = self.root.after(100, self._safe_init_mini)
         except Exception:
             pass
         root.bind_all("<Button>", self._touch, add="+")
         root.bind_all("<Key>", self._touch, add="+")
         root.bind_all("<Escape>", self._escape, add="+")
+
+    def _root_exists(self) -> bool:
+        try:
+            return bool(self.root.winfo_exists())
+        except tk.TclError:
+            return False
+
+    def _schedule_quote_refresh(self) -> None:
+        if not self._cleaned_up and self._root_exists():
+            try:
+                self.root.after(0, self._on_quote_changed)
+            except tk.TclError:
+                pass
+
+    def _schedule_inbox_refresh(self) -> None:
+        if not self._cleaned_up and self._root_exists():
+            try:
+                self.root.after(0, self._on_inbox_changed)
+            except tk.TclError:
+                pass
+
+    def _schedule_mini_refresh(self) -> None:
+        if not self._cleaned_up and self._root_exists():
+            try:
+                self.root.after(0, self._safe_refresh_mini)
+            except tk.TclError:
+                pass
+
+    def _on_quote_changed(self) -> None:
+        if self._cleaned_up or not self._root_exists():
+            return
+        self._refresh_mini()
+        self._refresh_inbox_prices()
+
+    def _safe_refresh_mini(self) -> None:
+        if self._cleaned_up or not self._root_exists():
+            return
+        self._refresh_mini()
+
+    def _safe_init_mini(self) -> None:
+        self._mini_init_job = None
+        if self._cleaned_up or not self._root_exists():
+            return
+        self.toggle_mini()
+
+    def cleanup(self) -> None:
+        """Unregister controller/notifier listeners and cancel active Tk timers."""
+        if self._cleaned_up:
+            return
+        self._cleaned_up = True
+        rm_quote = getattr(self.ctrl, "remove_quote_listener", None)
+        if callable(rm_quote):
+            rm_quote(self._quote_listener)
+        rm_inbox = getattr(self.ctrl, "remove_inbox_listener", None)
+        if callable(rm_inbox):
+            rm_inbox(self._inbox_listener)
+        notifier = getattr(self.ctrl, "notifier", None)
+        rm_notifier = getattr(notifier, "remove_listener", None)
+        if callable(rm_notifier):
+            rm_notifier(self._notifier_listener)
+        for attr in ("_idle_job", "_clock_job", "_pulse_job", "_mini_init_job"):
+            job = getattr(self, attr, None)
+            if job is not None:
+                try:
+                    self.root.after_cancel(job)
+                except tk.TclError:
+                    pass
+                setattr(self, attr, None)
+        for job in self._flash_jobs:
+            try:
+                self.root.after_cancel(job)
+            except tk.TclError:
+                pass
+        self._flash_jobs.clear()
+        if self._tip_win is not None:
+            try:
+                if self._tip_win.winfo_exists():
+                    self._tip_win.destroy()
+            except tk.TclError:
+                pass
+            self._tip_win = None
+        if self.panel is not None:
+            try:
+                self.panel._hide_restart_tip()
+            except Exception:
+                pass
 
     # ---- normal view -------------------------------------------------------------------------------
     @property
@@ -365,12 +521,23 @@ class WidgetView:
         return set(self._flash)
 
     def flash(self, symbol: str, ms: int = 2000):
+        if self._cleaned_up or not self._root_exists():
+            return
         self._flash[symbol] = time.monotonic() + ms / 1000
         self.refresh()
         self._refresh_mini()
-        self.root.after(ms + 60, lambda: (self.refresh(), self._refresh_mini()))
+        job = self.root.after(ms + 60, self._on_flash_end)
+        self._flash_jobs.append(job)
+
+    def _on_flash_end(self):
+        if self._cleaned_up or not self._root_exists():
+            return
+        self.refresh()
+        self._refresh_mini()
 
     def refresh(self):
+        if self._cleaned_up or not self._root_exists():
+            return
         if self.hidden and not self.peeking:
             return
         if self.editing:
@@ -379,6 +546,7 @@ class WidgetView:
             self.render()
         if not self.hidden:
             self._refresh_mini()
+            self._refresh_inbox_prices()
 
     def _t(self, x, y, text, fill, font, anchor="nw", width=None, tags=()):
         c, lk = self.canvas, self.look
@@ -390,13 +558,39 @@ class WidgetView:
             c.create_text(x + o, y + o, text=text, fill=lk["shadow_color"], font=font, anchor=anchor, **kw)
         return c.create_text(x, y, text=text, fill=fill, font=font, anchor=anchor, **kw)
 
-    # ---- hover tooltips ----------------------------------------------------------------------------
+    # ---- hover tooltips & static tag bindings -----------------------------------------------------
+    def _bind_static_tags(self) -> None:
+        c = self.canvas
+        for tag in _STATIC_TOOLTIP_TAGS:
+            c.tag_bind(tag, "<Enter>", lambda e, t=tag: self.show_tooltip(t, e))
+            c.tag_bind(tag, "<Leave>", lambda _e, t=tag: self.hide_tooltip(t))
+            self._bound_tooltip_tags.add(tag)
+
+        c.tag_bind("status_inbox_badge", "<Enter>", self._on_inbox_enter)
+        c.tag_bind("status_inbox_badge", "<Leave>", self._on_inbox_leave)
+        c.tag_bind("status_inbox_badge", "<ButtonPress-1>", lambda _e: "break")
+        c.tag_bind("status_inbox_badge", "<ButtonRelease-1>", self._on_inbox_release)
+        self._bound_tooltip_tags.add("status_inbox_badge")
+
+        c.tag_bind("status_mini_tracker", "<Enter>", self._on_mini_enter)
+        c.tag_bind("status_mini_tracker", "<Leave>", self._on_mini_leave)
+        c.tag_bind("status_mini_tracker", "<Button-1>", self.on_mini_toggle_click)
+        self._bound_tooltip_tags.add("status_mini_tracker")
+
+        c.tag_bind("status_settings_gear", "<Enter>", self._on_gear_enter)
+        c.tag_bind("status_settings_gear", "<Leave>", self._on_gear_leave)
+        c.tag_bind("status_settings_gear", "<ButtonPress-1>", lambda _e: "break")
+        c.tag_bind("status_settings_gear", "<ButtonRelease-1>", self._on_gear_release)
+        self._bound_tooltip_tags.add("status_settings_gear")
+
     def _bind_tooltip(self, tag: str, text: str) -> None:
         if not text:
             return
         self.tooltips[tag] = text
-        self.canvas.tag_bind(tag, "<Enter>", lambda e, t=tag: self.show_tooltip(t, e))
-        self.canvas.tag_bind(tag, "<Leave>", lambda e, t=tag: self.hide_tooltip(t))
+        if tag not in self._bound_tooltip_tags:
+            self.canvas.tag_bind(tag, "<Enter>", lambda e, t=tag: self.show_tooltip(t, e))
+            self.canvas.tag_bind(tag, "<Leave>", lambda _e, t=tag: self.hide_tooltip(t))
+            self._bound_tooltip_tags.add(tag)
 
     def _primary_work_area(self) -> tuple[int, int, int, int]:
         try:
@@ -404,6 +598,24 @@ class WidgetView:
             return work_area()
         except Exception:
             return 0, 0, max(1, self.root.winfo_screenwidth()), max(1, self.root.winfo_screenheight())
+
+    def _tooltip_work_area(self, x: int, y: int) -> tuple[int, int, int, int]:
+        if work_area_for_point is not None:
+            try:
+                wl, wt, wr, wb = work_area_for_point(int(x), int(y))
+                if wr > wl and wb > wt:
+                    return wl, wt, wr, wb
+            except Exception:
+                pass
+        target_fn = getattr(self.layer, "target_work_area", None)
+        if callable(target_fn):
+            try:
+                wl, wt, wr, wb = target_fn()
+                if wr > wl and wb > wt:
+                    return wl, wt, wr, wb
+            except Exception:
+                pass
+        return self._primary_work_area()
 
     def show_tooltip(self, tag: str, event=None) -> str:
         """Display a crisp single-line tooltip for `tag`. Returns the tooltip text."""
@@ -427,16 +639,18 @@ class WidgetView:
             else:
                 self._tip_lbl.config(text=text)
             if event is not None and hasattr(event, "x_root") and hasattr(event, "y_root"):
-                x = event.x_root + 10
-                y = event.y_root + 16
+                px, py = int(event.x_root), int(event.y_root)
+                x = px + 10
+                y = py + 16
             else:
                 bbox = self.canvas.bbox(tag) or (0, 0, 0, 0)
-                x = self.canvas.winfo_rootx() + bbox[0]
-                y = self.canvas.winfo_rooty() + bbox[3] + 4
+                px = self.canvas.winfo_rootx() + bbox[0]
+                py = self.canvas.winfo_rooty() + bbox[3] + 4
+                x, y = px, py
             self._tip_win.update_idletasks()
             tw = self._tip_win.winfo_reqwidth()
             th = self._tip_win.winfo_reqheight()
-            l, t, r, b = self._primary_work_area()
+            l, t, r, b = self._tooltip_work_area(px, py)
             x = max(l, min(x, r - tw))
             y = max(t, min(y, b - th))
             self._tip_win.geometry(f"+{x}+{y}")
@@ -566,6 +780,8 @@ class WidgetView:
 
         c.delete("all")
         self.tooltips.clear()
+        self._inbox_items = None
+        self._gear_items = None
         pad, gap = lk["padding"], 10
         text_h = f.metrics("linespace")
         lh = text_h + 2
@@ -824,6 +1040,8 @@ class WidgetView:
         return 0
 
     def _on_inbox_changed(self) -> None:
+        if self._cleaned_up or not self._root_exists():
+            return
         if not self.hidden:
             self.refresh()
         if self.inbox_dlg is not None:
@@ -834,6 +1052,17 @@ class WidgetView:
                     self.inbox_dlg = None
             except tk.TclError:
                 self.inbox_dlg = None
+
+    def _refresh_inbox_prices(self) -> None:
+        if self.inbox_dlg is None:
+            return
+        try:
+            if self.inbox_dlg.winfo_exists():
+                self.inbox_dlg.refresh_prices()
+            else:
+                self.inbox_dlg = None
+        except tk.TclError:
+            self.inbox_dlg = None
 
     def open_alert_inbox(self) -> None:
         if self.hidden:
@@ -858,7 +1087,7 @@ class WidgetView:
             place_anchor=anchor,
         )
 
-    def open_alert_editor(self, symbol: str, _alert_id: str = "") -> None:
+    def open_alert_editor(self, symbol: str, alert_id: str = "") -> None:
         if self.inbox_dlg is not None:
             try:
                 if self.inbox_dlg.winfo_exists():
@@ -867,6 +1096,43 @@ class WidgetView:
                 pass
             self.inbox_dlg = None
         self.open_stock_editor(symbol)
+        if alert_id and self.panel is not None and self.panel.editor is not None and self.panel.editor.winfo_exists():
+            stock = self.ctrl.stock(symbol)
+            alert = next((a for a in stock.alerts if a.id == alert_id), None) if stock else None
+            if alert is not None:
+                self.panel.editor._open_alert(alert)
+
+    def _on_inbox_enter(self, e) -> None:
+        self.show_tooltip("status_inbox_badge", e)
+        c = self.canvas
+        items = self._inbox_items
+        try:
+            c.config(cursor="hand2")
+            if items:
+                c.itemconfig(items["lbl"], fill="#FFFFFF")
+                if not self.transparent:
+                    c.itemconfig(items["bg"], fill="#78350F" if items["has_unread"] else BTN)
+        except tk.TclError:
+            pass
+
+    def _on_inbox_leave(self, _e) -> None:
+        self.hide_tooltip("status_inbox_badge")
+        c = self.canvas
+        items = self._inbox_items
+        try:
+            c.config(cursor="")
+            if items:
+                c.itemconfig(items["lbl"], fill=items["fg"])
+                if not self.transparent:
+                    c.itemconfig(items["bg"], fill=items["base_fill"])
+        except tk.TclError:
+            pass
+
+    def _on_inbox_release(self, e) -> None:
+        bbox = self.canvas.bbox("status_inbox_badge")
+        if bbox and bbox[0] <= e.x <= bbox[2] and bbox[1] <= e.y <= bbox[3]:
+            self.hide_tooltip()
+            self.open_alert_inbox()
 
     def _draw_inbox_badge(self, x2: int, cy: int, w: int, count: int) -> None:
         c, tag = self.canvas, "status_inbox_badge"
@@ -885,39 +1151,37 @@ class WidgetView:
             (bx1 + bx2) // 2, cy, text=txt, fill=fg,
             font=self.fs, anchor="center", tags=(tag, "inbox_badge_label"),
         )
+        self._inbox_items = {
+            "bg": bg_poly,
+            "lbl": lbl,
+            "fg": fg,
+            "base_fill": base_fill,
+            "has_unread": has_unread,
+        }
         self._bind_tooltip(
             tag,
             f"Alerts Inbox: {count} unacknowledged" if has_unread else "Alerts Inbox (all caught up)",
         )
-
-        def _on_enter(_e):
-            c.config(cursor="hand2")
-            c.itemconfig(lbl, fill="#FFFFFF")
-            if not self.transparent:
-                c.itemconfig(bg_poly, fill="#78350F" if has_unread else BTN)
-
-        def _on_leave(_e):
-            c.config(cursor="")
-            c.itemconfig(lbl, fill=fg)
-            if not self.transparent:
-                c.itemconfig(bg_poly, fill=base_fill)
-
-        def _on_release(e):
-            bbox = c.bbox(tag)
-            if bbox and bbox[0] <= e.x <= bbox[2] and bbox[1] <= e.y <= bbox[3]:
-                self.hide_tooltip()
-                self.open_alert_inbox()
-
-        c.tag_bind(tag, "<Enter>", _on_enter, add="+")
-        c.tag_bind(tag, "<Leave>", _on_leave, add="+")
-        c.tag_bind(tag, "<ButtonPress-1>", lambda _e: "break")
-        c.tag_bind(tag, "<ButtonRelease-1>", _on_release)
 
     @property
     def mini_open(self) -> bool:
         if self.mini is not None and not self.mini.winfo_exists():
             self.mini = None                       # closed behind our back: stay in sync
         return self.mini is not None
+
+    def _on_mini_enter(self, e) -> None:
+        self.show_tooltip("status_mini_tracker", e)
+        try:
+            self.canvas.config(cursor="hand2")
+        except tk.TclError:
+            pass
+
+    def _on_mini_leave(self, _e) -> None:
+        self.hide_tooltip("status_mini_tracker")
+        try:
+            self.canvas.config(cursor="")
+        except tk.TclError:
+            pass
 
     def _draw_mini_toggle(self, x1: int, cy: int, on: bool) -> None:
         """Pill switch matching reference design:
@@ -941,13 +1205,41 @@ class WidgetView:
         c.create_oval(tx, y1 + m, tx + d, y1 + m + d, fill=st["thumb"], outline=st.get("thumb_outline", ""),
                       width=1, tags=(tag, "mini_toggle_thumb"))
         self._bind_tooltip(tag, "Disable Mini Tracker" if on else "Enable Mini Tracker")
-        c.tag_bind(tag, "<Button-1>", self.on_mini_toggle_click)
-        c.tag_bind(tag, "<Enter>", lambda e: c.config(cursor="hand2"), add="+")
-        c.tag_bind(tag, "<Leave>", lambda e: c.config(cursor=""), add="+")
 
     def on_mini_toggle_click(self, event=None) -> None:
         self.hide_tooltip()
         self.toggle_mini()
+
+    def _on_gear_enter(self, e) -> None:
+        self.show_tooltip("status_settings_gear", e)
+        c = self.canvas
+        items = self._gear_items
+        try:
+            c.config(cursor="hand2")
+            if items:
+                c.itemconfig(items["glyph"], fill="#FFFFFF")
+                if not self.transparent:
+                    c.itemconfig(items["bg"], fill=BTN)
+        except tk.TclError:
+            pass
+
+    def _on_gear_leave(self, _e) -> None:
+        self.hide_tooltip("status_settings_gear")
+        c = self.canvas
+        items = self._gear_items
+        try:
+            c.config(cursor="")
+            if items:
+                c.itemconfig(items["glyph"], fill=MUTED)
+                if not self.transparent:
+                    c.itemconfig(items["bg"], fill=BG2)
+        except tk.TclError:
+            pass
+
+    def _on_gear_release(self, e) -> None:
+        bbox = self.canvas.bbox("status_settings_gear")
+        if bbox and bbox[0] <= e.x <= bbox[2] and bbox[1] <= e.y <= bbox[3]:
+            self.on_settings_gear_click()
 
     def _draw_settings_gear(self, x2: int, cy: int, w: int = 18) -> None:
         """Compact ⚙ icon button right beside the Mini toggle to enter Edit Mode."""
@@ -965,29 +1257,8 @@ class WidgetView:
             font=(self.look["font"], max(11, self.look["size"] + 1)),
             anchor="center", tags=(tag, "settings_gear_icon"),
         )
+        self._gear_items = {"bg": bg_poly, "glyph": glyph}
         self._bind_tooltip(tag, "Settings / Edit Mode (Alt+Shift+W)")
-
-        def _on_enter(_e):
-            c.config(cursor="hand2")
-            c.itemconfig(glyph, fill="#FFFFFF")
-            if not self.transparent:
-                c.itemconfig(bg_poly, fill=BTN)
-
-        def _on_leave(_e):
-            c.config(cursor="")
-            c.itemconfig(glyph, fill=MUTED)
-            if not self.transparent:
-                c.itemconfig(bg_poly, fill=BG2)
-
-        def _on_release(e):
-            bbox = c.bbox(tag)
-            if bbox and bbox[0] <= e.x <= bbox[2] and bbox[1] <= e.y <= bbox[3]:
-                self.on_settings_gear_click()
-
-        c.tag_bind(tag, "<Enter>", _on_enter, add="+")
-        c.tag_bind(tag, "<Leave>", _on_leave, add="+")
-        c.tag_bind(tag, "<ButtonPress-1>", lambda _e: "break")
-        c.tag_bind(tag, "<ButtonRelease-1>", _on_release)
 
     def on_settings_gear_click(self, event=None) -> None:
         self.hide_tooltip()
@@ -996,11 +1267,15 @@ class WidgetView:
     # ---- clock tick: refresh status & age tooltips -----------------------------------------------
     def start_clock(self):
         def tick():
+            if self._cleaned_up or not self._root_exists():
+                self._clock_job = None
+                return
             try:
                 self.refresh()
             finally:                               # one failed refresh must not stop the clock
-                now = time.time()
-                self._clock_job = self.root.after(int((15 - now % 15) * 1000) + 50, tick)
+                if not self._cleaned_up and self._root_exists():
+                    now = time.time()
+                    self._clock_job = self.root.after(int((15 - now % 15) * 1000) + 50, tick)
         tick()
 
     # ---- edit mode ---------------------------------------------------------------------------------
@@ -1031,9 +1306,28 @@ class WidgetView:
         self._touch()
         self._schedule_idle()
 
-    def exit_edit(self, *, hide_after: bool = False):
-        if not self.editing:
+    def _confirm_discard_unsaved(self) -> bool:
+        if not self._has_unsaved_editor_changes():
+            return True
+        sym = self.panel.open_symbol if (self.panel is not None and self.panel.open_symbol) else "this stock"
+        return bool(messagebox.askyesno(
+            "Unsaved changes",
+            f"Discard unsaved changes to {sym}?",
+            parent=self.root,
+        ))
+
+    def _on_restart_click(self) -> None:
+        if not self._confirm_discard_unsaved():
+            self._touch()
             return
+        self.request_restart()
+
+    def exit_edit(self, *, hide_after: bool = False, force: bool = False) -> bool:
+        if not self.editing:
+            return True
+        if not force and not self._confirm_discard_unsaved():
+            self._touch()
+            return False
         for w in list(self.root.winfo_children()):
             if isinstance(w, _EDIT_DIALOG_TYPES):
                 w.destroy()
@@ -1047,17 +1341,22 @@ class WidgetView:
         if not hide_after:
             self.layer.set_interactive(False)          # back on the desktop layer
             self.render()
+        return True
 
     def _touch(self, event=None):
+        if self._cleaned_up:
+            return
         self._last_activity = time.monotonic()
 
     def _escape(self, event):
+        if self._cleaned_up or not self._root_exists():
+            return
         try:
             on_root = event.widget.winfo_toplevel() is self.root
         except (tk.TclError, AttributeError, KeyError):
             return
         if self.editing and on_root:
-            self.exit_edit()                        # Esc leaves immediately
+            self.exit_edit()                        # Esc leaves immediately (or prompts if unsaved)
 
     def _has_open_edit_dialog(self) -> bool:
         containers = [self.root]
@@ -1115,7 +1414,7 @@ class WidgetView:
                     pass
                 self.inbox_dlg = None
             if self.editing:
-                self.exit_edit(hide_after=True)
+                self.exit_edit(hide_after=True, force=True)
             if self.mini_open:
                 self.mini.set_privacy_hidden(True)
             setter = getattr(self.layer, "set_hidden", None)
