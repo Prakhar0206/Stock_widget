@@ -1016,6 +1016,8 @@ def test_h5_m10_editor_alert_dlg_dirty_idle_and_wheel_cleanup(tmp_path, tk_root)
 
 
 def test_l7_startup_order_single_instance_and_logging_before_runtime(tmp_path, monkeypatch):
+    import hashlib
+    import os
     import desktop_layer as dl
     import store as store_mod
 
@@ -1026,7 +1028,8 @@ def test_l7_startup_order_single_instance_and_logging_before_runtime(tmp_path, m
     monkeypatch.setattr(store_mod, "setup_logging", lambda folder: called.append("setup_logging"))
     monkeypatch.setattr(main_mod, "build_runtime", lambda *_a, **_kw: called.append("build_runtime"))
     main_mod.run(["--data-dir", str(tmp_path)])
-    assert called == ["dpi", ("single_instance", "Local\\StockAlertWidget_SingleInstance")]
+    expected_digest = hashlib.sha256(os.path.normcase(str(tmp_path.resolve())).encode("utf-8")).hexdigest()[:12]
+    assert called == ["dpi", ("single_instance", f"Local\\StockAlertWidget_SingleInstance_{expected_digest}")]
 
     # 2. Primary instance calls single_instance -> setup_logging -> build_runtime in order
     class _DummyMutex:
@@ -2067,6 +2070,16 @@ def test_m15_m18_view_cleanup_and_main_shutdown_lifecycle(tmp_path, tk_root, mon
             self.q.put(("status", {"holiday": False}, T0))
 
     class _SpyRoot(tk.Tk):
+        def __init__(self, *a, **kw):
+            for attempt in range(5):
+                try:
+                    super().__init__(*a, **kw)
+                    return
+                except tk.TclError:
+                    if attempt == 4:
+                        raise
+                    time.sleep(0.05)
+
         def mainloop(self, n=0):
             # Trigger quit immediately after verifying no duplicate listener registration
             events_order.append(("listeners", len(captured_ctrl._inbox_listeners), len(captured_notifier._listeners)))

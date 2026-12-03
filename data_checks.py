@@ -11,7 +11,7 @@ JUMP_LIMIT = Decimal("0.25")
 
 class PriceFilter:
     """Zero/empty prices are ignored. A reading >25% from the last trusted price pauses the stock;
-    the next reading must be within 25% of the suspicious one to be accepted."""
+    the next reading must be within 25% of either the suspicious or last trusted price to be accepted."""
 
     def __init__(self):
         self.last_trusted: Optional[Decimal] = None
@@ -32,7 +32,9 @@ class PriceFilter:
                 self.suspicious = price
                 return PAUSED
         else:
-            if abs(price - self.suspicious) / self.suspicious <= JUMP_LIMIT:
+            within_suspicious = abs(price - self.suspicious) / self.suspicious <= JUMP_LIMIT
+            within_trusted = abs(price - self.last_trusted) / self.last_trusted <= JUMP_LIMIT
+            if within_suspicious or within_trusted:
                 self.suspicious = None
             else:
                 self.suspicious = price      # still wild: stay paused, show a warning

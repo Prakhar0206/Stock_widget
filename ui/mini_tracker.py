@@ -32,7 +32,8 @@ HEADER_H = 30
 ROW_H = 24
 ROW_GAP = 2
 PAD = 4
-WIDTH = 260
+WIDTH = 310
+INDICATOR_W = 14
 ALPHA = 0.92
 BORDER = "#444444"
 FLASH_BG = "#4B5563"
@@ -178,14 +179,15 @@ def _sync_overflow_indicators(canvas, up_lbl, down_lbl, overflow):
         up_lbl.place_forget()
         down_lbl.place_forget()
         return
+    canvas.update_idletasks()
     y0, y1 = canvas.yview()
     if y0 > 0.001:
-        up_lbl.place(in_=canvas, relx=1.0, x=-2, y=1, anchor="ne")
+        up_lbl.place(in_=canvas, relx=1.0, x=-1, y=1, anchor="ne")
         up_lbl.lift(canvas)
     else:
         up_lbl.place_forget()
     if y1 < 0.999 or y1 == 0.0:
-        down_lbl.place(in_=canvas, relx=1.0, rely=1.0, x=-2, y=-1, anchor="se")
+        down_lbl.place(in_=canvas, relx=1.0, rely=1.0, x=-1, y=-1, anchor="se")
         down_lbl.lift(canvas)
     else:
         down_lbl.place_forget()
@@ -216,6 +218,8 @@ class MiniTrackerWindow(tk.Toplevel):
         self._visible, self._badges = [], []
         self._row_widgets: list[dict] = []
         self._rendered_sig = None
+        self._prev_known_symbols: set[str] = set()
+        self._empty_by_deletion: bool = False
         self._tip_win = None
         self._tip_lbl = None
         self._alerting = False
@@ -263,7 +267,7 @@ class MiniTrackerWindow(tk.Toplevel):
             self.refresh()
             self._place_initial(st)
             self._placed = True
-        self._flash_tick()
+        self._sync_flash_timer()
 
     # -- state helpers
     def _state(self):
@@ -327,7 +331,9 @@ class MiniTrackerWindow(tk.Toplevel):
             self._drag = None
             x, y = _clamp_to_work_area(self.winfo_x(), self.winfo_y(), self.winfo_width(), self.winfo_height())
             self.geometry(f"+{x}+{y}")
-            self._save(pos_x=x, pos_y=y)
+            st = self._state()
+            if st.get("pos_x") != x or st.get("pos_y") != y:
+                self._save(pos_x=x, pos_y=y)
         self._dragging = False
         if self._pending_refresh:
             self._pending_refresh = False
@@ -351,8 +357,10 @@ class MiniTrackerWindow(tk.Toplevel):
         body_h, content_h, h = self._measure(x, y)
         self._body_h, self._content_h = body_h, content_h
         self._overflow = content_h > body_h
+        inner_w = WIDTH - 2 - 2 * PAD - (INDICATOR_W if self._overflow else 0)
+        self.body.itemconfigure(self._rows_win, width=inner_w)
         self.body.config(height=body_h)
-        self.body.configure(scrollregion=(0, 0, WIDTH - 2 - 2 * PAD, content_h))
+        self.body.configure(scrollregion=(0, 0, inner_w, content_h))
         if not self._overflow:
             self.body.yview_moveto(0)
         if anchor is not None or self.winfo_viewable():
@@ -398,15 +406,23 @@ class MiniTrackerWindow(tk.Toplevel):
             rows = self._get_rows() or []
         sel = list(st.get("selected_symbols") or [])
         cat = st.get("category_filter", "ALL")
-        if sel and rows:
-            known = {r.get("symbol") for r in rows}
-            pruned = [s for s in sel if s in known]
-            if pruned != sel:
-                self._set_state({"selected_symbols": pruned})
-                sel = pruned
+        known = {r.get("symbol") for r in rows if r.get("symbol")}
+        if sel:
+            self._empty_by_deletion = False
+            if rows:
+                pruned = [s for s in sel if s in known]
+                if pruned != sel:
+                    if not pruned and any(s in self._prev_known_symbols for s in sel):
+                        self._empty_by_deletion = True
+                    self._set_state({"selected_symbols": pruned})
+                    sel = pruned
+        if rows:
+            self._prev_known_symbols = known
         if sel:
             sel_set = set(sel)
             rows = [r for r in rows if r["symbol"] in sel_set]
+        elif self._empty_by_deletion:
+            rows = []
         if cat != "ALL":
             rows = [r for r in rows if (r.get("category") or "").upper() == cat]
         return rows                                   # no cap: show everything that matches
@@ -495,8 +511,21 @@ class MiniTrackerWindow(tk.Toplevel):
                 self._row_widgets.append(entry)
 
                 def _on_dbl(_e, ent=entry):
+                    had_drag = self._drag is not None
                     self._drag = None
                     self._dragging = False
+                    if had_drag and self.winfo_exists():
+                        x, y = _clamp_to_work_area(
+                            self.winfo_x(), self.winfo_y(),
+                            self.winfo_width(), self.winfo_height(),
+                        )
+                        self.geometry(f"+{x}+{y}")
+                        st = self._state()
+                        if st.get("pos_x") != x or st.get("pos_y") != y:
+                            self._save(pos_x=x, pos_y=y)
+                    if self._pending_refresh:
+                        self._pending_refresh = False
+                        self.refresh()
                     if self._on_row_double_click:
                         self._on_row_double_click(ent["symbol"])
 
@@ -510,6 +539,7 @@ class MiniTrackerWindow(tk.Toplevel):
         self._autosize()
         self.body.yview_moveto(y0 if self._overflow else 0)
         self._update_overflow_indicators()
+        self._sync_flash_timer()
 
     def _open_inbox(self):
         if callable(self._on_open_inbox):
@@ -598,15 +628,30 @@ class MiniTrackerWindow(tk.Toplevel):
             self._acknowledge()
             self.refresh()
 
+    def _sync_flash_timer(self):
+        need = (not self._privacy_hidden) and bool(self._badges)
+        if need:
+            if self._flash_job is None and self.winfo_exists():
+                self._flash_job = self.after(600, self._flash_tick)
+        elif self._flash_job is not None:
+            try:
+                self.after_cancel(self._flash_job)
+            except Exception:
+                pass
+            self._flash_job = None
+
     def _flash_tick(self):
+        self._flash_job = None
+        if self._privacy_hidden or not getattr(self, "_badges", []):
+            return
         self._flash_on = not self._flash_on
-        if not self._privacy_hidden:
-            for b in getattr(self, "_badges", []):
-                try:
-                    b.config(fg=AMBER if self._flash_on else "#7A5208")
-                except tk.TclError:
-                    pass
-        self._flash_job = self.after(600, self._flash_tick)
+        for b in list(self._badges):
+            try:
+                b.config(fg=AMBER if self._flash_on else "#7A5208")
+            except tk.TclError:
+                pass
+        if self.winfo_exists():
+            self._flash_job = self.after(600, self._flash_tick)
 
     def set_privacy_hidden(self, hidden: bool) -> None:
         """Temporarily withdraw or restore Mini Tracker for privacy without changing saved enabled state."""
@@ -618,6 +663,7 @@ class MiniTrackerWindow(tk.Toplevel):
             self._drag = None
             self._dragging = False
             self._hide_alert_tooltip()
+            self._sync_flash_timer()
             if self._settings and self._settings.winfo_exists():
                 try:
                     self._settings.destroy()
@@ -647,15 +693,22 @@ class MiniTrackerWindow(tk.Toplevel):
             except tk.TclError:
                 pass
             self._update_overflow_indicators()
+            self._sync_flash_timer()
 
     # -- settings / close
     def open_settings(self):
         if self._settings and self._settings.winfo_exists():
             self._settings.lift()
             return
+
+        def _apply(**kw):
+            self._empty_by_deletion = False
+            self._save(**kw)
+            self.refresh()
+
         self._settings = MiniTrackerSettingsDialog(
             self, self._state(), self._get_rows,
-            on_apply=lambda **kw: (self._save(**kw), self.refresh()))
+            on_apply=_apply)
 
     def _close(self):
         self.hide()
@@ -749,12 +802,17 @@ class MiniTrackerSettingsDialog(tk.Toplevel):
         self.overflow_up_lbl, self.overflow_down_lbl = _make_overflow_indicators(
             wrap, self._scroll_step
         )
+        _bind_wheel(self.inner, self._on_wheel)
+        _bind_wheel(self.list_canvas, self._on_wheel)
         _bind_wheel(self.overflow_up_lbl, self._on_wheel)
         _bind_wheel(self.overflow_down_lbl, self._on_wheel)
         self.list_canvas.bind(
             "<Configure>",
             lambda e: (
-                self.list_canvas.itemconfig(self._inner_win, width=max(230, e.width)),
+                self.list_canvas.itemconfig(
+                    self._inner_win,
+                    width=max(200, e.width - (INDICATOR_W if self._content_h > self._list_viewport_h() else 0)),
+                ),
                 self._update_overflow_indicators(),
             ),
         )
@@ -795,9 +853,15 @@ class MiniTrackerSettingsDialog(tk.Toplevel):
         return h if h > 1 else self._list_h
 
     def _update_overflow_indicators(self):
+        overflow = self._content_h > self._list_viewport_h()
+        try:
+            cw = max(230, self.list_canvas.winfo_width() or int(self.list_canvas.cget("width")))
+            self.list_canvas.itemconfig(self._inner_win, width=cw - (INDICATOR_W if overflow else 0))
+        except tk.TclError:
+            pass
         _sync_overflow_indicators(
             self.list_canvas, self.overflow_up_lbl, self.overflow_down_lbl,
-            self._content_h > self._list_viewport_h(),
+            overflow,
         )
 
     def _scroll_step(self, delta):
@@ -826,8 +890,8 @@ class MiniTrackerSettingsDialog(tk.Toplevel):
         self.inner.update_idletasks()
         self._content_h = max(1, self.inner.winfo_reqheight())
         self.list_canvas.configure(scrollregion=(0, 0, 230, self._content_h))
-        _bind_wheel(self.inner, self._on_wheel)
-        _bind_wheel(self.list_canvas, self._on_wheel)
+        for ch in self.inner.winfo_children():
+            _bind_wheel(ch, self._on_wheel)
         self._update_count()
         self._update_overflow_indicators()
 

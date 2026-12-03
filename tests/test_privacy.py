@@ -168,3 +168,35 @@ def test_h14_redact_masks_v2_trade_and_pnl_fields(tmp_path, monkeypatch):
     text = _flush_and_read(tmp_path)
     for secret in ("222.22", "333.33", "5.55"):
         assert secret not in text, secret
+
+
+
+def test_l6_setup_logging_no_fd_leak_on_repeat_calls_and_redact_ignores_short_keys(tmp_path, monkeypatch):
+    import logging
+    import logging.handlers
+    import store as store_mod
+    from store import redact
+
+    opened = []
+    real_rfh = logging.handlers.RotatingFileHandler
+
+    class _SpyRFH(real_rfh):
+        def __init__(self, *a, **kw):
+            opened.append(a[0])
+            super().__init__(*a, **kw)
+
+    monkeypatch.setattr(store_mod.logging.handlers, "RotatingFileHandler", _SpyRFH)
+    setup_logging(tmp_path)
+    setup_logging(tmp_path)
+    setup_logging(tmp_path)
+    assert len(opened) == 1
+    rfhs = [h for h in logging.getLogger("saw").handlers if isinstance(h, real_rfh)]
+    assert len(rfhs) == 1
+
+    # Short keys from get_api_keys() (< 4 chars) must not corrupt words like "apple"
+    import config as config_mod
+    monkeypatch.delenv("FINNHUB_API_KEY", raising=False)
+    monkeypatch.delenv("FINNHUB_API_KEYS", raising=False)
+    monkeypatch.setattr(config_mod, "get_api_keys", lambda: ["a", "ab", "abc", "real_secret_key_99"])
+    out = redact("apple abc failed with real_secret_key_99")
+    assert out == "apple abc failed with [REDACTED_KEY]"

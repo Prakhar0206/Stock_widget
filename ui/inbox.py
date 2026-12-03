@@ -112,10 +112,33 @@ class AlertInboxDialog(tk.Toplevel):
 
         self.refresh()
         place_near_widget(self, place_anchor or parent)
+        try:
+            self.focus_force()
+        except tk.TclError:
+            pass
 
     def _on_canvas_configure(self, e) -> None:
         self.canvas.itemconfigure(self._win_id, width=max(320, e.width))
         self._sync_scrollregion()
+        self._update_card_wraplengths(cw=e.width)
+
+    def _update_card_wraplengths(self, cw: Optional[int] = None) -> None:
+        if cw is None:
+            try:
+                cw = self.canvas.winfo_width()
+                if cw <= 1:
+                    cw = int(self.canvas.cget("width"))
+            except Exception:
+                cw = 540
+        wrap = max(240, int(cw) - 36)
+        for card_info in self.cards:
+            lbl = card_info.get("cond_lbl")
+            if lbl is not None:
+                try:
+                    if lbl.winfo_exists() and int(float(lbl.cget("wraplength"))) != wrap:
+                        lbl.config(wraplength=wrap)
+                except tk.TclError:
+                    pass
 
     def _sync_scrollregion(self) -> None:
         if not self.winfo_exists():
@@ -133,6 +156,7 @@ class AlertInboxDialog(tk.Toplevel):
             else:
                 if not self.sb.winfo_manager():
                     self.sb.pack(side="right", fill="y")
+            self._update_card_wraplengths()
         except tk.TclError:
             pass
 
@@ -202,6 +226,10 @@ class AlertInboxDialog(tk.Toplevel):
     def refresh(self) -> None:
         if not self.winfo_exists():
             return
+        try:
+            prev_y0 = float(self.canvas.yview()[0])
+        except (tk.TclError, ValueError, TypeError):
+            prev_y0 = 0.0
         records = self.ctrl.unacked_alerts("all")
         total = len(records)
 
@@ -242,6 +270,11 @@ class AlertInboxDialog(tk.Toplevel):
         for rec in records:
             self._build_card(rec)
         self._sync_scrollregion()
+        if prev_y0 > 0.0 and self.sb.winfo_manager():
+            try:
+                self.canvas.yview_moveto(prev_y0)
+            except tk.TclError:
+                pass
 
     def _build_card(self, rec: dict) -> None:
         prio = rec.get("priority", "MEDIUM")
@@ -293,9 +326,8 @@ class AlertInboxDialog(tk.Toplevel):
         cond = rec.get("condition") or rec.get("operator") or ""
         status_txt = rec.get("alert_status", "")
         cond_line = f"{cond}   [{status_txt}]" if status_txt and status_txt != "Active" else cond
-        label(card, cond_line, fg=FG, bg=BG2, wraplength=500, justify="left").pack(
-            fill="x", padx=10, pady=(0, 6)
-        )
+        cond_lbl = label(card, cond_line, fg=FG, bg=BG2, wraplength=500, justify="left")
+        cond_lbl.pack(fill="x", padx=10, pady=(0, 6))
 
         foot = tk.Frame(card, bg=BG2)
         foot.pack(fill="x", padx=10, pady=(0, 8))
@@ -321,6 +353,7 @@ class AlertInboxDialog(tk.Toplevel):
         self.cards.append({
             "event_id": eid,
             "frame": card,
+            "cond_lbl": cond_lbl,
             "price_lbl": price_lbl,
             "buttons": btns,
             "rec": rec,

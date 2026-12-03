@@ -222,3 +222,38 @@ def test_m6_scheduler_widens_delay_when_usable_keys_drop_without_false_budget_er
     msgs = drain(q)
     assert [m[0] for m in msgs] == ["ticks"]  # no false budget error
     assert delay >= 20.0                      # widened to min_poll_seconds(30, 2) == 20s
+
+
+
+def test_l2_request_now_during_poll_not_lost_before_wait():
+    import threading
+    import time
+
+    q = queue.Queue()
+    mp = MockProvider({"AAPL": [100]}, now_fn=lambda: NOW)
+    cfg = Config(poll_seconds=30)
+    sc = Scheduler(mp, lambda: ["AAPL"], q, cfg, now_fn=lambda: NOW, jitter_fn=lambda: 0.0, epoch_fn=lambda: 0.0)
+
+    polls = 0
+    done = threading.Event()
+    orig_poll = sc.poll_once
+
+    def hooked_poll():
+        nonlocal polls
+        polls += 1
+        if polls == 1:
+            sc.request_now()   # wake requested during poll_once() must NOT be lost before wait()
+            return 10.0        # would sleep 10s if wake were lost
+        done.set()
+        sc.stop()
+        return 10.0
+
+    sc.poll_once = hooked_poll
+    sc.start()
+    try:
+        assert done.wait(timeout=1.5)
+        assert polls == 2
+    finally:
+        sc.stop()
+        sc.join(timeout=2.0)
+        assert orig_poll is not None

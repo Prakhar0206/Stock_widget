@@ -22,20 +22,15 @@ from models import (
     CHANNEL_OPERATORS,
     DEFAULT_LABEL_BY_CATEGORY,
     EXPIRATION_LABELS,
-    EXPIRATION_PRESETS,
     LABELS,
     MOVING_OPERATORS,
     OPERATOR_LABELS,
     PCT_BASE_LABELS,
-    PCT_BASES,
     PRIMARY_OPERATORS,
     PRIORITIES,
     SESSION_SCOPE_LABELS,
-    SESSION_SCOPES,
-    SOUND_DURATIONS,
     SOUND_TONES,
     TRIGGER_LABELS,
-    TRIGGER_MODES,
     Alert,
     CustomNotification,
     StockConfig,
@@ -43,7 +38,7 @@ from models import (
     ValidationError,
     resolve_notification_spec,
 )
-from positions import D, manual_trade_summary, pct_from_price, price_from_pct, q2, resolve_pct_base
+from positions import manual_trade_summary, pct_from_price, price_from_pct, q2, resolve_pct_base
 from ui.common import (
     ACCENT,
     AMBER,
@@ -160,7 +155,7 @@ def place_near_widget(win: tk.Toplevel, anchor: tk.Misc) -> None:
                 l, t, r, b = wl, wt, wr, wb
         except Exception:
             pass
-    if anchor_ok and aw > 1 and ah > 1 and (ax, ay) != (0, 0):
+    if anchor_ok and aw > 1 and ah > 1:
         x = ax + (aw - w) // 2
         y = ay + (ah - h) // 2
     else:
@@ -210,11 +205,13 @@ class AlertDialog(tk.Toplevel):
         symbol: str,
         alert: Optional[Alert],
         on_done: Callable[[str, Alert, Optional[str]], None],
+        stock_override: Optional[StockConfig] = None,
     ):
         super().__init__(master, bg=BG)
         self.ctrl = ctrl
         self.existing = alert
         self.on_done = on_done
+        self._stock_override = stock_override
         self._show_more = bool(alert and alert.operator not in PRIMARY_OPERATORS)
         self._msg_dirty = bool(alert and alert.message.strip())
 
@@ -314,6 +311,8 @@ class AlertDialog(tk.Toplevel):
 
     def _cur_stock(self) -> StockConfig:
         sym = self._cur_symbol()
+        if self._stock_override is not None and sym == self._stock_override.symbol:
+            return self._stock_override
         return self.ctrl.stock(sym) or StockConfig(symbol=sym, category="WATCH")
 
     def _cur_tick(self):
@@ -1277,7 +1276,10 @@ class StockEditor(tk.Frame):
             if self.winfo_exists():
                 self._after_alert_mutation()
 
-        self._alert_dlg = AlertDialog(self.winfo_toplevel(), self.ctrl, self.symbol, alert, done)
+        draft = self._temp_stock()
+        self._alert_dlg = AlertDialog(
+            self.winfo_toplevel(), self.ctrl, self.symbol, alert, done, stock_override=draft
+        )
 
     def _toggle_alert(self, alert_id: str, enabled: bool):
         try:

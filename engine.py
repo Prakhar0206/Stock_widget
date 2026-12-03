@@ -9,7 +9,7 @@ from uuid import uuid4
 
 from config import Config
 from data_checks import IGNORED, PAUSED, PriceFilter
-from market_clock import AFTER_END_EARLY_T, AFTER_END_T, ET, MarketCalendar, Session, fmt_ist, is_active_session
+from market_clock import AFTER_END_EARLY_T, AFTER_END_T, ET, MarketCalendar, Session, fmt_ist
 from models import (
     ARMED,
     CHANNEL_OPERATORS,
@@ -30,7 +30,7 @@ from models import (
     StockConfig,
     resolve_notification_spec,
 )
-from positions import D, pct_distance_2dp, price_from_pct, q2, resolve_pct_base
+from positions import pct_distance_2dp, price_from_pct, q2, resolve_pct_base
 
 VALID_ALERT_STATES = frozenset({ARMED, WAIT_CROSS, DISARMED, COOLDOWN, DONE, EXPIRED, DISABLED})
 _SESSION_SHORT = {
@@ -286,7 +286,8 @@ class AlertEngine:
         if rt.prev_price is None:
             rt.prev_price = _safe_dec(ss.get("last_price"))
         ss["last_price"] = str(price)
-        ss["prev_close"] = str(tick.prev_close) if tick.prev_close else None
+        if tick.prev_close is not None and tick.prev_close > 0:
+            ss["prev_close"] = str(tick.prev_close)
         if tick.pre_price is not None:
             ss["pre_price"] = str(tick.pre_price)
         elif session == Session.PRE:
@@ -547,7 +548,7 @@ class AlertEngine:
                     return False, False, False, ""
                 if op == "moving_up":
                     cond = (price - ref_low) >= a.value
-                    tgt_txt = f"+${q2(a.value):.2f} ({a.window_min}m)"
+                    tgt_txt = f"+{q2(a.value):.2f} ({a.window_min}m)"
                 else:
                     cond = ((price - ref_low) / ref_low * Decimal("100")) >= a.value
                     tgt_txt = f"+{q2(a.value):.2f}% ({a.window_min}m)"
@@ -557,7 +558,7 @@ class AlertEngine:
                     return False, False, False, ""
                 if op == "moving_down":
                     cond = (ref_high - price) >= a.value
-                    tgt_txt = f"-${q2(a.value):.2f} ({a.window_min}m)"
+                    tgt_txt = f"-{q2(a.value):.2f} ({a.window_min}m)"
                 else:
                     cond = ((ref_high - price) / ref_high * Decimal("100")) >= a.value
                     tgt_txt = f"-{q2(a.value):.2f}% ({a.window_min}m)"

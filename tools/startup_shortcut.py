@@ -33,7 +33,13 @@ def create() -> Path:
           "$s.TargetPath=$env:SAW_TARGET;$s.Arguments=$env:SAW_ARGS;$s.WorkingDirectory=$env:SAW_DIR;"
           "$s.Description='Stock Alert Widget';$s.Save()")
     env = dict(os.environ, SAW_LNK=str(lnk), SAW_TARGET=str(pyw), SAW_ARGS=f'"{ROOT / "main.py"}"', SAW_DIR=str(ROOT))
-    subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", ps], check=True, env=env)
+    subprocess.run(
+        ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps],
+        check=True,
+        env=env,
+        timeout=30,
+        capture_output=True,
+    )
     return lnk
 
 

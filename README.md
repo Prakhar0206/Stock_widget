@@ -2,11 +2,11 @@
 
 [![Platform](https://img.shields.io/badge/Platform-Windows%2010%20%7C%2011-0078D6?logo=windows&logoColor=white)](https://microsoft.com/windows)
 [![Python](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)](https://python.org)
-[![Tests](https://img.shields.io/badge/Tests-285%20Passed-brightgreen?logo=pytest&logoColor=white)](https://pytest.org)
+[![Tests](https://img.shields.io/badge/Tests-pytest-brightgreen?logo=pytest&logoColor=white)](https://pytest.org)
 [![License](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Zero Cloud](https://img.shields.io/badge/Privacy-100%25%20Local%20%26%20Redacted-success)](README.md#privacy--security)
 
-An ultra-responsive, privacy-focused desktop Heads-Up Display (HUD) and alert engine for US equities. It lives unobtrusively on your Windows desktop wallpaper, monitors Pre-Market (`PH`), Regular Hours (`RH`), and After-Hours (`AH`) sessions across a 4-key Finnhub pool every 15 seconds, and delivers customizable TradingView-style price and percentage alerts with multi-tier desktop pop-ups, toasts, and audio alarms.
+An ultra-responsive, privacy-focused desktop Heads-Up Display (HUD) and alert engine for US equities. It lives unobtrusively on your Windows desktop wallpaper, monitors Pre-Market (`PH`), Regular Hours (`RH`), and After-Hours (`AH`) sessions across a multi-key Finnhub pool (every 15 seconds with 4+ keys), and delivers customizable TradingView-style price and percentage alerts with multi-tier desktop pop-ups, toasts, and audio alarms.
 
 > **Disclaimer**: This is an **alert-only** notification tool. It does **not** connect to any brokerage, never places orders, and does not provide financial or trading advice.
 
@@ -24,7 +24,7 @@ An ultra-responsive, privacy-focused desktop Heads-Up Display (HUD) and alert en
 * **Immediate Atomic Persistence**: Creating, editing, toggling, or deleting an alert saves immediately to `watchlist.json` and `state.json`—never lost if you close Edit Mode without a second save click.
 * **`Price ($)` and `Percent (%)` Conditions**:
   * **`Price ($)`**: Trigger against explicit dollar thresholds or upper/lower channel bounds.
-  * **`Percent (%)`**: Calculates targets against your manual **`Buy Price`** (with optional manual `(buy_price * shares + fees) / shares` adjustment for `HOLD`/`SELL`), **`Sell Price`**, or a clean fallback to **`Previous Close`** (e.g., on `WATCH` stocks) with live `$` target previews.
+  * **`Percent (%)`**: Calculates targets against **`Auto (Buy/Sell -> Prev Close)`**, manual **`Buy Price`** (with optional manual `(buy_price * shares + fees) / shares` adjustment for `HOLD`/`SELL`), **`Sell Price`**, **`Previous Close`**, or an explicit **`Custom Price`** reference entered directly on the alert, with live `$` target previews.
 * **All 13 Operators**:
   * **Primary**: `Crossing`, `Crossing Up`, `Crossing Down`, `Greater Than`, `Less Than`.
   * **Expanded (`Show more ▾`)**: `Entering Channel`, `Exiting Channel`, `Inside Channel`, `Outside Channel`, `Moving Up ($)`, `Moving Down ($)`, `Moving Up %`, `Moving Down %` (over a configurable time window).
@@ -46,7 +46,7 @@ An ultra-responsive, privacy-focused desktop Heads-Up Display (HUD) and alert en
 
 ### 📥 Unacknowledged Alerts Inbox & Offline Catch-Up
 * **Pure Unacknowledged Inbox**: Collects only missed alerts awaiting your attention—live alerts whose 10s pop-ups timed out while you were away plus alerts triggered while your laptop was closed or the widget was off (no "All History" UI clutter; `alerts_log.jsonl` remains on disk).
-* **Async Background Offline Catch-Up**: On startup and laptop wake (`on_wake`), asynchronously fetches missed 1-minute Yahoo Finance OHLC candles across `PH`, `RH`, and `AH` (up to 5 trading days since `last_active_at`) on a background worker thread so the UI never freezes.
+* **Async Background Offline Catch-Up**: On startup and laptop wake (`on_wake`), asynchronously fetches missed 1-minute Yahoo Finance OHLC candles across `PH`, `RH`, and `AH` (up to 6 calendar days since `last_active_at`) on a background worker thread so the UI never freezes.
 * **Single Summary Notification**: Offline catch-up lights up the `🔔 N` badge and fires one single summary pop-up/toast/chime (`offline_summary`). Dismissing that summary pop-up (`Alt + A` / **Acknowledge**) never clears individual unread offline cards in the inbox, and failed wake fetches automatically retry once live quotes reconnect.
 * **Offline Peak vs Live Price & 1-Click Re-Arm**: Deduplicates repeated hits during an offline gap to one card per rule showing first trigger time/price, extreme **Peak** (when moved past trigger), and live **Now** price comparison. Any `Once only` alert hit while offline transitions to `DONE` and offers a 1-click **`↻ Re-arm`** button right on the inbox card.
 * **Clean Single-Bar UI & Quick Controls**: Top bar with unacknowledged counter, **`✓ Acknowledge All`**, and **`Close`** (auto-hides scrollbar when short), plus **`↻` Restart** and **`Alerts (N)`** buttons in Edit Mode, Main Widget **`🔔 N`** header badge, and Mini Tracker **`🔔 N`** header button / right-click.
@@ -64,13 +64,13 @@ An ultra-responsive, privacy-focused desktop Heads-Up Display (HUD) and alert en
 * **Yahoo Finance Supplementation**: When `extended_hours` is enabled in `Config` (on by default), Yahoo Finance extended-hours chart metadata and 1-minute extended-session bars supplement Finnhub quotes so `PH`, `RH`, and `AH` display live extended prices and retain the last trading day's session closes across `CLOSED`, `PRE`, `REGULAR`, and `AFTER` (with 15-minute cached backfill during `REGULAR`).
 
 ### 🚀 High-Frequency Finnhub Key Pool (Balanced 15s Updates)
-* **Equal Round-Robin Rotation**: Distributes both quote batches and `/stock/market-status` checks evenly across up to 4 Finnhub free-tier keys, maintaining a steady post-fetch **15-second live cadence** ($4 \times 48 = 192$ calls/min budget).
+* **Equal Round-Robin Rotation**: Distributes both quote batches and `/stock/market-status` checks evenly across your Finnhub free-tier key pool (`FINNHUB_API_KEY`, `FINNHUB_API_KEYS`, `FINNHUB_API_KEY_1`..`10`, or `config.json` `api_keys`), maintaining a steady post-fetch **15-second live cadence** once 4+ keys are configured ($4 \times 48 = 192$ calls/min budget).
 * **In-Slot Partial Failover**: If a key throttles partway through a batch (e.g., after 6 of 10 symbols), partial quotes are kept and the remaining symbols immediately fail over to the next healthy key in the same slot.
 * **Per-Key Progressive Backoff & Read-Only Status Modal**: Exponential 429 cooldowns (`60s` $\to$ `120s` $\to$ `240s`), 401/403 rejected key isolation with automatic recovery, and a read-only **API Keys & Status** viewer in Edit Mode showing key source, pool health, and per-key call counts.
 
 ### 🖥️ Native Windows Desktop & Status Integration
 * **Wallpaper Layer Pinning & `Win+D` Immunity**: Lives on the Windows desktop layer (`WorkerW`/`Progman`) beneath active windows, scales across high-DPI & multi-monitor setups, and supports optional hover tooltips (`click_through: false` by default).
-* **Dynamic Status Strip**: Session icons (`🌅` Pre-Market, `☀️` Regular Open, `🌇` After-Hours, `🌙` Closed), live IST/ET clocks, 30 FPS expanding sonar pulse heartbeat, rich hover tooltips, and specific problem badges (`🚫📶` offline, `⏳` rate-limited keys, `🔑❌` rejected keys, `☁️❌` upstream 5xx/timeout).
+* **Dynamic Status Strip**: Session icons (`🌅` Pre-Market, `☀️` Regular Open, `🌇` After-Hours, `🌙` Closed), live IST/ET clocks, 35 ms/frame (~28.6 FPS) expanding sonar pulse heartbeat, rich hover tooltips, and specific problem badges (`🚫📶` offline, `⏳` rate-limited keys, `🔑❌` rejected keys, `☁️❌` upstream 5xx/timeout).
 
 ### 🔒 Privacy & Security
 * **100% Local Data**: Zero telemetry or cloud storage. Connects only to Finnhub's quote/status API (plus optional public Yahoo Finance extended-hours chart metadata when `extended_hours` is enabled). All user state lives locally in `%APPDATA%\StockAlertWidget`.
@@ -122,17 +122,19 @@ For a single key, the widget safely polls once every 60 seconds. To enable **15-
 You can set them globally via PowerShell environment variables (recommended) or in your `config.json`:
 
 ### Via Windows Environment Variables (Recommended)
-Open PowerShell and set your 4 keys either comma-separated (recommended) or individually:
+Open PowerShell and set your keys via `FINNHUB_API_KEY`, `FINNHUB_API_KEYS` (comma-, semicolon-, or whitespace-separated), or numbered variables `FINNHUB_API_KEY_1` through `FINNHUB_API_KEY_10`:
 
 ```powershell
-# Option A: Comma-separated (easiest)
+# Option A: Comma-separated (easiest; FINNHUB_API_KEY or FINNHUB_API_KEYS)
 setx FINNHUB_API_KEY "key1,key2,key3,key4"
+# or: setx FINNHUB_API_KEYS "key1,key2,key3,key4"
 
-# Option B: Individual numbered variables
+# Option B: Individual numbered variables (FINNHUB_API_KEY_1 through FINNHUB_API_KEY_10)
 setx FINNHUB_API_KEY_1 "your_finnhub_key_1"
 setx FINNHUB_API_KEY_2 "your_finnhub_key_2"
 setx FINNHUB_API_KEY_3 "your_finnhub_key_3"
 setx FINNHUB_API_KEY_4 "your_finnhub_key_4"
+# ... up to FINNHUB_API_KEY_10
 ```
 *(After running `setx`, reopen your terminal or launcher so the new environment variables take effect).*
 
@@ -172,14 +174,18 @@ The `run_stock_alert_widget.bat` script provides a full suite of management comm
 | Command | Description |
 |---|---|
 | `run_stock_alert_widget.bat` | Starts the widget in the background via `pythonw.exe` (no console window). |
-| `run_stock_alert_widget.bat demo` | Starts in demo mode (`--mock`) with scripted price swings across a safe isolated folder. |
-| `run_stock_alert_widget.bat debug` | Starts in foreground console mode to display live logs and tracebacks. |
-| `run_stock_alert_widget.bat test` | Runs the full 285-test automated `pytest` suite (installs `requirements-dev.txt` if needed). |
+| `run_stock_alert_widget.bat demo [args]` | Starts in demo mode (`--mock`) with scripted price swings across a safe isolated folder. |
+| `run_stock_alert_widget.bat debug [args]` | Starts in foreground console mode to display live logs and tracebacks. |
+| `run_stock_alert_widget.bat console [args]` | Alias for `debug` (foreground console mode). |
+| `run_stock_alert_widget.bat test [pytest-args]` | Runs the automated `pytest` suite (defaults to `-q`; installs `requirements-dev.txt` if needed). |
 | `run_stock_alert_widget.bat startup status` | Checks if the Windows Startup shortcut is configured. |
 | `run_stock_alert_widget.bat startup create` | Configures the widget to automatically launch on Windows login. |
 | `run_stock_alert_widget.bat startup remove` | Removes the Windows Startup shortcut. |
-| `run_stock_alert_widget.bat logs` | Opens the `%APPDATA%\StockAlertWidget` data folder in File Explorer. |
+| `run_stock_alert_widget.bat logs [demo]` | Opens `%APPDATA%\StockAlertWidget` (or `_demo`, or `--data-dir` path) in File Explorer. |
+| `run_stock_alert_widget.bat data [demo]` | Alias for `logs`. |
 | `run_stock_alert_widget.bat update` | Re-checks and updates all dependencies from `requirements.txt`. |
+| `run_stock_alert_widget.bat --data-dir PATH` | Overrides the data directory (also supports `--mock`; forwarded directly to `main.py`). |
+| `run_stock_alert_widget.bat help` | Shows launcher usage help (`--help`, `-h`, and `/?` also supported). |
 
 ---
 
@@ -225,7 +231,7 @@ All runtime and persistent user data is kept isolated in `%APPDATA%\StockAlertWi
 
 | File | Purpose |
 |---|---|
-| `config.json` | General settings (`poll_seconds`, `extended_hours`, `default_priority`, `hotkeys_enabled`), `look` appearance tokens, optional `api_keys`, and `quiet_hours_ist`. |
+| `config.json` | Settings (`poll_seconds` `60` or `15` w/ 4+ keys, `stale_after_seconds` `180`, `max_symbols` `30`, `level_rearm_band_pct` `"0.5"`, `default_priority` `"MEDIUM"`, `pop_seconds` `10`, `escalation_seconds` `120`, `sound` `true`, `toast` `true`, `quiet_hours_ist` `null`, `hotkeys_enabled` `true`, `extended_hours` `true`, `look` `{}`, `api_keys` `[]`). |
 | `watchlist.json` | Current stock watchlist, optional manual trade details (`buy_price`, `shares`, `sell_price`, `fees`), and alert rules. |
 | `watchlist.last_good.json` | Automatic fallback copy preserved across atomic writes. |
 | `state.json` | Runtime state, `PH`/`RH`/`AH` session prices, alert arming/cooldown states, `last_active_at`, `unacked_alerts`, and Mini Tracker layout preferences. |
@@ -241,38 +247,7 @@ The codebase includes an automated test suite covering all business logic, 13 al
 
 To run the full suite (install dev dependencies from `requirements-dev.txt` first):
 ```powershell
-python -m pytest
-```
-
-```text
-============================= test session starts =============================
-platform win32 -- Python 3.14.x, pytest-9.x.x
-collected 285 items
-
-tests/test_alert_inbox_and_catchup.py ..........                         [  3%]
-tests/test_app_core.py ..................                                [  9%]
-tests/test_audit_and_extended_hours.py ................................. [ 21%]
-tests/test_config_multikey.py ..................                         [ 27%]
-tests/test_config_store.py .....................                         [ 35%]
-tests/test_data_checks.py .......                                        [ 37%]
-tests/test_desktop_layer_stub.py ..........                              [ 41%]
-tests/test_engine.py ...........                                         [ 44%]
-tests/test_finnhub_pool.py ............................                  [ 54%]
-tests/test_finnhub_scheduler.py ...................                      [ 61%]
-tests/test_main_demo.py ........                                         [ 64%]
-tests/test_main_multikey.py .........                                    [ 67%]
-tests/test_market_clock.py ......                                        [ 69%]
-tests/test_market_clock_rules.py ........                                [ 72%]
-tests/test_mini_tracker.py .............................                 [ 82%]
-tests/test_notifier.py ...........                                       [ 86%]
-tests/test_pipeline.py .....                                             [ 88%]
-tests/test_positions.py .....                                            [ 89%]
-tests/test_privacy.py ......                                             [ 91%]
-tests/test_replay_soak.py ..                                             [ 92%]
-tests/test_startup_shortcut.py ..                                        [ 93%]
-tests/test_ui_smoke.py ...................                               [100%]
-
-============================ 285 passed =======================================
+python -m pytest -p no:cacheprovider -q
 ```
 
 ---

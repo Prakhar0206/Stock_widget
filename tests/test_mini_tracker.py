@@ -857,3 +857,108 @@ def test_mini_tracker_hidden_start_and_workarea_clamp_on_restore(tk_app, monkeyp
                                      view.mini.winfo_width(), view.mini.winfo_height())
     assert l <= view.mini.winfo_x() <= r - view.mini.winfo_width()
     assert t <= view.mini.winfo_y() <= b - view.mini.winfo_height()
+
+
+def test_m21_settings_wheel_not_stacked_and_drag_end_skips_unchanged_coords(tk_app):
+    root, *_ = tk_app
+    rows = _fake_rows(40)
+    save_calls = []
+    state = {"pos_x": 100, "pos_y": 100}
+
+    win = MiniTrackerWindow(
+        root,
+        get_state=lambda: state,
+        set_state=lambda patch: (save_calls.append(dict(patch)), state.update(patch)),
+        get_rows=lambda: rows,
+        get_alerts=lambda: (0, "warn"),
+        acknowledge=lambda: True,
+    )
+    try:
+        win.update()
+        # _drag_end with unchanged clamped coords must NOT persist state
+        x0, y0 = win.winfo_x(), win.winfo_y()
+        cx, cy = _clamp_to_work_area(x0, y0, win.winfo_width(), win.winfo_height())
+        state["pos_x"], state["pos_y"] = cx, cy
+        save_calls.clear()
+        win._drag = (5, 5)
+        win._drag_end(None)
+        assert save_calls == []
+
+        # sync_rows() must not stack <MouseWheel> bindings on list_canvas or inner
+        win.open_settings()
+        dlg = win._settings
+        bind_before = dlg.list_canvas.bind("<MouseWheel>")
+        inner_before = dlg.inner.bind("<MouseWheel>")
+        for step_idx in range(5):
+            dlg.sync_rows(_fake_rows(35 + step_idx))
+        assert dlg.list_canvas.bind("<MouseWheel>") == bind_before
+        assert dlg.inner.bind("<MouseWheel>") == inner_before
+    finally:
+        win.destroy()
+
+
+def test_l13_width_gutter_sole_delete_empty_dbl_clamp_and_idle_flash_timer(tk_app, monkeypatch):
+    root, *_ = tk_app
+    # 1. Idle _flash_tick() does not schedule when 0 alert badges are active
+    rows = [
+        {"symbol": "AAPL", "price": 1234.56, "change_pct": 12.34, "category": "SELL", "alert": None, "flashing": False},
+        {"symbol": "MSFT", "price": 410.00, "change_pct": -1.50, "category": "WATCH", "alert": None, "flashing": False},
+    ]
+    state = {"selected_symbols": ["AAPL"]}
+    win = MiniTrackerWindow(
+        root,
+        get_state=lambda: state,
+        set_state=lambda patch: state.update(patch),
+        get_rows=lambda: rows,
+        get_alerts=lambda: (0, "warn"),
+        acknowledge=lambda: True,
+    )
+    try:
+        win.update()
+        assert mini_tracker.WIDTH >= 300
+        assert win._flash_job is None
+
+        # When [ALERT] badge appears, % change is not clipped and _flash_job activates
+        rows[0]["alert"] = "ALERT"
+        win.refresh()
+        win.update()
+        assert win._flash_job is not None
+        w0 = win._row_widgets[0]
+        assert w0["pct_lbl"].winfo_x() + w0["pct_lbl"].winfo_width() <= w0["badge_lbl"].winfo_x()
+
+        # Deleting the sole selected symbol preserves empty selection instead of resetting to show all
+        rows.pop(0)
+        win.refresh()
+        win.update()
+        assert win._visible == []
+        assert win._flash_job is None
+
+        # _on_dbl clamps off-screen position even on a 1px drag
+        l, t, r, b = _work_area_for_rect(win.winfo_x(), win.winfo_y(), win.winfo_width(), win.winfo_height())
+        rows.insert(0, {"symbol": "NVDA", "price": 150.0, "change_pct": 1.0, "category": "BUY", "alert": None})
+        state["selected_symbols"] = []
+        win._empty_by_deletion = False
+        win.refresh()
+        win.update()
+        row_frame = win._row_widgets[0]["frame"]
+        row_frame.event_generate("<ButtonPress-1>", x=4, y=4)
+        row_frame.event_generate("<ButtonRelease-1>", x=4, y=4)
+        win.geometry("+-200+-200")
+        win.update_idletasks()
+        row_frame.event_generate("<ButtonPress-1>", x=5, y=4)
+        row_frame.event_generate("<ButtonRelease-1>", x=5, y=4)
+        win.update()
+        assert win.winfo_x() >= l and win.winfo_y() >= t
+
+        # Overflow indicators sit in dedicated right gutter without overlapping row chips
+        monkeypatch.setattr(mini_tracker, "work_area", lambda: (0, 0, 1280, 220))
+        monkeypatch.setattr(mini_tracker, "work_area_for_point", lambda _x, _y: (0, 0, 1280, 220))
+        many = _fake_rows(20)
+        rows[:] = many
+        win.refresh()
+        win.update()
+        assert win._overflow is True
+        rows_win_w = int(float(win.body.itemcget(win._rows_win, "width")))
+        assert rows_win_w <= mini_tracker.WIDTH - 2 - 2 * mini_tracker.PAD - mini_tracker.INDICATOR_W
+    finally:
+        win.destroy()

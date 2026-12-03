@@ -768,3 +768,22 @@ def test_m8_lock_released_before_io_and_real_http_passes_per_request_headers():
     s_real.provider = p_real
     p_real.fetch_quotes(["AAPL"])
     assert seen[-1] == (False, {"X-Finnhub-Token": "k1"})
+
+
+
+def test_l7_exhausted_mixed_rejected_and_rate_limited_pool_message():
+    s = FakeSession(
+        by_key={
+            "k1": Resp(401, "{}"),
+            "k2": Resp(403, "{}"),
+            "k3": Resp(429, "{}"),
+            "k4": Resp(429, "{}"),
+        }
+    )
+    p, _, _ = make(["k1", "k2", "k3", "k4"], session=s)
+    with pytest.raises(RateLimited) as ei:
+        p.fetch_quotes(["AAPL"])
+    msg = str(ei.value)
+    assert "on all 4 keys" not in msg
+    assert "2 of 4 keys rejected" in msg
+    assert "2 rate limited" in msg

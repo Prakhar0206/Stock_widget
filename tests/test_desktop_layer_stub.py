@@ -410,3 +410,46 @@ def test_h20_hotkey_listener_peekmessage_before_ready_and_hook_failure(dl, monke
     listener2.run()
     assert listener2._ready.is_set()
     assert events == [("peek", dl.PM_NOREMOVE, False), ("hook",), ("getmsg",), ("unhook", 999)]
+
+
+def test_m22_enforce_zorder_uses_notopmost_never_bottom(dl, monkeypatch):
+    layer, _ = make(dl)
+    swp_targets = []
+    monkeypatch.setattr(dl, "find_desktop_window", lambda: 999)
+    monkeypatch.setattr(layer, "_zorder_ok", lambda _d: False)
+    monkeypatch.setattr(dl, "is_topmost", lambda h: h == layer.hwnd)
+    monkeypatch.setattr(dl, "SetWindowPos", lambda hwnd, after, *rest: swp_targets.append(after) or 1)
+
+    layer.enforce_zorder()
+    assert dl.HWND_BOTTOM not in swp_targets
+    assert dl.HWND_NOTOPMOST in swp_targets
+    assert swp_targets[-1] == dl.HWND_TOP
+
+
+def test_l10_click_through_default_false_and_null_hwnd_guards(dl, monkeypatch):
+    root = Root()
+    root.overrideredirect = lambda *a: None
+    root.protocol = lambda *a: None
+    layer = dl.DesktopLayer(root, {})
+    assert layer.click_through is False
+
+    # attach() returns safely when GetParent returns 0 without applying styles or subclass
+    monkeypatch.setattr(dl, "work_area", lambda *a, **kw: (0, 0, 1920, 1040))
+    monkeypatch.setattr(dl, "GetParent", lambda _wid: 0)
+    styles_called = []
+    monkeypatch.setattr(layer, "_apply_window_styles", lambda: styles_called.append(1))
+    root.winfo_id = lambda: 1
+    layer.attach(300, 100, hook=False)
+    assert not layer.hwnd and styles_called == []
+
+    # make_popup_window() returns None safely when GetParent returns 0
+    swl_called = []
+    monkeypatch.setattr(dl, "SetWindowLongW", lambda *a: swl_called.append(1))
+    assert dl.make_popup_window(root) is None
+    assert swl_called == []
+
+    # set_interactive() returns safely when hwnd is None
+    swp_called = []
+    monkeypatch.setattr(dl, "SetWindowPos", lambda *a: swp_called.append(1))
+    layer.set_interactive(True)
+    assert swp_called == []

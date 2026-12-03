@@ -39,6 +39,7 @@ TOGGLE_OFF = {"track": BG2, "outline": MUTED, "thumb": FG, "thumb_outline": ""}
 TOGGLE_ON = {"track": ACCENT, "outline": ACCENT, "thumb": "#FFFFFF", "thumb_outline": ""}
 IDLE_EDIT_S = 60
 _EDIT_DIALOG_TYPES = (AddStockDialog, AlertDialog, ApiKeysStatusDialog, ChoiceDialog)
+MAX_NICKNAME_CHARS = 16
 _STATIC_TOOLTIP_TAGS = (
     "status_sun_moon",
     "status_heartbeat",
@@ -59,6 +60,13 @@ def merged_look(cfg_look: dict) -> dict:
         for k in ("background_mode", "panel_color", "shadow_offset", "padding"):
             look[k] = DEFAULT_LOOK[k]
     return look
+
+
+def _cap_nickname(nick: str, max_len: int = MAX_NICKNAME_CHARS) -> str:
+    s = str(nick or "")
+    if len(s) <= max_len:
+        return s
+    return s[: max(1, max_len - 1)] + "…"
 
 
 class EditPanel(tk.Frame):
@@ -115,6 +123,12 @@ class EditPanel(tk.Frame):
         self.rebuild()
 
     def destroy(self):
+        if getattr(self, "_resize_job", None) is not None:
+            try:
+                self.after_cancel(self._resize_job)
+            except tk.TclError:
+                pass
+            self._resize_job = None
         if getattr(self, "_wheel_bind_id", None):
             try:
                 self.view.root.unbind("<MouseWheel>", self._wheel_bind_id)
@@ -361,7 +375,7 @@ class WidgetView:
         self.canvas.pack()
         self.panel = None
         self._flash: dict = {}
-        self._flash_jobs: list[str] = []
+        self._flash_jobs: set[str] = set()
         self._last_activity = time.monotonic()
         self._idle_job = None
         self._clock_job = None
@@ -369,6 +383,9 @@ class WidgetView:
         self._mini_init_job = None
         self._cleaned_up = False
         self._last_seen_heartbeat = None
+        self._last_render_sig = None
+        self._clock_str = ""
+        self._clock_slot_w = 0
         self._hb_core_id = None
         self._hb_ring_id = None
         self._hb_center = (0, 0)
@@ -447,7 +464,12 @@ class WidgetView:
 
     def _safe_init_mini(self) -> None:
         self._mini_init_job = None
-        if self._cleaned_up or not self._root_exists():
+        if self._cleaned_up or not self._root_exists() or self.mini_open:
+            return
+        try:
+            if not self.ctrl.get_mini_tracker_state().get("enabled"):
+                return
+        except Exception:
             return
         self.toggle_mini()
 
@@ -474,7 +496,7 @@ class WidgetView:
                 except tk.TclError:
                     pass
                 setattr(self, attr, None)
-        for job in self._flash_jobs:
+        for job in list(self._flash_jobs):
             try:
                 self.root.after_cancel(job)
             except tk.TclError:
@@ -488,6 +510,12 @@ class WidgetView:
                 pass
             self._tip_win = None
         if self.panel is not None:
+            if getattr(self.panel, "_resize_job", None) is not None:
+                try:
+                    self.panel.after_cancel(self.panel._resize_job)
+                except tk.TclError:
+                    pass
+                self.panel._resize_job = None
             try:
                 self.panel._hide_restart_tip()
             except Exception:
@@ -524,18 +552,86 @@ class WidgetView:
         if self._cleaned_up or not self._root_exists():
             return
         self._flash[symbol] = time.monotonic() + ms / 1000
-        self.refresh()
+        self.refresh(force=False)
         self._refresh_mini()
-        job = self.root.after(ms + 60, self._on_flash_end)
-        self._flash_jobs.append(job)
+        holder: list[str] = []
+        job = self.root.after(ms + 60, lambda: self._on_flash_end(holder))
+        holder.append(job)
+        self._flash_jobs.add(job)
 
-    def _on_flash_end(self):
+    def _on_flash_end(self, holder=None):
+        if holder:
+            self._flash_jobs.discard(holder[0])
         if self._cleaned_up or not self._root_exists():
             return
-        self.refresh()
+        self.refresh(force=False)
         self._refresh_mini()
 
-    def refresh(self):
+    def _render_signature(self, strip, hv, rows, warns, flashing, unacked_n: int, mini_open: bool) -> tuple:
+        return (
+            strip.session_icon,
+            strip.heartbeat_color,
+            strip.heartbeat_dim,
+            strip.last_heartbeat_at,
+            tuple((p.kind, p.glyph, p.color, p.badge) for p in strip.problems),
+            strip.overflow_count,
+            getattr(strip, "session", "REGULAR"),
+            hv.muted,
+            tuple(
+                (
+                    r.symbol,
+                    _cap_nickname(r.nickname),
+                    getattr(r, "ph_price_text", "—"),
+                    getattr(r, "rh_price_text", "—"),
+                    getattr(r, "ah_price_text", "—"),
+                    r.arrow,
+                    r.change_text,
+                    r.category,
+                    r.warning,
+                    r.alerts,
+                    r.color,
+                )
+                for r in rows
+            ),
+            tuple(warns),
+            frozenset(flashing),
+            unacked_n,
+            mini_open,
+            self.transparent,
+        )
+
+    def _sync_tooltips(self, strip, hv, unacked_n: int, mini_open: bool) -> None:
+        self.tooltips["status_sun_moon"] = strip.session_tooltip
+        self.tooltips["status_heartbeat"] = strip.heartbeat_tooltip
+        self.tooltips["status_clocks"] = f"{strip.session_tooltip} · {strip.heartbeat_tooltip}"
+        for idx, prob in enumerate(strip.problems):
+            if prob.tooltip:
+                self.tooltips[f"status_problem_{idx}"] = prob.tooltip
+        if strip.overflow_count > 0:
+            self.tooltips["status_problem_overflow"] = strip.overflow_tooltip or f"{strip.overflow_count} more problem(s)"
+        if hv.muted:
+            self.tooltips["status_muted"] = "Alerts muted"
+        self.tooltips["status_inbox_badge"] = (
+            f"Alerts Inbox: {unacked_n} unacknowledged" if unacked_n > 0 else "Alerts Inbox (all caught up)"
+        )
+        self.tooltips["status_mini_tracker"] = "Disable Mini Tracker" if mini_open else "Enable Mini Tracker"
+        self.tooltips["status_settings_gear"] = "Settings / Edit Mode (Alt+Shift+W)"
+
+    def _update_clock_in_place(self, clock_str: str) -> bool:
+        if clock_str == self._clock_str:
+            return True
+        if not self.canvas.find_withtag("status_clocks"):
+            return False
+        if self.f.measure(clock_str) > self._clock_slot_w:
+            return False
+        try:
+            self.canvas.itemconfig("status_clocks", text=clock_str)
+            self._clock_str = clock_str
+            return True
+        except tk.TclError:
+            return False
+
+    def refresh(self, force: bool = False):
         if self._cleaned_up or not self._root_exists():
             return
         if self.hidden and not self.peeking:
@@ -543,6 +639,24 @@ class WidgetView:
         if self.editing:
             self.panel.refresh()
         else:
+            if not force:
+                now = self.now_fn()
+                strip = self.ctrl.status_strip(now)
+                hv = self.ctrl.header(now)
+                rows = self.ctrl.row_views(now)
+                warns = self.ctrl.all_warnings()
+                flashing = self.flashing()
+                unacked_n = self._unacked_count()
+                mini_open = self.mini_open
+                sig = self._render_signature(strip, hv, rows, warns, flashing, unacked_n, mini_open)
+                clock_str = f"{hv.ist}  |  {hv.ny}"
+                if sig == self._last_render_sig:
+                    if self._update_clock_in_place(clock_str) or self._pulse_job is not None:
+                        self._sync_tooltips(strip, hv, unacked_n, mini_open)
+                        if not self.hidden:
+                            self._refresh_mini()
+                            self._refresh_inbox_prices()
+                        return
             self.render()
         if not self.hidden:
             self._refresh_mini()
@@ -598,6 +712,25 @@ class WidgetView:
             return work_area()
         except Exception:
             return 0, 0, max(1, self.root.winfo_screenwidth()), max(1, self.root.winfo_screenheight())
+
+    def _widget_work_area(self) -> tuple[int, int, int, int]:
+        target_fn = getattr(self.layer, "target_work_area", None)
+        if callable(target_fn):
+            try:
+                wl, wt, wr, wb = target_fn()
+                if wr > wl and wb > wt:
+                    return wl, wt, wr, wb
+            except Exception:
+                pass
+        size_fn = getattr(self.layer, "work_area_size", None)
+        if callable(size_fn):
+            try:
+                w, h = size_fn()
+                if w > 0 and h > 0:
+                    return 0, 0, int(w), int(h)
+            except Exception:
+                pass
+        return self._primary_work_area()
 
     def _tooltip_work_area(self, x: int, y: int) -> tuple[int, int, int, int]:
         if work_area_for_point is not None:
@@ -800,12 +933,13 @@ class WidgetView:
 
         def wmax(font, vals):
             return max([font.measure(v) for v in vals] + [0])
-        cw = [wmax(fb, [r.symbol for r in rows]), wmax(f, [r.nickname for r in rows]),
+        disp_nicks = [_cap_nickname(r.nickname) for r in rows]
+        cw = [wmax(fb, [r.symbol for r in rows]), wmax(f, disp_nicks),
               wmax(fb, ["PH", *(getattr(r, "ph_price_text", "—") for r in rows)]),
               wmax(fb, ["RH", *(getattr(r, "rh_price_text", "—") for r in rows)]),
               wmax(fb, ["AH", *(getattr(r, "ah_price_text", "—") for r in rows)]),
               wmax(f, [f"{r.arrow} {r.change_text}" for r in rows]),
-              wmax(f, [r.category for r in rows]), wmax(f, [r.zone_tag or r.warning for r in rows]),
+              wmax(f, [r.category for r in rows]), wmax(f, [r.warning for r in rows]),
               wmax(f, [f"{r.alerts} alert{'s' if r.alerts != 1 else ''}" for r in rows])]
         xs, x = [], content_x1
         for i, w_ in enumerate(cw):
@@ -930,10 +1064,26 @@ class WidgetView:
             hdr_div_y = y - 1
             hdr_div = c.create_line(card_x1 + 2, hdr_div_y, card_x1 + 3, hdr_div_y, fill="#2A2A2A", width=1)
             y += 4
+        _, wt, _, wb = self._widget_work_area()
+        max_h = max(160, wb - wt)
+        shadow_pad = lk["shadow_offset"] if (lk["shadow_color"] and lk["shadow_offset"]) else 0
+        warn_lh = self.fs.metrics("linespace") + 6
+        est_warn_h = len(warns) * warn_lh if warns else 0
+        overflow_h = lh + 4
         row_chips = []
         flash_rects = []
-        for r in rows:
+        drawn_rows = 0
+        truncated_rows = False
+        for idx, r in enumerate(rows):
             ry1, ry2 = y, y + chip_h
+            reserve = est_warn_h + card_pad + shadow_pad + (overflow_h if idx < len(rows) - 1 else 0)
+            if ry2 + reserve > max_h and idx > 0:
+                rem = len(rows) - idx
+                self._t(content_x1, y + 2, f"+{rem} more", GREY, self.fs, anchor="w")
+                y += overflow_h
+                truncated_rows = True
+                break
+            drawn_rows += 1
             if r.symbol in flashing:
                 flash_rects.append((
                     c.create_rectangle(card_x1, ry1, card_x1 + max(table_w, 120), ry2,
@@ -973,17 +1123,13 @@ class WidgetView:
                 else:  # AFTER
                     ph_col, rh_col, ah_col = MUTED, MUTED, FG
                     ph_font, rh_font, ah_font = f, f, fb
-            tail_txt = r.zone_tag or r.warning
+            tail_txt = r.warning or ""
             if r.warning or is_warn:
                 tail_col = AMBER
-            elif "BUY" in tail_txt.upper():
-                tail_col = CLOSED_GREEN if is_closed else GREEN
-            elif "SELL" in tail_txt.upper():
-                tail_col = CLOSED_RED if is_closed else RED
             else:
                 tail_col = CLOSED_FG if is_closed else FG
             self._t(xs[0], row_cy, r.symbol, sym_col, fb, anchor="w")
-            self._t(xs[1], row_cy, r.nickname, MUTED, f, anchor="w")
+            self._t(xs[1], row_cy, disp_nicks[idx], MUTED, f, anchor="w")
             self._t(xs[2] + cw[2], row_cy, getattr(r, "ph_price_text", "—"), ph_col, ph_font, anchor="e")
             self._t(xs[3] + cw[3], row_cy, getattr(r, "rh_price_text", "—"), rh_col, rh_font, anchor="e")
             self._t(xs[4] + cw[4], row_cy, getattr(r, "ah_price_text", "—"), ah_col, ah_font, anchor="e")
@@ -999,13 +1145,14 @@ class WidgetView:
             y += lh
         inner_w = max(360, table_w, hx_end - content_x1)
         for msg in warns:
+            if y + warn_lh + card_pad + shadow_pad > max_h:
+                break
             item = self._t(content_x1, y + 4, msg, AMBER, self.fs, width=inner_w)
-            y = c.bbox(item)[3] + 2
-        shadow_pad = lk["shadow_offset"] if (lk["shadow_color"] and lk["shadow_offset"]) else 0
+            y = min(max_h - card_pad - shadow_pad, c.bbox(item)[3] + 2)
         total_w = card_pad + inner_pad + inner_w + inner_pad + card_pad + shadow_pad
-        if rows and not warns:
+        if drawn_rows and not truncated_rows and not warns:
             y -= row_gap
-        total_h = y + card_pad + shadow_pad
+        total_h = min(max_h, y + card_pad + shadow_pad)
         card_x2 = total_w - card_pad - shadow_pad
         if header_card is not None:
             c.coords(header_card, *_card_pts(card_x1, hdr_y1, card_x2, hdr_y2))
@@ -1025,6 +1172,9 @@ class WidgetView:
         c.config(width=total_w, height=total_h)
         bw = 0 if self.transparent else 1
         self.layer.fit(total_w + 2 * bw, total_h + 2 * bw)
+        self._last_render_sig = self._render_signature(strip, hv, rows, warns, flashing, unacked_n, mini_open)
+        self._clock_str = clock_str
+        self._clock_slot_w = f.measure(clock_str)
         if new_fetch:
             self._trigger_heartbeat_pulse()
         return total_w, total_h
@@ -1271,7 +1421,7 @@ class WidgetView:
                 self._clock_job = None
                 return
             try:
-                self.refresh()
+                self.refresh(force=False)
             finally:                               # one failed refresh must not stop the clock
                 if not self._cleaned_up and self._root_exists():
                     now = time.time()
@@ -1440,6 +1590,12 @@ class WidgetView:
             self._touch()
 
     def toggle_mini(self):
+        if self._mini_init_job is not None:
+            try:
+                self.root.after_cancel(self._mini_init_job)
+            except tk.TclError:
+                pass
+            self._mini_init_job = None
         if self.mini_open:
             self.mini.hide()
             self.mini = None

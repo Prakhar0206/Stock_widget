@@ -73,13 +73,14 @@ class Scheduler(threading.Thread):
 
     def run(self):
         while not self._stop_evt.is_set():
+            self._wake.clear()
             try:
                 delay = self.poll_once()
             except Exception:                   # e.g. get_symbols() or the calendar failed: keep polling
                 log.exception("poll cycle failed")
                 delay = float(self.cfg.poll_seconds)
-            self._wake.wait(timeout=delay)
-            self._wake.clear()
+            if not self._stop_evt.is_set():
+                self._wake.wait(timeout=delay)
 
     def run_call(self, fn, callback):
         """Run any network call off the main thread (e.g. checking a ticker); result comes back

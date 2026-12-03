@@ -51,7 +51,7 @@ def test_loads_example_and_shows_rows(tmp_path):
     rows = {r.symbol: r for r in c.row_views(T0)}
     assert rows["AAPL"].price_text == "200.00" and rows["AAPL"].arrow == "▲" and rows["AAPL"].color == "up"
     assert rows["AAPL"].change_text == "+2.00 (+1.01%)" and rows["AAPL"].alerts == 1
-    assert rows["TTWO"].color == "down" and rows["TTWO"].zone_tag == ""
+    assert rows["TTWO"].color == "down" and not hasattr(rows["TTWO"], "zone_tag")
 
 
 def test_alert_is_logged_before_notification_and_merged(tmp_path):
@@ -530,3 +530,131 @@ def test_h13_yahoo_extended_cache_backoff_locking_and_check_symbol_session(tmp_p
     got = []
     c.check_symbol("MSFT", lambda t, e: got.append((t, e)))
     assert seen_sess == ["PRE"] and got and got[0][1] is None
+
+
+
+def test_m11_offline_dedup_keeps_more_extreme_peak_and_rearms_expired(tmp_path):
+    from models import AlertEvent, DONE, EXPIRED
+
+    c, _, _ = make(tmp_path)
+    # Upward alert: keep higher peak_price (125 > 115)
+    ev_up_high = AlertEvent(
+        "AAPL", "aapl-target", "crossing_up", "SELL", "HIGH",
+        Dc("210"), T0, "yahoo_1m", condition="Crossing Up 208",
+        peak_price=Dc("225"), offline=True,
+    )
+    ev_up_low = AlertEvent(
+        "AAPL", "aapl-target", "crossing_up", "SELL", "HIGH",
+        Dc("211"), T0 + timedelta(minutes=1), "yahoo_1m", condition="Crossing Up 208",
+        peak_price=Dc("215"), offline=True,
+    )
+    assert c._record_unacked_event(ev_up_high) is True
+    assert c._record_unacked_event(ev_up_low) is True
+
+    # Downward alert: keep lower trough peak_price (180 < 190)
+    ev_dn_low = AlertEvent(
+        "TTWO", "ttwo-danger", "less_than", "RISK", "HIGH",
+        Dc("194"), T0, "yahoo_1m", condition="Less Than 195",
+        peak_price=Dc("180"), offline=True,
+    )
+    ev_dn_high = AlertEvent(
+        "TTWO", "ttwo-danger", "less_than", "RISK", "HIGH",
+        Dc("193"), T0 + timedelta(minutes=1), "yahoo_1m", condition="Less Than 195",
+        peak_price=Dc("190"), offline=True,
+    )
+    assert c._record_unacked_event(ev_dn_low) is True
+    assert c._record_unacked_event(ev_dn_high) is True
+
+    by_id = {r["alert_id"]: r for r in c.unacked_alerts("offline")}
+    assert by_id["aapl-target"]["peak_price"] == "225"
+    assert by_id["ttwo-danger"]["peak_price"] == "180"
+
+    # EXPIRED alert is eligible for can_rearm() and rearm_alert() just like DONE
+    c.engine.alert_state("AAPL", "aapl-target")["state"] = EXPIRED
+    assert c.can_rearm("AAPL", "aapl-target") is True
+    assert c.rearm_alert("AAPL", "aapl-target", now=T0) is True
+    assert c.engine.alert_state("AAPL", "aapl-target")["state"] == "ARMED"
+    assert c.can_rearm("AAPL", "aapl-target") is False
+
+    c.engine.alert_state("AAPL", "aapl-target")["state"] = DONE
+    assert c.can_rearm("AAPL", "aapl-target") is True
+
+
+def test_m12_preserve_future_custom_expiry_and_update_stock_tick_none_and_pct_reregister(tmp_path):
+    from models import DONE, EXPIRED, WAIT_CROSS
+
+    c, _, _ = make(tmp_path)
+    future_iso = (T0 + timedelta(days=5)).isoformat()
+    past_iso = (T0 - timedelta(days=1)).isoformat()
+
+    # 1. Still-valid future custom expiration is preserved by rearm_alert() and toggle_alert()
+    fut_alert = al("fut", "greater_than", "205", trigger="once", expiration="custom", expires_at=future_iso)
+    past_alert = al("past", "greater_than", "205", trigger="once", expiration="custom", expires_at=past_iso)
+    s = copy.deepcopy(c.stock("AAPL"))
+    s.alerts.extend([fut_alert, past_alert])
+    c.update_stock(s)
+
+    assert c.engine.alert_state("AAPL", "fut")["state"] == "ARMED"
+    assert c.engine.alert_state("AAPL", "past")["state"] == EXPIRED  # tick is None still ran expiry check!
+
+    c.engine.alert_state("AAPL", "fut")["state"] = DONE
+    assert c.rearm_alert("AAPL", "fut", now=T0) is True
+    rearmed_fut = next(a for a in c.stock("AAPL").alerts if a.id == "fut")
+    assert rearmed_fut.expiration == "custom" and rearmed_fut.expires_at == future_iso
+
+    c.engine.alert_state("AAPL", "fut")["state"] = DONE
+    c.toggle_alert("AAPL", "fut", True)
+    toggled_fut = next(a for a in c.stock("AAPL").alerts if a.id == "fut")
+    assert toggled_fut.expiration == "custom" and toggled_fut.expires_at == future_iso
+
+    # Expired custom expiration resets to open_ended on rearm
+    assert c.rearm_alert("AAPL", "past", now=T0) is True
+    rearmed_past = next(a for a in c.stock("AAPL").alerts if a.id == "past")
+    assert rearmed_past.expiration == "open_ended" and rearmed_past.expires_at is None
+
+    # 2. Unchanged % alert is re-registered when stock.trade or stock.category changes
+    c2, _, _ = make(tmp_path / "pct_rereg")
+    feed(c2, T0, AAPL=("205.00", "198.00"))
+    s2 = copy.deepcopy(c2.stock("AAPL"))
+    # buy_price=200 -> +5% target is 210 (not met at 205)
+    s2.alerts = [al("pct1", "greater_than", "5", condition_mode="pct", trigger="once")]
+    c2.update_stock(s2)
+    assert c2.engine.alert_state("AAPL", "pct1")["state"] == "ARMED"
+
+    # Lower buy_price to 190 -> +5% target is 199.50 (already met by tick=205)
+    s2_edit = copy.deepcopy(c2.stock("AAPL"))
+    s2_edit.trade = TradeInfo(buy_price=Dc("190.00"), shares=Dc("10"))
+    c2.update_stock(s2_edit, {"pct1": "wait_cross"})
+    assert c2.engine.alert_state("AAPL", "pct1")["state"] == WAIT_CROSS
+
+
+def test_l3_zero_price_ticks_do_not_update_heartbeat_and_stale_source_generic(tmp_path):
+    c, rec, _ = make(tmp_path)
+    feed(c, T0, AAPL=("200", "198"))
+    assert c.last_heartbeat_at == T0
+    assert c.feed.last_success == T0
+
+    t1 = T0 + timedelta(seconds=30)
+    feed(c, t1, AAPL=("0", "198"))
+    assert c.last_heartbeat_at == T0
+    assert c.feed.last_success == T0
+
+    # Generic provider without .name attribute falls back to "feed" (not "finnhub")
+    class _NamelessProvider:
+        pass
+
+    c_gen, rec_gen, _ = make(tmp_path / "gen", provider=_NamelessProvider())
+    feed(c_gen, T0, AAPL=("200", "198"))
+    c_gen.housekeeping(T0 + timedelta(seconds=181))
+    assert len(rec_gen.notes) == 1
+    assert rec_gen.notes[0].headline.source == "feed"
+
+
+def test_l16_controller_has_no_notices_and_row_view_has_no_zone_tag(tmp_path):
+    c, _, _ = make(tmp_path)
+    assert not hasattr(c, "notices")
+    c.on_invalid_key(1, 401, T0)
+    c.on_error("auth", "bad key", T0)
+    assert not hasattr(c, "notices")
+    rv = c.row_views(T0)[0]
+    assert not hasattr(rv, "zone_tag")

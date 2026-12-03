@@ -6,6 +6,8 @@ Options:
   --data-dir PATH   use another data folder instead of %APPDATA%\\StockAlertWidget
 """
 import argparse
+import hashlib
+import io
 import json
 import logging
 import os
@@ -13,6 +15,7 @@ import queue
 import subprocess
 import sys
 import time
+import traceback
 from dataclasses import dataclass, replace
 from datetime import timedelta
 from pathlib import Path
@@ -123,9 +126,15 @@ def forward_pool_notices(provider, warnings: list) -> None:
 
 
 def resolve_mutex_name(args) -> str:
-    return ("Local\\StockAlertWidget_SingleInstance_DEMO"
+    base = ("Local\\StockAlertWidget_SingleInstance_DEMO"
             if getattr(args, "mock", False)
             else "Local\\StockAlertWidget_SingleInstance")
+    raw_dir = getattr(args, "data_dir", None)
+    if not raw_dir:
+        return base
+    norm = os.path.normcase(str(Path(raw_dir).resolve()))
+    digest = hashlib.sha256(norm.encode("utf-8")).hexdigest()[:12]
+    return f"{base}_{digest}"
 
 
 def build_runtime(args, environ=os.environ) -> Runtime:
@@ -195,35 +204,106 @@ class MutexGuard:
         self.close()
 
 
-def _fix_pythonw_streams() -> None:
-    """Under pythonw there is no console: sys.stdout/stderr are None and argparse would crash."""
-    for name in ("stdout", "stderr"):
-        if getattr(sys, name) is None:
-            setattr(sys, name, open(os.devnull, "w"))
+class _LoggingStream(io.TextIOBase):
+    """Forwards pythonw stderr writes to saw.main logging once setup_logging() is active."""
+
+    def __init__(self, logger: logging.Logger):
+        self._logger = logger
+        self._buf = ""
+
+    def writable(self) -> bool:
+        return True
+
+    def write(self, s: str) -> int:
+        if not s:
+            return 0
+        self._buf += s
+        while "\n" in self._buf:
+            line, self._buf = self._buf.split("\n", 1)
+            line = line.rstrip("\r")
+            if line:
+                self._logger.error("stderr: %s", line)
+        return len(s)
+
+    def flush(self) -> None:
+        if self._buf:
+            line = self._buf.rstrip("\r\n")
+            self._buf = ""
+            if line:
+                self._logger.error("stderr: %s", line)
+
+
+def _fix_pythonw_streams() -> Optional[io.StringIO]:
+    """Under pythonw there is no console: sys.stdout/stderr are None and argparse would crash.
+    Capture sys.stderr in an in-memory buffer instead of discarding to os.devnull so early
+    startup errors before setup_logging() remain visible."""
+    if sys.stdout is None:
+        sys.stdout = open(os.devnull, "w", encoding="utf-8")
+    if sys.stderr is None:
+        buf = io.StringIO()
+        sys.stderr = buf
+        return buf
+    return None
+
+
+def _record_early_startup_failure(err_buf: Optional[io.StringIO], exc: BaseException,
+                                  folder: Optional[Path] = None) -> None:
+    """Persist early pythonw startup errors (before setup_logging) to startup_error.log."""
+    if isinstance(exc, SystemExit) and exc.code in (None, 0):
+        return
+    parts = []
+    if err_buf is not None:
+        captured = err_buf.getvalue().strip()
+        if captured:
+            parts.append(captured)
+    if isinstance(exc, SystemExit):
+        parts.append(f"SystemExit: {exc.code}")
+    else:
+        parts.append("".join(traceback.format_exception(type(exc), exc, exc.__traceback__)).rstrip())
+    text = "\n".join(p for p in parts if p)
+    if not text:
+        return
+    try:
+        target_dir = folder if folder is not None else data_dir()
+        target_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            from store import redact
+            text = redact(text)
+        except Exception:
+            pass
+        with open(target_dir / "startup_error.log", "a", encoding="utf-8", newline="\n") as f:
+            f.write(text + "\n")
+    except Exception:
+        pass
 
 
 def run(argv=None) -> None:
-    _fix_pythonw_streams()
-    args = parse_args(argv)
-    if sys.platform != "win32":
-        sys.exit("The Stock Alert Widget only runs on Windows.")
-    import tkinter as tk
+    early_stderr = _fix_pythonw_streams()
+    folder: Optional[Path] = None
+    try:
+        args = parse_args(argv)
+        if sys.platform != "win32":
+            sys.exit("The Stock Alert Widget only runs on Windows.")
+        import tkinter as tk
 
-    import desktop_layer as dl
-    from app_core import AppController
-    from notifier import Notifier, WindowsBackends
-    from scheduler import Scheduler
-    from store import Store, setup_logging
-    from ui.common import TkTimers
-    from ui.popup import AlertPopup
-    from ui.widget import WidgetView, merged_look
-    from market_clock import utcnow
+        import desktop_layer as dl
+        from app_core import AppController
+        from notifier import Notifier, WindowsBackends
+        from scheduler import Scheduler
+        from store import Store, setup_logging
+        from ui.common import TkTimers
+        from ui.popup import AlertPopup
+        from ui.widget import WidgetView, merged_look
+        from market_clock import utcnow
 
-    dl.set_dpi_aware()
-    folder = resolve_data_dir(args)
-    raw_mutex = dl.single_instance(resolve_mutex_name(args))
-    if raw_mutex is None:
-        return                                  # a second copy exits silently
+        dl.set_dpi_aware()
+        folder = resolve_data_dir(args)
+        raw_mutex = dl.single_instance(resolve_mutex_name(args))
+        if raw_mutex is None:
+            return                                  # a second copy exits silently
+    except BaseException as exc:
+        _record_early_startup_failure(early_stderr, exc, folder)
+        raise
     res = {"mutex": MutexGuard(raw_mutex), "sched": None, "layer": None, "ctrl": None, "root": None,
            "provider": None, "notifier": None, "view": None, "q": None, "done": False, "restart": False}
 
@@ -284,8 +364,15 @@ def run(argv=None) -> None:
             step("window", res["root"].destroy)
         step("mutex", res["mutex"].close)
 
+    logging_ready = False
     try:
         setup_logging(folder)
+        logging_ready = True
+        if early_stderr is not None:
+            captured = early_stderr.getvalue().strip()
+            if captured:
+                log.warning("early stderr before logging setup: %s", captured)
+            sys.stderr = _LoggingStream(log)
         rt = build_runtime(args)
         res["provider"] = rt.provider
         cfg = rt.cfg
@@ -388,7 +475,7 @@ def run(argv=None) -> None:
                             sched.provider_session = Session.CLOSED
                         else:
                             sched.provider_session = None
-                    view.refresh()
+                    view.refresh(force=False)
             except Exception:
                 log.exception("drain failure")
             rearm(DRAIN_MS, drain)
@@ -402,7 +489,7 @@ def run(argv=None) -> None:
                 last_beat[0] = now
                 ctrl.housekeeping(utcnow())
                 forward_pool_notices(rt.provider, ctrl.warnings)
-                view.refresh()
+                view.refresh(force=False)
             except Exception:
                 log.exception("housekeeping failure")
                 last_beat[0] = time.monotonic()
@@ -412,7 +499,15 @@ def run(argv=None) -> None:
         drain()
         root.after(HOUSEKEEP_MS, housekeeping)
         root.mainloop()
+    except BaseException as exc:
+        if not logging_ready:
+            _record_early_startup_failure(early_stderr, exc, folder)
+        else:
+            log.exception("fatal error in main loop")
+        raise
     finally:
+        if isinstance(sys.stderr, _LoggingStream):
+            sys.stderr.flush()
         shutdown()                              # also runs after a crash or an early exit
         if res.get("restart"):
             try:

@@ -38,6 +38,8 @@ class MockProvider(QuoteProvider):
 
     def _step(self, sym):
         p = self.paths[sym]
+        if not p:
+            return ZERO
         return p[min(self.i, len(p) - 1)]
 
     def fetch_quotes(self, symbols):
@@ -54,8 +56,8 @@ class MockProvider(QuoteProvider):
                 raise MalformedResponse("bad body")
             price = Decimal(0) if step == ZERO else Decimal(str(step))
             pc = self.prev_close.get(sym)
-            chg = None if pc is None or price == 0 else price - pc
-            pct = None if chg is None else chg / pc * 100
+            chg = None if pc is None or pc <= 0 or price == 0 else price - pc
+            pct = None if chg is None or pc is None or pc <= 0 else chg / pc * 100
             ticks.append(PriceTick(sym, price, pc, chg, pct, None, None,
                                    now - timedelta(seconds=self.data_age_s), now, "mock"))
         return ticks

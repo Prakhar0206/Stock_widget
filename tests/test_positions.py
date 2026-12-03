@@ -88,3 +88,31 @@ def test_manual_trade_summary_returns_dict():
     )
     assert isinstance(summary, dict)
     assert len(summary) > 0
+
+
+
+def test_m13_explicit_buy_or_sell_pct_base_missing_trade_field_returns_none():
+    no_sell = StockConfig(
+        "AAPL",
+        "SELL",
+        "Apple",
+        False,
+        TradeInfo(buy_price=Dc("100.00"), shares=Dc("5")),
+    )
+    assert resolve_pct_base(no_sell, "sell_price", prev_close=Dc("110.00")) == (None, "")
+
+    no_buy = StockConfig(
+        "AAPL",
+        "SELL",
+        "Apple",
+        False,
+        TradeInfo(sell_price=Dc("125.00"), shares=Dc("5")),
+    )
+    assert resolve_pct_base(no_buy, "buy_price", prev_close=Dc("110.00")) == (None, "")
+
+    bare = StockConfig("AAPL", "WATCH", "Apple", False, None)
+    assert resolve_pct_base(bare, "buy_price", prev_close=Dc("110.00")) == (None, "")
+    assert resolve_pct_base(bare, "sell_price", prev_close=Dc("110.00")) == (None, "")
+    # auto fallback remains intact
+    assert resolve_pct_base(no_buy, "auto", prev_close=Dc("110.00")) == (Dc("125.00"), "sell price")
+    assert resolve_pct_base(bare, "auto", prev_close=Dc("110.00")) == (Dc("110.00"), "prev close")

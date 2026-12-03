@@ -750,3 +750,180 @@ def test_m18_m19_unsaved_confirm_restart_tooltip_and_independent_inbox(app, monk
     calls_before = len(prompts)
     view.exit_edit(force=True)
     assert view.editing is False and len(prompts) == calls_before
+
+
+def test_m20_refresh_skips_redundant_redraw_preserves_pulse_and_caps_height_and_nick(app, monkeypatch):
+    from datetime import timedelta
+    from models import StockConfig
+
+    root, ctrl, view, layer, st, quits = app
+    view.render()
+    orig_delete = view.canvas.delete
+    deletes = []
+    monkeypatch.setattr(view.canvas, "delete", lambda *a: (deletes.append(a), orig_delete(*a))[1])
+
+    # Unchanged refresh(force=False) skips full c.delete("all")
+    view.refresh(force=False)
+    assert deletes == []
+
+    # Active sonar pulse is NOT interrupted by refresh(force=False) even if clock ticks
+    view.pulse_heartbeat()
+    assert view._pulse_job is not None
+    t_next = T0 + timedelta(minutes=1)
+    view.now_fn = lambda: t_next
+    view.refresh(force=False)
+    assert deletes == []
+    assert view._pulse_job is not None
+    # Wait for pulse to finish cleanly
+    for _ in range(12):
+        root.after(40)
+        root.update()
+    assert view._pulse_job is None
+
+    # Minute rollover with identical rows updates clock text in-place without c.delete("all")
+    t_next2 = T0 + timedelta(minutes=2)
+    view.now_fn = lambda: t_next2
+    view.refresh(force=False)
+    assert deletes == []
+    assert any("09:32 ET" in txt or "15:02" in txt or "20:32 IST" in txt for txt in texts(view.canvas))
+
+    # Long nickname is capped cleanly with ellipsis
+    stk = ctrl.stock("AAPL")
+    stk.nickname = "VeryLongAppleCorporationNicknameThatWouldOverflow"
+    ctrl.update_stock(stk)
+    view.render()
+    rendered_texts = texts(view.canvas)
+    assert any(t.endswith("…") and len(t) <= 16 for t in rendered_texts)
+    assert not any(t == stk.nickname for t in rendered_texts)
+
+    # Main-widget height is capped to target monitor work area height
+    for i in range(15):
+        ctrl.add_stock(StockConfig(f"S{i:02d}", "WATCH", f"Stock {i}"))
+    layer.work_area_size = lambda: (800, 220)
+    w, h = view.render()
+    assert h <= 220
+    assert any("more" in t for t in texts(view.canvas))
+
+
+def test_l11_create_alert_uses_unsaved_stock_editor_draft(app):
+    root, ctrl, view, layer, st, quits = app
+    ed = open_editor(view, "TTWO")
+    # TTWO starts as BUY @ 202.73; modify unsaved Category -> HOLD and Buy Price -> 250.00
+    ed.v_cat.set("HOLD")
+    ed.v_buy.set("250.00")
+    ed._open_alert(None)
+    dlg = ed._alert_dlg
+    assert dlg is not None and dlg.winfo_exists()
+    assert dlg.v_label.get() == "HOLD"
+    dlg.v_cmode.set("Percent (%)")
+    dlg._on_cmode_changed()
+    dlg.v_val.set("4")
+    dlg._on_value_edited()
+    root.update_idletasks()
+    assert "260.00" in dlg.lbl_preview.cget("text")
+    view.exit_edit(force=True)
+
+
+def test_l12_startup_mini_guard_cleanup_timers_and_place_near_zero(app):
+    from ui.editor import place_near_widget
+    from ui.widget import EditPanel
+
+    root, ctrl, view, layer, st, quits = app
+    # 1. Startup mini timer does not flip mini OFF if user already toggled it ON within 100ms
+    ctrl.set_mini_tracker_state({"enabled": True})
+    v2 = WidgetView(root, ctrl, layer, {}, now_fn=lambda: T0)
+    try:
+        assert v2._mini_init_job is not None
+        v2.toggle_mini()
+        assert v2.mini_open is True
+        assert v2._mini_init_job is None
+        v2._safe_init_mini()
+        assert v2.mini_open is True
+    finally:
+        if v2.mini is not None:
+            v2.mini.destroy()
+        v2.cleanup()
+
+    # 2. cleanup() cancels panel._resize_job, _clock_job, and flash timers
+    view.enter_edit()
+    view.panel.schedule_resize()
+    assert view.panel._resize_job is not None
+    view.flash("AAPL", 500)
+    assert len(view._flash_jobs) >= 1
+    view.cleanup()
+    assert view.panel._resize_job is None
+    assert len(view._flash_jobs) == 0
+
+    # 3. place_near_widget does not treat (0, 0) anchor as unplaced
+    anchor = tk.Toplevel(root)
+    anchor.geometry("200x100+0+0")
+    anchor.update()
+    win = tk.Toplevel(root)
+    win.geometry("120x60")
+    try:
+        place_near_widget(win, anchor)
+        win.update_idletasks()
+        assert win.winfo_x() < 200 and win.winfo_y() < 200
+    finally:
+        win.destroy()
+        anchor.destroy()
+
+
+def test_l14_inbox_focus_scroll_preserve_and_dynamic_wraplength(app, monkeypatch):
+    from datetime import timedelta
+
+    root, ctrl, view, layer, st, quits = app
+    for i in range(6):
+        ctrl.save_alert(
+            "AAPL",
+            Alert(id=f"l14-{i}", operator="greater_than", value=Dc(str(210 + i)), trigger="once"),
+            choice="wait_cross",
+        )
+    t1 = T0 + timedelta(seconds=5)
+    ctrl.on_ticks([tick("220.00", "AAPL", t1, 200)], t1)
+
+    from ui.inbox import AlertInboxDialog
+    focus_calls = []
+    orig_focus = AlertInboxDialog.focus_force
+    monkeypatch.setattr(AlertInboxDialog, "focus_force", lambda self: (focus_calls.append(1), orig_focus(self))[1])
+
+    view.open_alert_inbox()
+    root.update()
+    dlg = view.inbox_dlg
+    assert len(focus_calls) >= 1
+
+    # Scroll down, then ack a single card -> scroll position stays > 0
+    dlg.canvas.yview_moveto(0.4)
+    dlg.update_idletasks()
+    assert dlg.canvas.yview()[0] > 0.0
+    eid = dlg.cards[0]["event_id"]
+    dlg._ack_one(eid)
+    dlg.update_idletasks()
+    assert dlg.canvas.yview()[0] > 0.0
+
+    # Dynamic wraplength tracks canvas width changes
+    dlg.geometry("420x320")
+    dlg.update()
+    wraps = [int(float(c["cond_lbl"].cget("wraplength"))) for c in dlg.cards]
+    assert all(w < 420 for w in wraps)
+    dlg.destroy()
+
+
+def test_l16_editor_no_unused_imports_and_widget_no_zone_tag():
+    import ast
+    from pathlib import Path
+
+    root_dir = Path(__file__).resolve().parent.parent
+    ed_src = (root_dir / "ui" / "editor.py").read_text(encoding="utf-8")
+    tree = ast.parse(ed_src)
+    names = {n.id for n in ast.walk(tree) if isinstance(n, ast.Name)}
+    unused = [
+        alias.asname or alias.name
+        for node in ast.walk(tree)
+        if isinstance(node, (ast.Import, ast.ImportFrom))
+        for alias in node.names
+        if (alias.asname or alias.name) != "annotations" and (alias.asname or alias.name) not in names
+    ]
+    assert unused == []
+    w_src = (root_dir / "ui" / "widget.py").read_text(encoding="utf-8")
+    assert "zone_tag" not in w_src

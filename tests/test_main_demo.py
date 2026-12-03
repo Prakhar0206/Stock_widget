@@ -70,12 +70,73 @@ def test_real_runtime_without_and_with_a_key(tmp_path):
 
 
 def test_pythonw_streams_are_repaired(monkeypatch):
+    import os
     import sys
     monkeypatch.setattr(sys, "stdout", None); monkeypatch.setattr(sys, "stderr", None)
-    main._fix_pythonw_streams()
+    buf = main._fix_pythonw_streams()
     assert sys.stdout is not None and sys.stderr is not None
+    assert getattr(sys.stderr, "name", None) != os.devnull
+    assert buf is sys.stderr
     with pytest.raises(SystemExit):                          # argparse errors no longer crash on a None stderr
         main.parse_args(["--bad"])
+    assert "unrecognized arguments" in sys.stderr.getvalue()
+
+
+def test_l9_resolve_mutex_name_scopes_by_data_dir(tmp_path):
+    assert main.resolve_mutex_name(main.parse_args([])) == "Local\\StockAlertWidget_SingleInstance"
+    assert main.resolve_mutex_name(main.parse_args(["--mock"])) == "Local\\StockAlertWidget_SingleInstance_DEMO"
+
+    dir_a = tmp_path / "Alpha"
+    dir_b = tmp_path / "Beta"
+    m_a = main.resolve_mutex_name(main.parse_args(["--data-dir", str(dir_a)]))
+    m_b = main.resolve_mutex_name(main.parse_args(["--data-dir", str(dir_b)]))
+    assert m_a != m_b
+    assert m_a.startswith("Local\\StockAlertWidget_SingleInstance_")
+    assert m_b.startswith("Local\\StockAlertWidget_SingleInstance_")
+
+    # Normalized equivalent paths (case / trailing slash) share the same mutex
+    m_a_upper = main.resolve_mutex_name(main.parse_args(["--data-dir", str(dir_a).upper() + "\\"]))
+    assert m_a_upper == m_a
+
+    # Demo + --data-dir stays distinct from live --data-dir and plain --mock
+    m_a_demo = main.resolve_mutex_name(main.parse_args(["--mock", "--data-dir", str(dir_a)]))
+    assert m_a_demo.startswith("Local\\StockAlertWidget_SingleInstance_DEMO_")
+    assert m_a_demo != m_a and m_a_demo != "Local\\StockAlertWidget_SingleInstance_DEMO"
+
+
+def test_m23_early_pythonw_crash_before_setup_logging_is_recorded(tmp_path, monkeypatch):
+    import sys
+    import desktop_layer as dl
+
+    monkeypatch.setattr(sys, "stdout", None)
+    monkeypatch.setattr(sys, "stderr", None)
+    monkeypatch.setenv("APPDATA", str(tmp_path))
+    monkeypatch.setattr(dl, "set_dpi_aware", lambda: (_ for _ in ()).throw(RuntimeError("boom-before-log")))
+
+    with pytest.raises(RuntimeError, match="boom-before-log"):
+        main.run(["--data-dir", str(tmp_path / "crash_dir")])
+
+    err_log = tmp_path / "StockAlertWidget" / "startup_error.log"
+    assert err_log.exists()
+    assert "boom-before-log" in err_log.read_text(encoding="utf-8")
+
+
+def test_m23_early_argparse_failure_under_pythonw_writes_startup_error_log(tmp_path, monkeypatch):
+    import sys
+
+    monkeypatch.setattr(sys, "stdout", None)
+    monkeypatch.setattr(sys, "stderr", None)
+    monkeypatch.setenv("APPDATA", str(tmp_path))
+
+    with pytest.raises(SystemExit) as exc_info:
+        main.run(["--unknown-flag-xyz"])
+    assert exc_info.value.code == 2
+
+    err_log = tmp_path / "StockAlertWidget" / "startup_error.log"
+    assert err_log.exists()
+    text = err_log.read_text(encoding="utf-8")
+    assert "unrecognized arguments" in text
+    assert "--unknown-flag-xyz" in text
 
 
 # ---- DemoProvider ----------------------------------------------------------------------------
@@ -150,5 +211,82 @@ def test_h23_launcher_bat_copies_identical_and_demo_omits_positional_speed():
     text = inner_bat.read_text(encoding="utf-8")
     assert ":run_demo" in text
     assert 'set "MOCK_SPEED=%DEMO_ARG2%"' in text
-    assert '--mock %3 %4 %5 %6 %7 %8 %9' in text
+    assert "--mock %TAIL_ARGS%" in text
     assert 'if "%DEMO_ARG2:~0,1%"=="-" goto :run_demo_all_args' in text
+
+
+def test_m23_launcher_bat_keys_quotes_parens_and_arg10_plus(tmp_path):
+    import os
+    import shutil
+    import subprocess
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parent.parent
+    inner_bat = root / "run_stock_alert_widget.bat"
+    outer_bat = root.parent / "run_stock_alert_widget.bat"
+    assert inner_bat.read_bytes() == outer_bat.read_bytes()
+    text = inner_bat.read_text(encoding="utf-8")
+
+    for i in range(1, 11):
+        assert f"FINNHUB_API_KEY_{i}" in text
+    assert "--data-dir" in text
+    assert "%9" not in text                     # no 9-arg truncation
+    assert '"tools\\startup_shortcut.py" %~2' not in text
+    assert '"tools\\startup_shortcut.py" %TAIL_ARGS%' in text
+
+    # Real cmd.exe smoke tests with a path containing ")" and 10+ args
+    paren_dir = tmp_path / "dir (with parens)"
+    paren_dir.mkdir()
+    data_dir = paren_dir / "data (1)"
+    data_dir.mkdir()
+    (data_dir / "config.json").write_text(json.dumps({"api_keys": ["k-from-cfg"]}), encoding="utf-8")
+
+    # Copy .bat into a path containing ")" next to stock_alert_widget? Even simpler: pass --data-dir with ")"
+    res_help = subprocess.run(
+        ["cmd", "/c", str(inner_bat), "help"],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert res_help.returncode == 0
+    assert "console [args]" in res_help.stdout
+    assert "data [demo]" in res_help.stdout
+
+    # Run `console` with FINNHUB_API_KEY_10 and 10+ args ending with --help via a wrapper check:
+    # `console --data-dir "<paren_dir>" --help` verifies both ")" paths and arg forwarding without launching GUI.
+    env_clean = dict(os.environ)
+    for k in list(env_clean):
+        if k.startswith("FINNHUB_API_KEY"):
+            env_clean.pop(k)
+    env_clean["FINNHUB_API_KEY_10"] = "k10-test"
+    res_console = subprocess.run(
+        ["cmd", "/c", str(inner_bat), "console", "a2", "a3", "a4", "a5", "a6", "a7", "a8", "a9", "--data-dir", str(data_dir), "--help"],
+        capture_output=True,
+        text=True,
+        env=env_clean,
+        timeout=30,
+    )
+    assert res_console.returncode == 0
+    assert "usage: main.py" in res_console.stdout
+
+    # Also test `bat` located inside a directory whose own path contains ")"
+    paren_app = paren_dir / "app"
+    paren_app.mkdir()
+    bat_in_paren = paren_app / "run_stock_alert_widget.bat"
+    shutil.copy2(inner_bat, bat_in_paren)
+    (paren_app / "main.py").write_text("print('ok')\n", encoding="utf-8")
+    (paren_app / "requirements.txt").write_text("", encoding="utf-8")
+    res_paren_help = subprocess.run(
+        ["cmd", "/c", str(bat_in_paren), "help"],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert res_paren_help.returncode == 0
+    assert "Stock Alert Widget Launcher" in res_paren_help.stdout
+
+
+def test_m20_main_calls_non_forcing_refresh_in_drain_and_housekeeping():
+    from pathlib import Path
+    src = (Path(__file__).resolve().parent.parent / "main.py").read_text(encoding="utf-8")
+    assert src.count("view.refresh(force=False)") >= 2

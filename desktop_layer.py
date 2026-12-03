@@ -357,6 +357,8 @@ def single_instance(name: str = "Local\\StockAlertWidget_SingleInstance"):
 def make_popup_window(toplevel):
     """Pop-ups: topmost, never take focus, not in the taskbar or Alt+Tab. Returns the HWND."""
     hwnd = GetParent(toplevel.winfo_id())
+    if not hwnd:
+        return None
     ex = GetWindowLongW(hwnd, GWL_EXSTYLE)
     ex |= WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST
     ex &= ~WS_EX_APPWINDOW
@@ -478,7 +480,7 @@ class DesktopLayer:
         self._old_wndproc = self._wndproc_ref = None
         self._registered = []
         self.hotkeys = HotkeyListener()
-        self.click_through = bool(self.look.get("click_through", True))
+        self.click_through = bool(self.look.get("click_through", False))
 
     def _opacity(self) -> float:
         try:
@@ -497,6 +499,8 @@ class DesktopLayer:
         root.geometry(f"{width}x{height}+{x}+{y}")
         root.update_idletasks()
         self.hwnd = GetParent(root.winfo_id())      # Tk's real top-level HWND
+        if not self.hwnd:
+            return
         self._apply_window_styles()
         self._install_subclass()
         if WTSRegisterSessionNotification:
@@ -790,10 +794,10 @@ class DesktopLayer:
         # The subclass rewrites HWND_TOP into "directly above the desktop".
         SetWindowPos(self.hwnd, HWND_TOP, 0, 0, 0, 0, Z_FLAGS)
         if is_topmost(self.hwnd) and not is_topmost(desk):
-            # Fallback: HWND_BOTTOM always clears the topmost flag.
+            # Strip WS_EX_TOPMOST via HWND_NOTOPMOST without flashing behind desktop icons (HWND_BOTTOM).
             self.raw_zorder = True
             try:
-                SetWindowPos(self.hwnd, HWND_BOTTOM, 0, 0, 0, 0, Z_FLAGS)
+                SetWindowPos(self.hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, Z_FLAGS)
             finally:
                 self.raw_zorder = False
             SetWindowPos(self.hwnd, HWND_TOP, 0, 0, 0, 0, Z_FLAGS)
@@ -857,6 +861,8 @@ class DesktopLayer:
     def set_interactive(self, on: bool):
         """Edit mode: accept clicks and keyboard focus, above other windows.
         Leaving returns the widget to the desktop layer."""
+        if not self.hwnd:
+            return
         if on and self.hidden:
             self.set_hidden(False)
         if on == self.interactive:

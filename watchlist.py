@@ -1,6 +1,7 @@
 """Parse, validate and dump watchlist.json."""
 from __future__ import annotations
 
+import math
 import re
 from datetime import datetime
 from decimal import Decimal
@@ -120,9 +121,21 @@ def _migrate_legacy_alert_dict(a: dict) -> Optional[dict]:
     out = dict(a)
     out["operator"] = op
     if op in ("moving_up_pct", "moving_down_pct"):
+        pct_raw = a.get("pct")
+        pct_dec = None
+        if not isinstance(pct_raw, bool) and isinstance(pct_raw, (int, float, str, Decimal)):
+            try:
+                pct_dec = pct_raw if isinstance(pct_raw, Decimal) else Decimal(str(pct_raw))
+            except Exception:
+                pct_dec = None
+        if pct_dec is not None and pct_dec.is_finite() and pct_dec < 0:
+            op = "moving_down_pct"
+            out["operator"] = op
+            out["value"] = abs(pct_dec)
+        else:
+            out["value"] = pct_raw
         out["condition_mode"] = "pct"
         out["pct_base"] = "prev_close"
-        out["value"] = a.get("pct")
         out.setdefault("window_min", 1440)
     elif a.get("price") is not None:
         out["condition_mode"] = "price"
@@ -191,7 +204,9 @@ def parse_alert(a: dict, stock: StockConfig, cfg: Config) -> Alert:
         if a.get("value") is None:
             raise ValidationError(f"{stock.symbol}/{aid}: moving alerts require an amount above 0.")
         val = _pos(a["value"], f"{stock.symbol}/{aid} value")
-        if op in ("moving_up_pct", "moving_down_pct") and val > PCT_MAX:
+        if op == "moving_down_pct" and val > Decimal(100):
+            raise ValidationError(f"{stock.symbol}/{aid}: moving down percent must be at most 100.")
+        if op == "moving_up_pct" and val > PCT_MAX:
             raise ValidationError(f"{stock.symbol}/{aid}: moving percent must be at most +500.")
     else:
         if a.get("value") is None:
@@ -212,6 +227,8 @@ def parse_alert(a: dict, stock: StockConfig, cfg: Config) -> Alert:
     if exp not in EXPIRATION_PRESETS:
         raise ValidationError(f"{stock.symbol}/{aid}: invalid expiration {exp!r}.")
     exp_at = a.get("expires_at")
+    if exp == "custom" and (not isinstance(exp_at, str) or not exp_at.strip()):
+        raise ValidationError(f"{stock.symbol}/{aid}: custom expiration requires an ISO expires_at timestamp.")
     if exp_at is not None:
         if not isinstance(exp_at, str) or not exp_at.strip():
             raise ValidationError(f"{stock.symbol}/{aid}: expires_at must be an ISO timestamp string.")
@@ -348,7 +365,10 @@ def parse_watchlist(data: dict, cfg: Config) -> Watchlist:
 
 
 def _num(x: Optional[Decimal]):
-    return None if x is None else float(x)
+    if x is None:
+        return None
+    f = float(x)
+    return f if math.isfinite(f) and Decimal(str(f)) == x else format(x, "f")
 
 
 def dump_watchlist(wl: Watchlist) -> dict:

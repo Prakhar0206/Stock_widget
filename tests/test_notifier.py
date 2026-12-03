@@ -207,9 +207,9 @@ def test_windows_toast_runs_on_a_background_thread_and_never_blocks_the_caller()
     wb._mode = "wt"
     started, release, seen = threading.Event(), threading.Event(), {}
 
-    def slow_toast(text, stay):
+    def slow_toast(text, stay, silent=True):
         seen["thread"] = threading.current_thread()
-        seen["args"] = (text, stay)
+        seen["args"] = (text, stay, silent)
         started.set()
         release.wait(2)
 
@@ -217,7 +217,7 @@ def test_windows_toast_runs_on_a_background_thread_and_never_blocks_the_caller()
     wb.toast("line1\nline2", True, True)
     assert started.wait(2)
     assert seen["thread"] is not threading.main_thread() and seen["thread"].daemon
-    assert seen["args"] == ("line1\nline2", True)
+    assert seen["args"] == ("line1\nline2", True, True)
     release.set()
 
 
@@ -292,3 +292,76 @@ def test_h7_low_alert_during_active_popup_preserves_autoclose_timer():
     assert b.count("close") == 0
     t.advance(8_000)  # t = 11s -> original 10s popup closes cleanly
     assert b.count("close") == 1
+
+
+
+def test_m10_windows_toast_winotify_silent_and_wt_runtime_fallback(monkeypatch):
+    import sys
+    import types
+    from notifier import WindowsBackends
+
+    wt_mod = types.ModuleType("windows_toasts")
+    wt_audio_mod = types.ModuleType("windows_toasts.toast_audio")
+
+    class _FailToaster:
+        def __init__(self, _name):
+            pass
+
+        def show_toast(self, _toast):
+            raise RuntimeError("wt failed at runtime")
+
+    wt_mod.Toast = lambda *a, **kw: ("toast", a, kw)
+    wt_mod.ToastScenario = type("ToastScenario", (), {"Alarm": "alarm"})
+    wt_mod.WindowsToaster = _FailToaster
+    wt_audio_mod.ToastAudio = lambda silent=True: ("audio", silent)
+    monkeypatch.setitem(sys.modules, "windows_toasts", wt_mod)
+    monkeypatch.setitem(sys.modules, "windows_toasts.toast_audio", wt_audio_mod)
+
+    sent_wn = []
+    wn_mod = types.ModuleType("winotify")
+    wn_audio = types.SimpleNamespace(Silent="SILENT_SENTINEL", Default="DEFAULT_SOUND")
+
+    class _FakeNotification:
+        def __init__(self, app_id, title, msg, duration="short"):
+            self.app_id = app_id
+            self.title = title
+            self.msg = msg
+            self.duration = duration
+            self.audio = wn_audio.Silent
+            self.set_audio_calls = []
+
+        def set_audio(self, sound, loop):
+            self.set_audio_calls.append((sound, loop))
+            self.audio = sound
+
+        def show(self):
+            sent_wn.append(self)
+
+    wn_mod.Notification = _FakeNotification
+    wn_mod.audio = wn_audio
+    monkeypatch.setitem(sys.modules, "winotify", wn_mod)
+
+    wb = WindowsBackends()
+    assert wb._mode == "wt"
+
+    # Runtime fallback from windows-toasts to winotify respects silent=True
+    wb._toast_blocking("AAPL\nHit 210", False, silent=True)
+    assert len(sent_wn) == 1
+    assert sent_wn[0].audio == "SILENT_SENTINEL"
+    assert sent_wn[0].set_audio_calls == []
+
+    # Direct winotify mode with silent=False plays default sound
+    wb._mode = "wn"
+    wb._toast_blocking("AAPL\nHit 210", True, silent=False)
+    assert len(sent_wn) == 2
+    assert sent_wn[1].duration == "long"
+    assert sent_wn[1].set_audio_calls == [("DEFAULT_SOUND", False)]
+
+
+def test_l16_toggle_mute_notifies_listeners():
+    n, _, _ = make()
+    calls = []
+    n.add_listener(lambda: calls.append(n.muted))
+    assert n.toggle_mute() is True
+    assert n.toggle_mute() is False
+    assert calls == [True, False]

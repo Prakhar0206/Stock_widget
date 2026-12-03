@@ -385,3 +385,58 @@ def test_m5_expiry_during_closed_and_prev_price_seeded_from_last_price():
     s2 = watch([al("cu", "crossing_up", "100", trigger="once")])
     evs = eng2.process_tick(s2, tick("102", "TTWO", T0), T0, Session.REGULAR)
     assert [e.alert_id for e in evs] == ["cu"]
+
+
+
+def test_l3_process_tick_none_prev_close_preserves_persisted_prev_close(engine):
+    s = watch([al("cu", "crossing_up", "105", trigger="once")])
+    engine.process_tick(s, tick("100", "TTWO", T0, prev_close="98"), T0, Session.REGULAR)
+    assert engine.sym_state("TTWO")["prev_close"] == "98"
+
+    engine.process_tick(s, tick("101", "TTWO", T0 + timedelta(seconds=15), prev_close=None),
+                        T0 + timedelta(seconds=15), Session.REGULAR)
+    assert engine.sym_state("TTWO")["prev_close"] == "98"
+
+
+def test_l7_mock_provider_empty_path_and_zero_prev_close():
+    from providers.mock import MockProvider
+
+    mp = MockProvider({"AAPL": [], "MSFT": [100]}, prev_close={"AAPL": 0, "MSFT": 0}, now_fn=lambda: T0)
+    ticks = {t.symbol: t for t in mp.fetch_quotes(["AAPL", "MSFT"])}
+    assert ticks["AAPL"].price == Dc("0")
+    assert ticks["AAPL"].change is None and ticks["AAPL"].change_pct is None
+    assert ticks["MSFT"].price == Dc("100")
+    assert ticks["MSFT"].change is None and ticks["MSFT"].change_pct is None
+
+
+def test_l8_moving_target_text_omits_dollar_and_format_message_uses_now(engine):
+    s = watch([
+        al("mu", "moving_up", "5", window_min=10, trigger="once", message="Moved ${{target}}"),
+        al("md", "moving_down", "5", window_min=10, trigger="once", message="Dropped ${{target}}"),
+    ])
+    f = Feed(engine, s)
+    f.push("100")
+    evs_up = f.push("106")
+    assert len(evs_up) == 1
+    assert evs_up[0].target_text == "+5.00 (10m)"
+    assert evs_up[0].message == "Moved $+5.00 (10m)"
+    assert "$+$" not in evs_up[0].message
+
+    evs_dn = f.push("100")
+    assert len(evs_dn) == 1
+    assert evs_dn[0].target_text == "-5.00 (10m)"
+    assert evs_dn[0].message == "Dropped $-5.00 (10m)"
+    assert "$-$" not in evs_dn[0].message
+
+    later = T0 + timedelta(hours=2, minutes=15)  # 22:45 IST instead of 20:30 IST
+    msg_later = format_message(evs_up[0], now=later)
+    assert "22:45 IST" in msg_later
+    msg_default = format_message(evs_up[0])
+    assert "20:32 IST" in msg_default
+
+
+def test_l16_engine_unused_imports_removed():
+    import engine as engine_mod
+
+    assert not hasattr(engine_mod, "is_active_session")
+    assert not hasattr(engine_mod, "D")

@@ -31,8 +31,20 @@ def test_11_bad_tick_then_recovery_to_old_level():
     f = PriceFilter()
     f.submit(Dc(100))
     assert f.submit(Dc(10)) == PAUSED
-    assert f.submit(Dc(100)) == PAUSED                      # not within 25% of the bad tick: warning stays
-    assert f.paused
+    assert f.submit(Dc(100)) == ACCEPTED                   # within 25% of last_trusted: recovers immediately
+    assert not f.paused
+
+    f2 = PriceFilter()
+    f2.submit(Dc(100))
+    assert f2.submit(Dc(74)) == PAUSED
+    assert f2.submit(Dc(100)) == ACCEPTED
+    assert not f2.paused
+
+    f3 = PriceFilter()
+    f3.submit(Dc(100))
+    assert f3.submit(Dc(10)) == PAUSED
+    assert f3.submit(Dc(200)) == PAUSED                     # outside 25% of both suspicious (10) and last_trusted (100)
+    assert f3.paused
 
 
 def test_11_stale_feed_one_alert_per_outage():

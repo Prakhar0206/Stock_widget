@@ -46,32 +46,60 @@ class WindowsBackends(NullBackends):
             except Exception:
                 log.warning("no toast library available; toasts disabled")
 
-    def toast(self, text, stay, silent):
+    def toast(self, text, stay, silent=True):
         if self._mode is None:
             return
-        threading.Thread(target=self._toast_blocking, args=(text, stay), daemon=True, name="toast").start()
+        threading.Thread(
+            target=self._toast_blocking,
+            args=(text, stay, bool(silent)),
+            daemon=True,
+            name="toast",
+        ).start()
 
-    def _toast_blocking(self, text, stay):
+    def _send_winotify(self, text: str, stay: bool, silent: bool) -> None:
+        import winotify
+        lines = text.split("\n")
+        n = winotify.Notification(
+            "Stock Alert Widget",
+            lines[0],
+            "\n".join(lines[1:]),
+            duration="long" if stay else "short",
+        )
+        audio_mod = getattr(winotify, "audio", None)
+        if silent:
+            if audio_mod is not None and hasattr(audio_mod, "Silent"):
+                n.audio = audio_mod.Silent
+        elif hasattr(n, "set_audio") and audio_mod is not None and hasattr(audio_mod, "Default"):
+            n.set_audio(audio_mod.Default, loop=False)
+        n.show()
+
+    def _toast_blocking(self, text, stay, silent=True):
         with self._lock:
-            try:
-                if self._mode == "wt":
+            if self._mode == "wt":
+                try:
                     from windows_toasts import Toast, ToastScenario, WindowsToaster
                     from windows_toasts.toast_audio import ToastAudio
                     if self._toaster is None:
                         self._toaster = WindowsToaster("Stock Alert Widget")
                     lines = text.split("\n")
                     fields = lines if len(lines) <= 3 else lines[:2] + ["\n".join(lines[2:])]
-                    kw = {"audio": ToastAudio(silent=True)}
+                    kw = {"audio": ToastAudio(silent=bool(silent))}
                     if stay:
                         kw["scenario"] = ToastScenario.Alarm
                     self._toaster.show_toast(Toast(fields, **kw))
-                elif self._mode == "wn":
-                    from winotify import Notification
-                    lines = text.split("\n")
-                    Notification("Stock Alert Widget", lines[0], "\n".join(lines[1:]),
-                                 duration="long" if stay else "short").show()
-            except Exception as exc:
-                log.warning("toast failed: %s", type(exc).__name__)
+                    return
+                except Exception as exc:
+                    log.warning("windows-toasts failed (%s); falling back to winotify", type(exc).__name__)
+                    try:
+                        self._send_winotify(text, bool(stay), bool(silent))
+                    except Exception as wn_exc:
+                        log.warning("toast failed: %s", type(wn_exc).__name__)
+                    return
+            if self._mode == "wn":
+                try:
+                    self._send_winotify(text, bool(stay), bool(silent))
+                except Exception as exc:
+                    log.warning("toast failed: %s", type(exc).__name__)
 
     def beep(self, kind):
         if kind == "none":
@@ -171,6 +199,7 @@ class Notifier:
         self.muted = not self.muted
         if self.muted:
             self._stop_beep()
+        self._notify_listeners()
         return self.muted
 
     def notify(self, note, now: Optional[datetime] = None) -> None:

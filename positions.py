@@ -77,7 +77,7 @@ def resolve_pct_base(
     if pct_base == "sell_price":
         if trade is not None and trade.sell_price is not None and trade.sell_price > 0:
             return trade.sell_price, "sell price"
-        return (pc, "prev close") if pc is not None else (None, "")
+        return None, ""
 
     # "buy_price" or "auto"
     if trade is not None and trade.buy_price is not None and trade.buy_price > 0:
@@ -85,6 +85,9 @@ def resolve_pct_base(
             return effective_buy_price(trade), "breakeven"
         lbl = "entry price" if stock.category == "BUY" else "buy price"
         return trade.buy_price, lbl
+
+    if pct_base == "buy_price":
+        return None, ""
 
     if pct_base == "auto" and trade is not None and trade.sell_price is not None and trade.sell_price > 0:
         return trade.sell_price, "sell price"

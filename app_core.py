@@ -16,8 +16,8 @@ from config import Config
 from data_checks import FeedHealth
 from engine import AlertEngine, Notification, compute_expires_at, merge_events, sort_by_priority
 from market_clock import ET, IST, MarketCalendar, Session, is_active_session, resolve_session, utcnow
-from models import (ARMED, COOLDOWN, DISABLED, DISARMED, DONE, EXPIRED, WAIT_CROSS, Alert, AlertEvent,
-                    PriceTick, StockConfig, ValidationError, Watchlist, resolve_notification_spec)
+from models import (ARMED, COOLDOWN, DISABLED, DISARMED, DONE, EXPIRED, MOVING_OPERATORS, WAIT_CROSS,
+                    Alert, AlertEvent, PriceTick, StockConfig, ValidationError, Watchlist, resolve_notification_spec)
 from positions import q2
 from scheduler import CLOSED_POLL_S
 from store import Store
@@ -43,7 +43,7 @@ def _parse_iso_utc(raw) -> Optional[datetime]:
     if not raw or not isinstance(raw, str):
         return None
     try:
-        dt = datetime.fromisoformat(raw.strip())
+        dt = datetime.fromisoformat(raw.strip().replace("Z", "+00:00"))
     except ValueError:
         return None
     if dt.tzinfo is None:
@@ -73,7 +73,6 @@ class RowView:
     change_text: str
     arrow: str
     category: str
-    zone_tag: str
     alerts: int
     color: str          # up | down | neutral | amber | dim
     age_s: Optional[int]
@@ -144,7 +143,6 @@ class AppController:
         self.feed_kind = "ok" if polling_enabled else "nokey"
         self.provider_status: Optional[dict] = None
         self.provider_status_at: Optional[datetime] = None
-        self.notices: dict = {}
         self.last_heartbeat_at: Optional[datetime] = None
         self.last_poll_at: Optional[datetime] = None
         self.server_down: bool = False
@@ -210,7 +208,6 @@ class AppController:
                 num = item.get("num")
                 if item.get("state") == "ok" and num is not None:
                     self._notified_invalid_keys.discard(num)
-                    self.notices.pop(f"auth_{num}", None)
         pop_fn = getattr(self.provider, "pop_invalid_key_events", None)
         if callable(pop_fn):
             for key_num, code in pop_fn():
@@ -299,8 +296,9 @@ class AppController:
         session = self.session(now)
         active_sess = is_active_session(session, getattr(self.cfg, "extended_hours", True))
         if ticks:
-            self.feed.record_success(now)
-            self.last_heartbeat_at = now
+            if any(t.price is not None and t.price > 0 for t in ticks):
+                self.feed.record_success(now)
+                self.last_heartbeat_at = now
             self.last_poll_at = now
             self.feed_kind = "ok"
             self.server_down = False
@@ -378,7 +376,6 @@ class AppController:
             return
         self._notified_invalid_keys.add(key_num)
         msg = f"Finnhub key #{key_num} is invalid (HTTP {code})"
-        self.notices[f"auth_{key_num}"] = msg
         ev = AlertEvent(
             symbol="KEY",
             alert_id=f"key-invalid-{key_num}",
@@ -405,8 +402,6 @@ class AppController:
             self.feed_kind = "degraded"
         else:
             self.feed_kind = kind
-        if kind in ("auth", "budget"):
-            self.notices[kind] = text
         log.warning("poll error: %s %s", kind, text)
 
     def dispatch(self, events: list) -> None:
@@ -445,7 +440,20 @@ class AppController:
                 if (existing.get("offline")
                         and existing.get("symbol") == ev.symbol
                         and existing.get("alert_id") == ev.alert_id):
-                    existing["peak_price"] = str(peak)
+                    op = existing.get("operator") or ev.kind
+                    cur_peak = _safe_dec(existing.get("peak_price")) or _safe_dec(existing.get("trigger_price"))
+                    if cur_peak is None:
+                        existing["peak_price"] = str(peak)
+                    elif op in ("less_than", "crossing_down", "moving_down", "moving_down_pct"):
+                        if peak < cur_peak:
+                            existing["peak_price"] = str(peak)
+                    elif op in ("greater_than", "crossing_up", "moving_up", "moving_up_pct"):
+                        if peak > cur_peak:
+                            existing["peak_price"] = str(peak)
+                    else:
+                        trig = _safe_dec(existing.get("trigger_price")) or ev.price
+                        if abs(peak - trig) > abs(cur_peak - trig):
+                            existing["peak_price"] = str(peak)
                     return True
         if not ev.event_id:
             ev.event_id = uuid4().hex[:12]
@@ -645,6 +653,15 @@ class AppController:
             self._notify_inbox_listeners()
         return removed
 
+    def _refresh_expiration_on_rearm(self, target: Alert, now: datetime) -> None:
+        if target.expiration in ("end_of_session", "end_of_next_session", "1_week", "1_month"):
+            target.expires_at = compute_expires_at(target.expiration, now, self.calendar)
+        elif target.expiration == "custom":
+            exp_dt = _parse_iso_utc(target.expires_at)
+            if exp_dt is None or _to_utc(now) >= exp_dt:
+                target.expiration = "open_ended"
+                target.expires_at = None
+
     def can_rearm(self, symbol: str, alert_id: str) -> bool:
         stock = self.wl.get(symbol)
         if stock is None:
@@ -652,7 +669,7 @@ class AppController:
         alert = next((a for a in stock.alerts if a.id == alert_id), None)
         if alert is None:
             return False
-        return self.engine.alert_state(symbol, alert_id).get("state") == DONE
+        return self.engine.alert_state(symbol, alert_id).get("state") in (DONE, EXPIRED)
 
     def rearm_alert(self, symbol: str, alert_id: str, now: Optional[datetime] = None) -> bool:
         stock = self.wl.get(symbol)
@@ -662,18 +679,14 @@ class AppController:
         if alert is None:
             return False
         cur_state = self.engine.alert_state(symbol, alert_id).get("state")
-        if cur_state != DONE and alert.enabled:
+        if cur_state not in (DONE, EXPIRED) and alert.enabled:
             return False
         t_now = now or self.now_fn()
         cand = copy.deepcopy(self.wl)
         cand_stock = cand.get(symbol)
         target = next(a for a in cand_stock.alerts if a.id == alert_id)
         target.enabled = True
-        if target.expiration in ("end_of_session", "end_of_next_session", "1_week", "1_month"):
-            target.expires_at = compute_expires_at(target.expiration, t_now, self.calendar)
-        elif target.expiration == "custom":
-            target.expiration = "open_ended"
-            target.expires_at = None
+        self._refresh_expiration_on_rearm(target, t_now)
         self._commit(cand)
         committed_stock = self.wl.get(symbol)
         committed_alert = next(a for a in committed_stock.alerts if a.id == alert_id)
@@ -694,8 +707,9 @@ class AppController:
         if self.polling_enabled:
             r = self.feed.check(now)
             if r == "stale":
+                feed_src = getattr(self.provider, "name", None) or "feed"
                 self.dispatch([AlertEvent("FEED", "feed-stale", "feed_stale", "RISK", "MEDIUM", Decimal(0), now,
-                                          "finnhub", condition="Feed offline: price data is stale",
+                                          feed_src, condition="Feed offline: price data is stale",
                                           note="Feed offline: price data is stale")])
         now_utc = now.replace(tzinfo=timezone.utc) if now.tzinfo is None else now.astimezone(timezone.utc)
         if not self._catchup_in_flight and self._pending_catchup_since is None:
@@ -930,16 +944,19 @@ class AppController:
             self.engine.remove_alert(stock.symbol, aid)
         events = []
         tick = (self.rows.get(stock.symbol) or RowState()).tick
-        sess = self.session(self.now_fn())
+        now = self.now_fn()
+        sess = self.session(now)
+        trade_or_cat_changed = (old.trade != stock.trade) or (old.category != stock.category)
         for a in stock.alerts:
-            if old_alerts.get(a.id) == a:
+            unchanged = old_alerts.get(a.id) == a
+            if unchanged and not (
+                trade_or_cat_changed
+                and a.condition_mode == "pct"
+                and a.operator not in MOVING_OPERATORS
+            ):
                 continue                              # unchanged: keep its state
-            if tick is not None:
-                choice = (choices or {}).get(a.id) or "wait_cross"
-                events += self.engine.register_alert(stock, a, tick, self.now_fn(), choice, session=sess)
-            else:
-                st = self.engine.alert_state(stock.symbol, a.id)
-                st.update({"state": ARMED if a.enabled else DISABLED, "cooldown_until": None})
+            choice = (choices or {}).get(a.id) or "wait_cross"
+            events += self.engine.register_alert(stock, a, tick, now, choice, session=sess)
         self.dispatch(events)
         self._save_state()
         self._notify_quote_listeners()
@@ -1009,11 +1026,7 @@ class AppController:
         now = self.now_fn()
         cur_state = self.engine.alert_state(symbol, alert_id).get("state")
         if target.enabled and cur_state in (DONE, EXPIRED):
-            if target.expiration in ("end_of_session", "end_of_next_session", "1_week", "1_month"):
-                target.expires_at = compute_expires_at(target.expiration, now, self.calendar)
-            elif target.expiration == "custom":
-                target.expiration = "open_ended"
-                target.expires_at = None
+            self._refresh_expiration_on_rearm(target, now)
         self._commit(cand)
         committed_stock = self.wl.get(symbol)
         committed_alert = next(a for a in committed_stock.alerts if a.id == alert_id)
@@ -1406,7 +1419,7 @@ class AppController:
             ah = row.ah_price if row.ah_price is not None else _safe_dec(ss.get("ah_price"))
             ph_txt, rh_txt, ah_txt = _fmt_session_price(pre), _fmt_session_price(reg), _fmt_session_price(ah)
             if t is None:
-                out.append(RowView(s.symbol, s.nickname, "…", "", "", s.category, "", active, "neutral", None, "",
+                out.append(RowView(s.symbol, s.nickname, "…", "", "", s.category, active, "neutral", None, "",
                                    ph_txt, rh_txt, ah_txt))
                 continue
             chg, pct = t.change, t.change_pct
@@ -1443,5 +1456,5 @@ class AppController:
             else:
                 color = "up" if chg > 0 else "down"
             out.append(RowView(s.symbol, s.nickname, f"{t.price:.2f}", ctext, arrow, s.category,
-                               "", active, color, age, warn, ph_txt, rh_txt, ah_txt))
+                               active, color, age, warn, ph_txt, rh_txt, ah_txt))
         return out

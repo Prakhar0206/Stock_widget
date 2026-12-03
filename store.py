@@ -133,8 +133,19 @@ class Store:
         """Validate then write atomically. On failure nothing is written and the error propagates."""
         data = dump_watchlist(wl)
         parse_watchlist(json.loads(json.dumps(data)), cfg)
+        prev_wl = self.watchlist_path.read_text(encoding="utf-8") if self.watchlist_path.exists() else None
         atomic_write_json(self.watchlist_path, data)
-        atomic_write_json(self.last_good_path, data)
+        try:
+            atomic_write_json(self.last_good_path, data)
+        except BaseException:
+            try:
+                if prev_wl is not None:
+                    atomic_write_text(self.watchlist_path, prev_wl)
+                elif self.watchlist_path.exists():
+                    self.watchlist_path.unlink()
+            except OSError:
+                log.exception("could not roll back watchlist.json after last_good write failure")
+            raise
 
     # ---- state -----------------------------------------------------------------------------
     def load_state(self) -> dict:
@@ -267,7 +278,11 @@ def redact(text: str) -> str:
     all_keys = set(_EXTRA_KEYS_TO_REDACT)
     try:
         from config import get_api_keys
-        all_keys.update(get_api_keys())
+        for k in get_api_keys():
+            if isinstance(k, str):
+                clean_k = k.strip().strip('"\'').strip()
+                if len(clean_k) >= 4:
+                    all_keys.add(clean_k)
     except Exception:
         pass
     for env_var in ("FINNHUB_API_KEY", "FINNHUB_API_KEYS"):
@@ -305,11 +320,19 @@ class PrivacyLogFilter(logging.Filter):
 
 def setup_logging(folder: Path) -> None:
     """Rotating app.log, 1 MB x 3 files. Never log the API key (and the filter masks it anyway)."""
-    h = logging.handlers.RotatingFileHandler(Path(folder) / "app.log", maxBytes=1_000_000,
-                                             backupCount=2, encoding="utf-8")
-    h.addFilter(PrivacyLogFilter())
-    h.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s"))
     root = logging.getLogger("saw")
     root.setLevel(logging.INFO)
-    if not any(isinstance(x, logging.handlers.RotatingFileHandler) for x in root.handlers):
-        root.addHandler(h)
+    target = os.path.abspath(str(Path(folder) / "app.log"))
+    target_norm = os.path.normcase(target)
+    if any(
+        isinstance(x, logging.handlers.RotatingFileHandler)
+        and os.path.normcase(os.path.abspath(getattr(x, "baseFilename", ""))) == target_norm
+        for x in root.handlers
+    ):
+        return
+    h = logging.handlers.RotatingFileHandler(
+        target, maxBytes=1_000_000, backupCount=2, encoding="utf-8"
+    )
+    h.addFilter(PrivacyLogFilter())
+    h.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s"))
+    root.addHandler(h)

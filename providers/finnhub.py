@@ -361,16 +361,27 @@ class FinnhubProvider(QuoteProvider):
         with self._pool_lock:
             waits = [self.quarantined_until[k] - now for k in self._keys
                      if self.quarantined_until.get(k, 0.0) > now and self.rejected_until.get(k, 0.0) <= now]
-            any_rejected = any(self.rejected_until.get(k, 0.0) > now or k in self._rejected_active
-                               for k in self._keys)
+            rejected_count = sum(
+                1 for k in self._keys
+                if self.rejected_until.get(k, 0.0) > now or k in self._rejected_active
+            )
             server_down = self._server_down
             code = self._last_reject_code
         if waits:
-            return RateLimited(f"HTTP 429 on all {n} keys; the next frees up in {min(waits):.0f} s")
+            if rejected_count > 0:
+                return RateLimited(
+                    f"{rejected_count} of {n} keys rejected (HTTP {code}), {len(waits)} rate limited (HTTP 429); "
+                    f"the next frees up in {min(waits):.0f} s"
+                )
+            if len(waits) == n:
+                return RateLimited(f"HTTP 429 on all {n} keys; the next frees up in {min(waits):.0f} s")
+            return RateLimited(f"HTTP 429 on {len(waits)} of {n} keys; the next frees up in {min(waits):.0f} s")
         if server_down and isinstance(last, RateLimited):
             return last
-        if any_rejected:
-            return ProviderError(f"API key rejected (HTTP {code}); all {n} keys in the pool were refused")
+        if rejected_count > 0:
+            if rejected_count == n:
+                return ProviderError(f"API key rejected (HTTP {code}); all {n} keys in the pool were refused")
+            return ProviderError(f"API key rejected (HTTP {code}); {rejected_count} of {n} keys in the pool were refused")
         if last is not None:
             return last
         return RateLimited("HTTP 429")
