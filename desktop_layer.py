@@ -524,7 +524,16 @@ class DesktopLayer:
         if WTSRegisterSessionNotification:
             WTSRegisterSessionNotification(self.hwnd, 0)   # this session only
         self.allow_geometry = False                 # locked from now on
-        self.enforce_zorder()
+        self.enforce_zorder(force=True)
+        try:
+            desk = find_desktop_window()
+            log.info(
+                "attached desktop layer hwnd=%s desk=%s desk_topmost=%s prev=%s",
+                self.hwnd, desk, bool(desk and is_topmost(desk)),
+                GetWindow(desk, GW_HWNDPREV) if desk else None,
+            )
+        except Exception:
+            pass
         if hook:
             self.hotkeys.start()                    # Alt+W peek and Ctrl+Alt+Shift+Q, as in the clock
 
@@ -753,7 +762,7 @@ class DesktopLayer:
         desk = find_desktop_window()
         if not desk:
             return None
-        prev = self._first_visible_above(desk)
+        prev = GetWindow(desk, GW_HWNDPREV)
         if prev == self.hwnd:
             return None
         desk_top = is_topmost(desk)
@@ -763,22 +772,48 @@ class DesktopLayer:
             # Always promote via HWND_TOPMOST when not yet topmost (or nothing above desk),
             # because inserting a non-topmost ZBID_DESKTOP window after a higher-ZBID shell
             # window (e.g. Shell_TrayWnd) fails to promote it above WorkerW.
-            if not me_top or not prev:
+            vis_prev = self._first_visible_above(desk)
+            if vis_prev == self.hwnd:
+                return None
+            if not me_top or not vis_prev:
                 return HWND_TOPMOST
+            return vis_prev
+        if prev and not is_topmost(prev):
+            # Keep widget tucked directly above desk and below any non-topmost Explorer
+            # divider / DWM-cloaked shell host (e.g. WorkerW) so Win11 Show Desktop treats
+            # it as desktop-layer rather than an app window. Guard against a self-loop.
+            if GetWindow(prev, GW_HWNDPREV) == prev:
+                return HWND_NOTOPMOST if me_top else HWND_TOP
             return prev
-        if not prev or is_topmost(prev):
+        # Immediate window above desk claims WS_EX_TOPMOST (or none exists): skip only
+        # invisible/cloaked/minimized phantom topmost windows (H18) so they don't promote us.
+        vis_prev = self._first_visible_above(desk)
+        if vis_prev == self.hwnd:
+            return None
+        if not vis_prev or is_topmost(vis_prev):
             # Desktop is the highest non-topmost window (Show Desktop active).
             return HWND_NOTOPMOST if me_top else HWND_TOP
-        return prev
+        return vis_prev
 
     def _zorder_ok(self, desk):
         if not self.hwnd:
             return False
-        if not self.hidden and (not IsWindowVisible(self.hwnd) or _is_iconic(self.hwnd)):
+        if not self.hidden and (not IsWindowVisible(self.hwnd) or _is_iconic(self.hwnd) or _is_cloaked(self.hwnd)):
             return False
-        if is_topmost(self.hwnd) != is_topmost(desk):
+        desk_top = is_topmost(desk)
+        if is_topmost(self.hwnd) != desk_top:
             return False
-        return self._first_visible_above(desk) == self.hwnd
+        w = GetWindow(desk, GW_HWNDPREV)
+        for _ in range(500):
+            if not w or w == self.hwnd:
+                break
+            # Skip truly invisible windows, or phantom topmost cloaked/minimized windows (H18),
+            # but never skip visible non-topmost cloaked shell dividers above desk.
+            if not IsWindowVisible(w) or (not desk_top and is_topmost(w) and (_is_cloaked(w) or _is_iconic(w))):
+                w = GetWindow(w, GW_HWNDPREV)
+                continue
+            break
+        return w == self.hwnd
 
     def _hide_native(self) -> None:
         self.allow_geometry = True
@@ -818,21 +853,21 @@ class DesktopLayer:
         finally:
             self.allow_geometry = False
 
-    def enforce_zorder(self):
+    def enforce_zorder(self, force: bool = False):
         if not self.hwnd or self.interactive or (self.hidden and not self.peeking):
             return
         if self.peeking:
             if not is_topmost(self.hwnd):
                 SetWindowPos(self.hwnd, HWND_TOPMOST, 0, 0, 0, 0, Z_FLAGS)
             return
-        if _is_iconic(self.hwnd):
+        if _is_iconic(self.hwnd) or _is_cloaked(self.hwnd):
             self.allow_geometry = True
             try:
                 ShowWindow(self.hwnd, SW_SHOWNOACTIVATE)
             finally:
                 self.allow_geometry = False
         desk = find_desktop_window()
-        if not desk or self._zorder_ok(desk):
+        if not desk or (not force and self._zorder_ok(desk)):
             return
         # The subclass rewrites HWND_TOP into "directly above the desktop".
         SetWindowPos(self.hwnd, HWND_TOP, 0, 0, 0, 0, Z_FLAGS)

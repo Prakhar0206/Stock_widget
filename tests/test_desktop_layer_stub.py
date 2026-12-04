@@ -465,7 +465,7 @@ def test_show_desktop_keeps_widget_above_desktop_without_breaking_h18_m22_l10(dl
 
     prev_map = {desk: hidden_top, hidden_top: taskbar, taskbar: 0}
     visible_set = {desk, taskbar, mini, minimized_app, layer.hwnd}
-    topmost_set = {desk, taskbar, mini}
+    topmost_set = {desk, hidden_top, taskbar, mini}
     iconic_set = {minimized_app}
     swp_calls = []
 
@@ -505,15 +505,46 @@ def test_show_desktop_keeps_widget_above_desktop_without_breaking_h18_m22_l10(dl
     prev_map[mini] = taskbar
     assert layer._zorder_target() == mini
 
-    # 4. When Show Desktop keeps desk non-topmost with only minimized IsIconic apps above desk
-    # (and topmost Taskbar above them), _first_visible_above skips minimized windows so target
-    # is HWND_TOP (or HWND_NOTOPMOST if we were still topmost), never inserting below Taskbar.
+    # 4. Win11 Progman + invisible WorkerW + non-topmost DWM-cloaked shell host + open Browser:
+    # _zorder_target must return WorkerW (not Browser or HWND_TOP) so the widget stays tucked
+    # below the Explorer divider / cloaked shell hosts in the desktop layer, and _zorder_ok
+    # must reject being stranded above the cloaked shell host in the app layer.
+    worker_w = 501       # invisible non-topmost Explorer WorkerW divider directly above Progman
+    cloaked_shell = 502  # visible non-topmost DWM-cloaked Windows 11 shell host
+    browser = 503        # visible non-topmost user app window
     topmost_set.discard(desk)
     topmost_set.discard(layer.hwnd)
+    visible_set.update({cloaked_shell, browser})  # worker_w intentionally invisible
+    cloaked_set = {cloaked_shell}
+
+    def fake_dwm_get(hwnd, attr, pv, cb):
+        if attr == dl.DWMWA_CLOAKED and hwnd in cloaked_set:
+            ctypes.cast(pv, ctypes.POINTER(dl.wintypes.DWORD))[0] = 2
+        return 0
+
+    monkeypatch.setattr(dl, "DwmGetWindowAttribute", fake_dwm_get)
+    prev_map = {desk: worker_w, worker_w: cloaked_shell, cloaked_shell: layer.hwnd, layer.hwnd: browser, browser: 0}
+    assert layer._zorder_target() == worker_w
+    assert layer._zorder_ok(desk) is False
+
+    # When sitting on empty desktop (desk -> worker_w -> layer.hwnd) with no visible app above,
+    # enforce_zorder(force=True) as called by attach() still runs SetWindowPos to tuck below worker_w.
+    prev_map = {desk: worker_w, worker_w: layer.hwnd, layer.hwnd: 0}
+    swp_calls.clear()
+    layer.enforce_zorder(force=True)
+    assert dl.HWND_TOP in swp_calls
+
+    # 5. When Show Desktop keeps desk non-topmost with minimized IsIconic apps above desk
+    # (and topmost Taskbar above them), _zorder_target returns minimized_app (keeping the
+    # widget directly above desk and below normal/minimized apps), and when only phantom
+    # topmost windows + Taskbar sit above desk, _zorder_target returns HWND_TOP.
+    monkeypatch.setattr(dl, "DwmGetWindowAttribute", None)
     prev_map = {desk: minimized_app, minimized_app: taskbar, taskbar: 0}
+    assert layer._zorder_target() == minimized_app
+    prev_map = {desk: hidden_top, hidden_top: taskbar, taskbar: 0}
     assert layer._zorder_target() == dl.HWND_TOP
 
-    # 5. If OS minimizes the widget while not privacy-hidden, _zorder_ok detects it and
+    # 6. If OS minimizes the widget while not privacy-hidden, _zorder_ok detects it and
     # enforce_zorder restores it non-activating via ShowWindow(SW_SHOWNOACTIVATE).
     iconic_set.add(layer.hwnd)
     show_calls = []
@@ -522,7 +553,7 @@ def test_show_desktop_keeps_widget_above_desktop_without_breaking_h18_m22_l10(dl
     layer.enforce_zorder()
     assert show_calls == [(layer.hwnd, dl.SW_SHOWNOACTIVATE)]
 
-    # 6. _apply_window_styles marks widget DWMWA_EXCLUDED_FROM_PEEK so Show Desktop hover
+    # 7. _apply_window_styles marks widget DWMWA_EXCLUDED_FROM_PEEK so Show Desktop hover
     # cannot fade it out.
     dwm_set = []
     monkeypatch.setattr(dl, "GetWindowLongW", lambda h, idx: 0)
