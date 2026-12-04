@@ -47,6 +47,8 @@ FindWindowExW = _proto(user32.FindWindowExW, HWND, HWND, HWND, wintypes.LPCWSTR,
 GetWindow = _proto(user32.GetWindow, HWND, HWND, wintypes.UINT)
 GetParent = _proto(user32.GetParent, HWND, HWND)
 IsWindowVisible = _proto(user32.IsWindowVisible, wintypes.BOOL, HWND)
+IsIconic = _proto(user32.IsIconic, wintypes.BOOL, HWND)
+ShowWindow = _proto(user32.ShowWindow, wintypes.BOOL, HWND, ctypes.c_int)
 GetWindowLongW = _proto(user32.GetWindowLongW, wintypes.LONG, HWND, ctypes.c_int)
 SetWindowLongW = _proto(user32.SetWindowLongW, wintypes.LONG, HWND, ctypes.c_int, wintypes.LONG)
 # user32[...] returns a fresh function object, so prototypes don't clash.
@@ -115,6 +117,7 @@ WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_EX_TOOLWINDOW = 0x8, 0x20, 0x80
 WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE = 0x40000, 0x80000, 0x08000000
 LWA_ALPHA = 0x2
 GW_HWNDPREV = 3
+SW_SHOWNOACTIVATE = 4
 
 WM_CLOSE, WM_MOUSEACTIVATE, WM_WINDOWPOSCHANGING = 0x0010, 0x0021, 0x0046
 WM_SETTINGCHANGE, WM_DISPLAYCHANGE, WM_NCHITTEST = 0x001A, 0x007E, 0x0084
@@ -289,6 +292,7 @@ try:
 except OSError:                                    # very old / stripped Windows: skip lock notifications
     WTSRegisterSessionNotification = WTSUnRegisterSessionNotification = None
 
+DWMWA_EXCLUDED_FROM_PEEK = 12
 DWMWA_CLOAKED = 14
 try:
     _dwmapi = ctypes.WinDLL("dwmapi", use_last_error=True)
@@ -296,8 +300,13 @@ try:
         _dwmapi.DwmGetWindowAttribute,
         ctypes.c_long, HWND, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD,
     )
+    DwmSetWindowAttribute = _proto(
+        _dwmapi.DwmSetWindowAttribute,
+        ctypes.c_long, HWND, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD,
+    )
 except Exception:
     DwmGetWindowAttribute = None
+    DwmSetWindowAttribute = None
 
 WM_POWERBROADCAST, WM_HOTKEY, WM_WTSSESSION_CHANGE, WM_DPICHANGED = 0x0218, 0x0312, 0x02B1, 0x02E0
 PBT_APMRESUMESUSPEND, PBT_APMRESUMEAUTOMATIC = 0x0007, 0x0012
@@ -317,6 +326,15 @@ def _is_cloaked(hwnd) -> bool:
             hwnd, DWMWA_CLOAKED, ctypes.byref(cloaked), ctypes.sizeof(cloaked)
         )
         return hr == 0 and bool(cloaked.value)
+    except Exception:
+        return False
+
+
+def _is_iconic(hwnd) -> bool:
+    """Return True if hwnd is minimized; safe under stubbed ctypes/MagicMock."""
+    try:
+        res = IsIconic(hwnd)
+        return isinstance(res, int) and bool(res)
     except Exception:
         return False
 
@@ -658,6 +676,15 @@ class DesktopLayer:
             SetLayeredWindowAttributes(self.hwnd, 0, int(self._opacity() * 255), LWA_ALPHA)
         SetWindowPos(self.hwnd, 0, 0, 0, 0, 0,
                      SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED)
+        if DwmSetWindowAttribute:
+            exclude = wintypes.BOOL(1)
+            try:
+                DwmSetWindowAttribute(
+                    self.hwnd, DWMWA_EXCLUDED_FROM_PEEK,
+                    ctypes.byref(exclude), ctypes.sizeof(exclude),
+                )
+            except Exception:
+                pass
 
     def _install_subclass(self):
         self._wndproc_ref = WNDPROC(self._wndproc)  # must stay referenced
@@ -713,10 +740,10 @@ class DesktopLayer:
 
     # ---------- z-order logic (from the clock) ----------------------------------
     def _first_visible_above(self, desk):
-        """Return the first visible, non-cloaked window (or self.hwnd) above desk, or None."""
+        """Return the first visible, non-cloaked, non-minimized window (or self.hwnd) above desk, or None."""
         w = GetWindow(desk, GW_HWNDPREV)
-        for _ in range(500):                         # skip invisible / DWM-cloaked windows
-            if not w or w == self.hwnd or (IsWindowVisible(w) and not _is_cloaked(w)):
+        for _ in range(500):                         # skip invisible / DWM-cloaked / minimized windows
+            if not w or w == self.hwnd or (IsWindowVisible(w) and not _is_cloaked(w) and not _is_iconic(w)):
                 return w or None
             w = GetWindow(w, GW_HWNDPREV)
         return None
@@ -731,17 +758,27 @@ class DesktopLayer:
             return None
         desk_top = is_topmost(desk)
         me_top = is_topmost(self.hwnd)
-        if not prev or (is_topmost(prev) and not desk_top):
-            # Desktop is the highest non-topmost window (Show Desktop active).
-            if desk_top:
+        if desk_top:
+            # Show Desktop raised desk (WorkerW) into the topmost band.
+            # Always promote via HWND_TOPMOST when not yet topmost (or nothing above desk),
+            # because inserting a non-topmost ZBID_DESKTOP window after a higher-ZBID shell
+            # window (e.g. Shell_TrayWnd) fails to promote it above WorkerW.
+            if not me_top or not prev:
                 return HWND_TOPMOST
+            return prev
+        if not prev or is_topmost(prev):
+            # Desktop is the highest non-topmost window (Show Desktop active).
             return HWND_NOTOPMOST if me_top else HWND_TOP
         return prev
 
     def _zorder_ok(self, desk):
+        if not self.hwnd:
+            return False
+        if not self.hidden and (not IsWindowVisible(self.hwnd) or _is_iconic(self.hwnd)):
+            return False
         if is_topmost(self.hwnd) != is_topmost(desk):
             return False
-        return bool(self.hwnd) and self._first_visible_above(desk) == self.hwnd
+        return self._first_visible_above(desk) == self.hwnd
 
     def _hide_native(self) -> None:
         self.allow_geometry = True
@@ -782,18 +819,36 @@ class DesktopLayer:
             self.allow_geometry = False
 
     def enforce_zorder(self):
-        if self.interactive or (self.hidden and not self.peeking):
+        if not self.hwnd or self.interactive or (self.hidden and not self.peeking):
             return
         if self.peeking:
             if not is_topmost(self.hwnd):
                 SetWindowPos(self.hwnd, HWND_TOPMOST, 0, 0, 0, 0, Z_FLAGS)
             return
+        if _is_iconic(self.hwnd):
+            self.allow_geometry = True
+            try:
+                ShowWindow(self.hwnd, SW_SHOWNOACTIVATE)
+            finally:
+                self.allow_geometry = False
         desk = find_desktop_window()
         if not desk or self._zorder_ok(desk):
             return
         # The subclass rewrites HWND_TOP into "directly above the desktop".
         SetWindowPos(self.hwnd, HWND_TOP, 0, 0, 0, 0, Z_FLAGS)
-        if is_topmost(self.hwnd) and not is_topmost(desk):
+        desk_top = is_topmost(desk)
+        if desk_top and (not is_topmost(self.hwnd) or not self._zorder_ok(desk)):
+            # Show Desktop raised desk into topmost and inserting after `prev` (e.g. higher-ZBID
+            # Shell_TrayWnd) could not place us above desk. Promote directly to HWND_TOPMOST
+            # (top of ZBID_DESKTOP topmost band: above WorkerW, below Taskbar).
+            self.raw_zorder = True
+            try:
+                SetWindowPos(self.hwnd, HWND_TOPMOST, 0, 0, 0, 0, Z_FLAGS)
+            finally:
+                self.raw_zorder = False
+            if not self._zorder_ok(desk):
+                SetWindowPos(self.hwnd, HWND_TOP, 0, 0, 0, 0, Z_FLAGS)
+        elif is_topmost(self.hwnd) and not desk_top:
             # Strip WS_EX_TOPMOST via HWND_NOTOPMOST without flashing behind desktop icons (HWND_BOTTOM).
             self.raw_zorder = True
             try:

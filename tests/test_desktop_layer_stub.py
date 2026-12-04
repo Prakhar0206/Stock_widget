@@ -453,3 +453,84 @@ def test_l10_click_through_default_false_and_null_hwnd_guards(dl, monkeypatch):
     monkeypatch.setattr(dl, "SetWindowPos", lambda *a: swp_called.append(1))
     layer.set_interactive(True)
     assert swp_called == []
+
+
+def test_show_desktop_keeps_widget_above_desktop_without_breaking_h18_m22_l10(dl, monkeypatch):
+    layer, _ = make(dl)
+    desk = 999
+    taskbar = 201  # visible topmost Shell_TrayWnd in a higher Z-order band
+    hidden_top = 100
+    mini = 301     # same-band topmost companion window above desk
+    minimized_app = 401
+
+    prev_map = {desk: hidden_top, hidden_top: taskbar, taskbar: 0}
+    visible_set = {desk, taskbar, mini, minimized_app, layer.hwnd}
+    topmost_set = {desk, taskbar, mini}
+    iconic_set = {minimized_app}
+    swp_calls = []
+
+    monkeypatch.setattr(dl, "find_desktop_window", lambda: desk)
+    monkeypatch.setattr(dl, "GetWindow", lambda h, cmd: prev_map.get(h, 0) if cmd == dl.GW_HWNDPREV else 0)
+    monkeypatch.setattr(dl, "IsWindowVisible", lambda h: h in visible_set)
+    monkeypatch.setattr(dl, "IsIconic", lambda h: 1 if h in iconic_set else 0)
+    monkeypatch.setattr(dl, "DwmGetWindowAttribute", None)
+    monkeypatch.setattr(dl, "is_topmost", lambda h: h in topmost_set)
+
+    # 1. Show Desktop raises desk into topmost band while Taskbar (Shell_TrayWnd) sits above it:
+    # widget (not yet topmost) must target HWND_TOPMOST rather than Taskbar so ZBID mismatch
+    # cannot leave it stuck below WorkerW.
+    assert layer._zorder_target() == dl.HWND_TOPMOST
+    assert layer._zorder_ok(desk) is False
+
+    # 2. enforce_zorder() promotes to HWND_TOPMOST even if initial HWND_TOP / prev insertion
+    # cannot cross into the higher-ZBID taskbar band until raw HWND_TOPMOST runs.
+    def fake_swp(hwnd, after, *rest):
+        swp_calls.append(after)
+        if after == dl.HWND_TOPMOST:
+            topmost_set.add(hwnd)
+            prev_map[hidden_top] = hwnd
+            prev_map[hwnd] = taskbar
+        return 1
+
+    monkeypatch.setattr(dl, "SetWindowPos", fake_swp)
+    layer.enforce_zorder()
+    assert dl.HWND_BOTTOM not in swp_calls
+    assert dl.HWND_TOPMOST in swp_calls
+    assert layer.hwnd in topmost_set
+    assert layer._zorder_ok(desk) is True
+
+    # 3. Once already topmost, a same-band topmost window (e.g. mini tracker) directly above
+    # desk is still returned as target so the widget remains right above desk and below mini.
+    prev_map[hidden_top] = mini
+    prev_map[mini] = taskbar
+    assert layer._zorder_target() == mini
+
+    # 4. When Show Desktop keeps desk non-topmost with only minimized IsIconic apps above desk
+    # (and topmost Taskbar above them), _first_visible_above skips minimized windows so target
+    # is HWND_TOP (or HWND_NOTOPMOST if we were still topmost), never inserting below Taskbar.
+    topmost_set.discard(desk)
+    topmost_set.discard(layer.hwnd)
+    prev_map = {desk: minimized_app, minimized_app: taskbar, taskbar: 0}
+    assert layer._zorder_target() == dl.HWND_TOP
+
+    # 5. If OS minimizes the widget while not privacy-hidden, _zorder_ok detects it and
+    # enforce_zorder restores it non-activating via ShowWindow(SW_SHOWNOACTIVATE).
+    iconic_set.add(layer.hwnd)
+    show_calls = []
+    monkeypatch.setattr(dl, "ShowWindow", lambda hwnd, cmd: show_calls.append((hwnd, cmd)) or 1)
+    assert layer._zorder_ok(desk) is False
+    layer.enforce_zorder()
+    assert show_calls == [(layer.hwnd, dl.SW_SHOWNOACTIVATE)]
+
+    # 6. _apply_window_styles marks widget DWMWA_EXCLUDED_FROM_PEEK so Show Desktop hover
+    # cannot fade it out.
+    dwm_set = []
+    monkeypatch.setattr(dl, "GetWindowLongW", lambda h, idx: 0)
+    monkeypatch.setattr(dl, "SetWindowLongW", lambda h, idx, val: 0)
+    monkeypatch.setattr(
+        dl,
+        "DwmSetWindowAttribute",
+        lambda hwnd, attr, pv, cb: dwm_set.append((hwnd, attr, ctypes.cast(pv, ctypes.POINTER(dl.wintypes.BOOL))[0])) or 0,
+    )
+    layer._apply_window_styles()
+    assert (layer.hwnd, dl.DWMWA_EXCLUDED_FROM_PEEK, 1) in dwm_set
