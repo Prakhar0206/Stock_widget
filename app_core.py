@@ -278,7 +278,8 @@ class AppController:
             catchup_since = self._pending_catchup_since
             if catchup_since is None:
                 prev_active = _parse_iso_utc(self.engine.state.get("last_active_at"))
-                if prev_active is not None and (_to_utc(now) - prev_active).total_seconds() > 60:
+                gap_s = max(90.0, float(getattr(self.cfg, "poll_seconds", 60) or 60) + 30.0)
+                if prev_active is not None and (_to_utc(now) - prev_active).total_seconds() > gap_s:
                     catchup_since = prev_active
             if catchup_since is not None:
                 self._set_pending_catchup_since(None)
@@ -713,7 +714,7 @@ class AppController:
                                           note="Feed offline: price data is stale")])
         now_utc = now.replace(tzinfo=timezone.utc) if now.tzinfo is None else now.astimezone(timezone.utc)
         if not self._catchup_in_flight and self._pending_catchup_since is None:
-            if self._last_active_saved_at is None or (now_utc - self._last_active_saved_at).total_seconds() >= 60:
+            if self._last_active_saved_at is None or (now_utc - self._last_active_saved_at).total_seconds() >= 25:
                 self._touch_active(now_utc)
                 self._save_state()
                 self._last_active_saved_at = now_utc

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import math
+import os
 import zlib
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
@@ -200,6 +201,22 @@ DEMO_WATCHLIST = {
 }
 
 
+def _resolve_mock_speed(speed: Optional[float] = None) -> float:
+    try:
+        if speed is None:
+            raw = os.environ.get("MOCK_SPEED", "").strip()
+            if not raw:
+                return 1.0
+            val = float(raw)
+        else:
+            val = float(speed)
+    except (TypeError, ValueError):
+        return 1.0
+    if not math.isfinite(val) or val <= 0:
+        return 1.0
+    return min(max(val, 0.05), 1000.0)
+
+
 class DemoProvider(QuoteProvider):
     """Deterministic fake market for trying the widget without an API key: each price is a sine wave
     around a base, so zones, alerts, pop-ups and sounds all trigger within a few minutes.
@@ -208,9 +225,11 @@ class DemoProvider(QuoteProvider):
     name = "mock"
     key_count = 4
 
-    def __init__(self, now_fn: Optional[Callable[[], datetime]] = None, specs: Optional[dict] = None):
+    def __init__(self, now_fn: Optional[Callable[[], datetime]] = None, specs: Optional[dict] = None,
+                 speed: Optional[float] = None):
         self.now_fn = now_fn or (lambda: datetime.now(timezone.utc))
         self.specs = dict(specs or DEMO_SPECS)
+        self.speed = _resolve_mock_speed(speed)
 
     def _spec(self, sym: str):
         if sym in self.specs:
@@ -231,7 +250,7 @@ class DemoProvider(QuoteProvider):
             else:
                 base_f, amp, period, phase = self._spec(sym)
                 base = Decimal(str(round(base_f, 2)))
-                price = Decimal(str(round(base_f * (1 + amp / 100 * math.sin(2 * math.pi * t / period + phase)), 2)))
+                price = Decimal(str(round(base_f * (1 + amp / 100 * math.sin(2 * math.pi * (t * self.speed) / period + phase)), 2)))
                 pre_price = Decimal(str(round(base_f * 0.996, 2)))
                 reg_price = price
                 ah_price = Decimal(str(round(base_f * 1.003, 2)))

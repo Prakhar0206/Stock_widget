@@ -826,3 +826,60 @@ def test_h6_offline_summary_ack_keeps_live_alerts_and_partial_ack_downgrades_hig
 
     assert ctrl.acknowledge_alert(live_recs["ll"]["event_id"]) is True
     assert notifier._latest["acked"] is True
+
+
+def test_h6_live_high_alarm_survives_low_offline_summary_and_system_event_downgrades(tmp_path):
+    from models import AlertEvent
+    st = Store(tmp_path)
+    cfg = Config()
+    a_live_h = Alert(id="lh", operator="greater_than", condition_mode="price", value=Dc("155"),
+                     trigger="once", priority="HIGH", session_scope="all")
+    a_off_l = Alert(id="offl", operator="crossing_up", condition_mode="price", value=Dc("150"),
+                    trigger="once", priority="LOW", session_scope="all")
+    st.save_watchlist(Watchlist(symbols=[_make_stock(alerts=[a_live_h, a_off_l])]), cfg)
+
+    timers = FakeTimers()
+    notifier = Notifier(cfg, NullBackends(), timers, lambda: T0)
+    prov = BarMockProvider(bars={"NVDA": [_bar(T0 - timedelta(minutes=4), 148, 152.0, 147.5, 149.0)]})
+    ctrl = AppController(cfg, st, prov, notifier, now_fn=lambda: T0)
+
+    # Bug A: Live HIGH alert arms _esc_h; subsequent LOW offline_summary must NOT silence live HIGH alarm
+    ctrl.on_ticks([tick("156.00", "NVDA", T0, 144)], T0)
+    assert notifier._latest["priority"] == "HIGH"
+    assert notifier._esc_h is not None
+
+    ctrl.start_offline_catchup(T0 + timedelta(seconds=5), since=T0 - timedelta(minutes=10))
+    assert ctrl.unacked_summary() == {"total": 2, "offline": 1, "live": 1}
+    assert notifier._latest["priority"] == "HIGH"
+    assert notifier._esc_h is not None
+    assert notifier._pending_high is not None and notifier._pending_high.get("acked") is False
+
+    # Acking the live HIGH alert downgrades to offline LOW and cancels _esc_h
+    live_rec = ctrl.unacked_alerts("live")[0]
+    assert ctrl.acknowledge_alert(live_rec["event_id"]) is True
+    assert notifier._latest["acked"] is False
+    assert notifier._latest["priority"] == "LOW"
+    assert notifier._esc_h is None
+    ctrl.acknowledge_all_alerts("all")
+
+    # Bug B: Live HIGH alert + MEDIUM feed_stale system event batched -> acking HIGH card downgrades to MEDIUM
+    st.save_watchlist(
+        Watchlist(symbols=[_make_stock(alerts=[
+            Alert(id="lh2", operator="greater_than", condition_mode="price", value=Dc("160"),
+                  trigger="once", priority="HIGH", session_scope="all")
+        ])]),
+        cfg,
+    )
+    ctrl2 = AppController(cfg, st, prov, Notifier(cfg, NullBackends(), FakeTimers(), lambda: T0), now_fn=lambda: T0)
+    ctrl2.on_ticks([tick("161.00", "NVDA", T0, 144)], T0)
+    feed_ev = AlertEvent("FEED", "feed-stale", "feed_stale", "RISK", "MEDIUM", Dc(0), T0, "finnhub",
+                         condition="Feed offline: price data is stale")
+    ctrl2.dispatch([feed_ev])
+    assert ctrl2.notifier._latest["priority"] == "HIGH"
+    assert ctrl2.notifier._esc_h is not None
+
+    live_rec2 = ctrl2.unacked_alerts("live")[0]
+    assert ctrl2.acknowledge_alert(live_rec2["event_id"]) is True
+    assert ctrl2.notifier._latest["acked"] is False
+    assert ctrl2.notifier._latest["priority"] == "MEDIUM"
+    assert ctrl2.notifier._esc_h is None

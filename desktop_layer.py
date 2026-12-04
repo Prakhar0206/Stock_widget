@@ -860,7 +860,7 @@ class DesktopLayer:
             if not is_topmost(self.hwnd):
                 SetWindowPos(self.hwnd, HWND_TOPMOST, 0, 0, 0, 0, Z_FLAGS)
             return
-        if _is_iconic(self.hwnd) or _is_cloaked(self.hwnd):
+        if not IsWindowVisible(self.hwnd) or _is_iconic(self.hwnd) or _is_cloaked(self.hwnd):
             self.allow_geometry = True
             try:
                 ShowWindow(self.hwnd, SW_SHOWNOACTIVATE)

@@ -787,3 +787,84 @@ def test_l7_exhausted_mixed_rejected_and_rate_limited_pool_message():
     assert "on all 4 keys" not in msg
     assert "2 of 4 keys rejected" in msg
     assert "2 rate limited" in msg
+
+
+def test_yahoo_session_pool_concurrent_checkouts_isolated_and_closed(monkeypatch):
+    import threading
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+
+    p = FinnhubProvider("k1")
+    created_sessions = [p._yahoo_s]
+    closed_ids = []
+    orig_close = p._yahoo_s.close
+
+    def _track_close(sess, real_close=orig_close):
+        closed_ids.append(id(sess))
+        return real_close()
+
+    monkeypatch.setattr(p._yahoo_s, "close", lambda s=p._yahoo_s: _track_close(s))
+    # Re-sync _default_yahoo_get since only close (not get) was patched
+    assert len(p._yahoo_all) == 1
+
+    orig_make = p._make_yahoo_session
+
+    def _tracked_make():
+        s = orig_make()
+        created_sessions.append(s)
+        rc = s.close
+        s.close = lambda sess=s, fn=rc: (closed_ids.append(id(sess)), fn())[1]
+        return s
+
+    monkeypatch.setattr(p, "_make_yahoo_session", _tracked_make)
+
+    barrier = threading.Barrier(4)
+    active_ids = []
+    id_lock = threading.Lock()
+
+    def _worker():
+        with p._yahoo_session() as ys:
+            assert ys is not None
+            assert "X-Finnhub-Token" not in ys.headers
+            barrier.wait(timeout=3.0)
+            with id_lock:
+                active_ids.append(id(ys))
+            time.sleep(0.02)
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        list(pool.map(lambda _i: _worker(), range(4)))
+
+    # All 4 concurrent workers received distinct Session objects
+    assert len(set(active_ids)) == 4
+    assert 1 <= len(p._yahoo_idle) <= 8
+    assert len(p._yahoo_all) == 4
+
+    # Sequential reuse does not grow the pool beyond 4
+    with p._yahoo_session() as ys_seq:
+        assert id(ys_seq) in {id(s) for s in created_sessions}
+    assert len(p._yahoo_all) == 4
+
+    p.close()
+    assert set(id(s) for s in created_sessions).issubset(set(closed_ids))
+    assert p._yahoo_idle == []
+    assert p._yahoo_all == []
+
+
+def test_yahoo_session_respects_stub_and_get_monkeypatch(monkeypatch):
+    p_real = FinnhubProvider("k1")
+    seen = []
+    monkeypatch.setattr(p_real._yahoo_s, "get", lambda *a, **kw: (seen.append("patched"), Resp(200, '{"chart":{"result":[]}}'))[1])
+    with p_real._yahoo_session() as ys:
+        assert ys is p_real._yahoo_s
+        r = ys.get("https://example.test")
+        assert r.status_code == 200
+    assert seen == ["patched"]
+
+    class _Stub:
+        def get(self, *a, **kw):
+            return Resp(200, '{"chart":{"result":[]}}')
+
+    p_real._yahoo_s = _Stub()
+    with p_real._yahoo_session() as ys2:
+        assert isinstance(ys2, _Stub)
+    p_real.close()

@@ -447,21 +447,40 @@ def test_h13_yahoo_extended_cache_backoff_locking_and_check_symbol_session(tmp_p
     from providers.finnhub import FinnhubProvider
 
     fri = datetime(2026, 11, 13, 0, 0, tzinfo=ET)
-    ts_pre = int(fri.replace(hour=8, minute=15).timestamp())
-    payload = {
-        "chart": {
-            "result": [{
-                "meta": {"previousClose": 195.0},
-                "timestamp": [ts_pre],
-                "indicators": {"quote": [{"close": [196.50]}]},
-            }]
+    ts_post = int(fri.replace(hour=17, minute=15).timestamp())
+    ah_prices = ["212.00", "215.00", "218.00"]
+    price_idx = [0]
+
+    def make_payload():
+        px = float(ah_prices[min(price_idx[0], len(ah_prices) - 1)])
+        return {
+            "chart": {
+                "result": [{
+                    "meta": {
+                        "previousClose": 195.0,
+                        "regularMarketPrice": 200.0,
+                        "regularMarketTime": int(fri.replace(hour=15, minute=59).timestamp()),
+                        "postMarketPrice": px,
+                        "postMarketTime": ts_post,
+                        "currentTradingPeriod": {
+                            "pre": {"start": int(fri.replace(hour=4, minute=0).timestamp()),
+                                    "end": int(fri.replace(hour=9, minute=30).timestamp())},
+                            "regular": {"start": int(fri.replace(hour=9, minute=30).timestamp()),
+                                        "end": int(fri.replace(hour=16, minute=0).timestamp())},
+                            "post": {"start": int(fri.replace(hour=16, minute=0).timestamp()),
+                                     "end": int(fri.replace(hour=20, minute=0).timestamp())},
+                        },
+                    },
+                    "timestamp": [ts_post],
+                    "indicators": {"quote": [{"close": [px]}]},
+                }]
+            }
         }
-    }
 
     class _Resp:
         def __init__(self, code=200):
             self.status_code = code
-            self.text = json.dumps(payload) if code == 200 else "{}"
+            self.text = json.dumps(make_payload()) if code == 200 else "{}"
 
     calls = []
     fail_mode = [False]
@@ -481,24 +500,40 @@ def test_h13_yahoo_extended_cache_backoff_locking_and_check_symbol_session(tmp_p
     try:
         fp._uses_real_http = True
         fp._yahoo_s = _YahooStub()
-        fp.current_session = "PRE"
+        fp.current_session = "AFTER"
 
-        # 1. PRE uses 45s TTL cache
-        t1 = fp._apply_yahoo_extended("AAPL", tick("196.00", "AAPL", T0, "195.00"))
-        t2 = fp._apply_yahoo_extended("AAPL", tick("196.10", "AAPL", T0, "195.00"))
-        assert len(calls) == 1 and t1.pre_price == Dc("196.50") and t2.pre_price == Dc("196.50")
+        # 1. AFTER uses 12s TTL so 15s polls fetch fresh AH prices, while <12s reuses cache
+        t1 = fp._apply_yahoo_extended("AAPL", tick("200.00", "AAPL", T0, "195.00"))
+        clock[0] = 105.0
+        t2 = fp._apply_yahoo_extended("AAPL", tick("200.00", "AAPL", T0, "195.00"))
+        assert len(calls) == 1 and t1.ah_price == Dc("212.00") and t2.price == Dc("212.00")
 
-        # 2. Past 45s TTL refreshes; failure triggers 120s negative backoff
-        clock[0] = 150.0
+        clock[0] = 115.0
+        price_idx[0] = 1
+        t3 = fp._apply_yahoo_extended("AAPL", tick("200.00", "AAPL", T0, "195.00"))
+        assert len(calls) == 2 and t3.ah_price == Dc("215.00") and t3.price == Dc("215.00")
+
+        # 2. Failure preserves last good AH price ($215.00, NEVER Finnhub $200.00 RH close) for 15s backoff
+        clock[0] = 130.0
         fail_mode[0] = True
-        fp._apply_yahoo_extended("AAPL", tick("196.20", "AAPL", T0, "195.00"))
-        assert len(calls) == 2
-        clock[0] = 200.0
-        fp._apply_yahoo_extended("AAPL", tick("196.30", "AAPL", T0, "195.00"))
-        assert len(calls) == 2  # skipped due to 120s error backoff
+        t_err1 = fp._apply_yahoo_extended("AAPL", tick("200.00", "AAPL", T0, "195.00"))
+        assert len(calls) == 3
+        assert t_err1.ah_price == Dc("215.00") and t_err1.price == Dc("215.00")
 
-        # 3. Concurrent _apply_yahoo_extended + fetch_intraday_bars serialize cleanly via _yahoo_lock
+        clock[0] = 140.0  # inside 15s error backoff
+        t_err2 = fp._apply_yahoo_extended("AAPL", tick("200.00", "AAPL", T0, "195.00"))
+        assert len(calls) == 3
+        assert t_err2.ah_price == Dc("215.00") and t_err2.price == Dc("215.00")
+
+        # Past 15s error backoff recovers cleanly to fresh $218.00
+        clock[0] = 146.0
         fail_mode[0] = False
+        price_idx[0] = 2
+        t_rec = fp._apply_yahoo_extended("AAPL", tick("200.00", "AAPL", T0, "195.00"))
+        assert len(calls) == 4
+        assert t_rec.ah_price == Dc("218.00") and t_rec.price == Dc("218.00")
+
+        # 3. Concurrent _apply_yahoo_extended + _enrich_ticks_yahoo serialize state cleanly & keep order
         clock[0] = 500.0
         errs = []
 
@@ -514,6 +549,11 @@ def test_h13_yahoo_extended_cache_backoff_locking_and_check_symbol_session(tmp_p
         for th in ts:
             th.join()
         assert errs == []
+
+        batch = [tick("100.00", s, T0, "99.00") for s in ("MSFT", "NVDA", "TSLA", "META")]
+        enriched = fp._enrich_ticks_yahoo(batch)
+        assert [t.symbol for t in enriched] == ["MSFT", "NVDA", "TSLA", "META"]
+        assert all(t.ah_price == Dc("218.00") for t in enriched)
     finally:
         fp.close()
 
@@ -658,3 +698,39 @@ def test_l16_controller_has_no_notices_and_row_view_has_no_zone_tag(tmp_path):
     assert not hasattr(c, "notices")
     rv = c.row_views(T0)[0]
     assert not hasattr(rv, "zone_tag")
+
+
+def test_c1_poll_jitter_does_not_trigger_spurious_offline_catchup(tmp_path):
+    from models import Watchlist
+
+    class _CountingProv(MockProvider):
+        def __init__(self):
+            super().__init__({"AAPL": [200, 201, 202]})
+            self.bar_calls = 0
+
+        def fetch_intraday_bars(self, symbols, since, until):
+            self.bar_calls += 1
+            return {}
+
+    st = Store(tmp_path)
+    st.save_watchlist(Watchlist(symbols=[StockConfig("AAPL", "BUY", alerts=[al("a1", "greater_than", "250")])]), Config())
+    prov = _CountingProv()
+    cfg = Config(poll_seconds=60)
+    c = AppController(cfg, st, prov, Rec(), now_fn=lambda: T0)
+
+    # Initial poll sets last_active_at via housekeeping
+    c.on_ticks([tick("200", "AAPL", T0, "198")], T0)
+    c.housekeeping(T0)
+    # 25s housekeeping keeps last_active_at fresh; even a +62s poll (without housekeeping) must NOT catch up
+    t_jitter = T0 + timedelta(seconds=62)
+    c.on_ticks([tick("201", "AAPL", t_jitter, "198")], t_jitter)
+    assert prov.bar_calls == 0
+
+    # Housekeeping at +25s updates last_active_at
+    c.housekeeping(t_jitter + timedelta(seconds=26))
+    assert c.engine.state["last_active_at"] == (t_jitter + timedelta(seconds=26)).astimezone(timezone.utc).isoformat()
+
+    # Genuine >90s gap triggers catch-up on on_ticks
+    t_wake = t_jitter + timedelta(seconds=125)
+    c.on_ticks([tick("202", "AAPL", t_wake, "198")], t_wake)
+    assert prov.bar_calls == 1

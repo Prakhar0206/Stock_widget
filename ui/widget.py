@@ -1079,7 +1079,7 @@ class WidgetView:
             reserve = est_warn_h + card_pad + shadow_pad + (overflow_h if idx < len(rows) - 1 else 0)
             if ry2 + reserve > max_h and idx > 0:
                 rem = len(rows) - idx
-                self._t(content_x1, y + 2, f"+{rem} more", GREY, self.fs, anchor="w")
+                self._t(content_x1, y + 2, f"+{rem} more", GREY, self.fs, anchor="nw")
                 y += overflow_h
                 truncated_rows = True
                 break

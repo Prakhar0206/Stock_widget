@@ -409,7 +409,7 @@ def test_l7_mock_provider_empty_path_and_zero_prev_close():
     assert ticks["MSFT"].change is None and ticks["MSFT"].change_pct is None
 
 
-def test_l8_moving_target_text_omits_dollar_and_format_message_uses_now(engine):
+def test_l8_moving_target_text_preserves_dollar_and_format_message_uses_now(engine):
     s = watch([
         al("mu", "moving_up", "5", window_min=10, trigger="once", message="Moved ${{target}}"),
         al("md", "moving_down", "5", window_min=10, trigger="once", message="Dropped ${{target}}"),
@@ -418,15 +418,24 @@ def test_l8_moving_target_text_omits_dollar_and_format_message_uses_now(engine):
     f.push("100")
     evs_up = f.push("106")
     assert len(evs_up) == 1
-    assert evs_up[0].target_text == "+5.00 (10m)"
-    assert evs_up[0].message == "Moved $+5.00 (10m)"
+    assert evs_up[0].target_text == "+$5.00 (10m)"
+    assert evs_up[0].message == "Moved +$5.00 (10m)"
     assert "$+$" not in evs_up[0].message
+    assert "$$" not in evs_up[0].message
 
     evs_dn = f.push("100")
     assert len(evs_dn) == 1
-    assert evs_dn[0].target_text == "-5.00 (10m)"
-    assert evs_dn[0].message == "Dropped $-5.00 (10m)"
+    assert evs_dn[0].target_text == "-$5.00 (10m)"
+    assert evs_dn[0].message == "Dropped -$5.00 (10m)"
     assert "$-$" not in evs_dn[0].message
+    assert "$$" not in evs_dn[0].message
+
+    # Default message matches Moving Up ($) +$5.00 (10m)
+    s_def = watch([al("mud", "moving_up", "5", window_min=10, trigger="once")])
+    f_def = Feed(engine, s_def)
+    f_def.push("100")
+    evs_def = f_def.push("106")
+    assert evs_def[0].message == f"{s_def.symbol} Moving Up ($) +$5.00 (10m)"
 
     later = T0 + timedelta(hours=2, minutes=15)  # 22:45 IST instead of 20:30 IST
     msg_later = format_message(evs_up[0], now=later)

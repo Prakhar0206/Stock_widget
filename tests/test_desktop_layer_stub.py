@@ -553,6 +553,14 @@ def test_show_desktop_keeps_widget_above_desktop_without_breaking_h18_m22_l10(dl
     layer.enforce_zorder()
     assert show_calls == [(layer.hwnd, dl.SW_SHOWNOACTIVATE)]
 
+    # 6b. Symmetric check when OS hides the HWND directly without iconic/cloaked flag
+    iconic_set.clear()
+    visible_set.discard(layer.hwnd)
+    show_calls.clear()
+    assert layer._zorder_ok(desk) is False
+    layer.enforce_zorder()
+    assert show_calls == [(layer.hwnd, dl.SW_SHOWNOACTIVATE)]
+
     # 7. _apply_window_styles marks widget DWMWA_EXCLUDED_FROM_PEEK so Show Desktop hover
     # cannot fade it out.
     dwm_set = []

@@ -2,7 +2,7 @@
 
 [![Platform](https://img.shields.io/badge/Platform-Windows%2010%20%7C%2011-0078D6?logo=windows&logoColor=white)](https://microsoft.com/windows)
 [![Python](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)](https://python.org)
-[![Tests](https://img.shields.io/badge/Tests-pytest-brightgreen?logo=pytest&logoColor=white)](https://pytest.org)
+[![Tests](https://img.shields.io/badge/Tests-367%20Passed-brightgreen?logo=pytest&logoColor=white)](https://pytest.org)
 [![License](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Zero Cloud](https://img.shields.io/badge/Privacy-100%25%20Local%20%26%20Redacted-success)](README.md#privacy--security)
 
@@ -174,7 +174,7 @@ The `run_stock_alert_widget.bat` script provides a full suite of management comm
 | Command | Description |
 |---|---|
 | `run_stock_alert_widget.bat` | Starts the widget in the background via `pythonw.exe` (no console window). |
-| `run_stock_alert_widget.bat demo [args]` | Starts in demo mode (`--mock`) with scripted price swings across a safe isolated folder. |
+| `run_stock_alert_widget.bat demo [speed\|args]` | Starts in demo mode (`--mock`) with scripted price swings across a safe isolated folder (optional numeric speed multiplier sets `MOCK_SPEED`, e.g., `demo 5`). |
 | `run_stock_alert_widget.bat debug [args]` | Starts in foreground console mode to display live logs and tracebacks. |
 | `run_stock_alert_widget.bat console [args]` | Alias for `debug` (foreground console mode). |
 | `run_stock_alert_widget.bat test [pytest-args]` | Runs the automated `pytest` suite (defaults to `-q`; installs `requirements-dev.txt` if needed). |
@@ -243,7 +243,7 @@ All runtime and persistent user data is kept isolated in `%APPDATA%\StockAlertWi
 
 ## Testing & Quality Assurance
 
-The codebase includes an automated test suite covering all business logic, 13 alert operators, shifted notifications, multi-key rotation, privacy hiding, and Tkinter UI flows under fake Win32 layers.
+The codebase includes an automated test suite (**367 tests**) covering all business logic, 13 alert operators, shifted notifications, multi-key rotation, privacy hiding, and Tkinter UI flows under fake Win32 layers.
 
 To run the full suite (install dev dependencies from `requirements-dev.txt` first):
 ```powershell

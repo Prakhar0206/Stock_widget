@@ -802,11 +802,18 @@ def test_m20_refresh_skips_redundant_redraw_preserves_pulse_and_caps_height_and_
     layer.work_area_size = lambda: (800, 220)
     w, h = view.render()
     assert h <= 220
-    assert any("more" in t for t in texts(view.canvas))
+    more_items = [
+        item for item in view.canvas.find_all()
+        if view.canvas.type(item) == "text" and "more" in view.canvas.itemcget(item, "text")
+    ]
+    assert more_items and view.canvas.itemcget(more_items[0], "anchor") == "nw"
 
 
 def test_l11_create_alert_uses_unsaved_stock_editor_draft(app):
     root, ctrl, view, layer, st, quits = app
+    # Live price 215.00 already satisfies +4% of persisted 202.73 (= 210.84),
+    # while unsaved draft Buy Price = 250.00 puts +4% at 260.00 (not met yet).
+    ctrl.on_ticks([tick("215.00", "TTWO", T0, 200)], T0)
     ed = open_editor(view, "TTWO")
     # TTWO starts as BUY @ 202.73; modify unsaved Category -> HOLD and Buy Price -> 250.00
     ed.v_cat.set("HOLD")
@@ -821,6 +828,29 @@ def test_l11_create_alert_uses_unsaved_stock_editor_draft(app):
     dlg._on_value_edited()
     root.update_idletasks()
     assert "260.00" in dlg.lbl_preview.cget("text")
+
+    # Saving syncs the dirty stock draft before save_alert(): no ValueError crash, both stock & alert persist!
+    dlg._save()
+    root.update_idletasks()
+    assert ed._alert_dlg is None
+    assert ctrl.stock("TTWO").category == "HOLD"
+    assert ctrl.stock("TTWO").trade.buy_price == Dc("250.00")
+    assert any(a.condition_mode == "pct" and a.value == Dc("4") for a in ctrl.stock("TTWO").alerts)
+
+    # Also verify AlertDialog catches ValueError cleanly if save_alert rejects at commit time
+    ed._open_alert(None)
+    dlg2 = ed._alert_dlg
+    assert dlg2 is not None and dlg2.winfo_exists()
+    orig_save = ctrl.save_alert
+    ctrl.save_alert = lambda *_a: (_ for _ in ()).throw(ValueError("Already met now"))
+    try:
+        dlg2.v_val.set("300")
+        dlg2._save()
+        root.update_idletasks()
+        assert dlg2.winfo_exists() == 1
+        assert "Already met now" in dlg2.err.cget("text")
+    finally:
+        ctrl.save_alert = orig_save
     view.exit_edit(force=True)
 
 

@@ -1003,8 +1003,16 @@ class AlertDialog(tk.Toplevel):
     def _finish(self, sym: str, alert: Alert, choice: Optional[str]) -> None:
         if not self.winfo_exists():
             return
-        self.destroy()
-        self.on_done(sym, alert, choice)
+        try:
+            res = self.on_done(sym, alert, choice)
+        except (ValidationError, ValueError, OSError, ArithmeticError) as exc:
+            if self.winfo_exists():
+                self.err.config(text=str(exc) or "Could not save alert.")
+            return
+        if res is False:
+            return
+        if self.winfo_exists():
+            self.destroy()
 
 
 class StockEditor(tk.Frame):
@@ -1265,18 +1273,34 @@ class StockEditor(tk.Frame):
             self._alert_dlg.focus_force()
             return
 
-        def done(sym: str, saved_alert: Alert, choice: Optional[str]):
-            self._alert_dlg = None
+        if self.is_dirty():
             try:
-                self.ctrl.save_alert(sym, saved_alert, choice)
-            except (ValidationError, OSError) as exc:
-                if self.winfo_exists():
-                    self.err.config(text=str(exc) or "Could not save alert.", fg=RED)
+                draft = self._collect()
+            except (ValidationError, ArithmeticError) as exc:
+                self.err.config(text=str(exc) or "Check the numbers you entered.", fg=RED)
                 return
+        else:
+            draft = None
+
+        def done(sym: str, saved_alert: Alert, choice: Optional[str]):
+            try:
+                if self.winfo_exists() and self.is_dirty() and sym == self.symbol:
+                    draft_now = self._collect()
+                    self.ctrl.update_stock(draft_now)
+                    self.stock = self.ctrl.stock(self.symbol) or self.stock
+                    self._clean_snapshot = self._snapshot()
+                self.ctrl.save_alert(sym, saved_alert, choice)
+            except (ValidationError, ValueError, OSError, ArithmeticError) as exc:
+                if self._alert_dlg is not None and self._alert_dlg.winfo_exists():
+                    self._alert_dlg.err.config(text=str(exc) or "Could not save alert.")
+                elif self.winfo_exists():
+                    self.err.config(text=str(exc) or "Could not save alert.", fg=RED)
+                return False
+            self._alert_dlg = None
             if self.winfo_exists():
                 self._after_alert_mutation()
+                self._update_live()
 
-        draft = self._temp_stock()
         self._alert_dlg = AlertDialog(
             self.winfo_toplevel(), self.ctrl, self.symbol, alert, done, stock_override=draft
         )

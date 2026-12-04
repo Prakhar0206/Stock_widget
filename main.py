@@ -337,25 +337,27 @@ def run(argv=None) -> None:
         if res["view"] is not None:
             step("view cleanup", res["view"].cleanup)
         if res["sched"] is not None:
-            step("scheduler", res["sched"].close)          # stops polling and closes the provider session
+            stop_fn = getattr(res["sched"], "stop", None)
+            if callable(stop_fn):
+                step("scheduler stop", stop_fn)
             join_fn = getattr(res["sched"], "join", None)
             if callable(join_fn):
                 is_alive = getattr(res["sched"], "is_alive", None)
                 if not callable(is_alive) or is_alive():
                     step("scheduler join", lambda: join_fn(timeout=2.0))
+            step("scheduler", res["sched"].close)          # stops polling and closes the provider session after join
         else:
             closer = getattr(res["provider"], "close", None)
             if callable(closer):
                 step("provider", closer)
         if res["q"] is not None:
             def _drain_q():
-                if res["ctrl"] is not None:
-                    res["ctrl"].drain(res["q"])
-                else:
-                    while not res["q"].empty():
+                while not res["q"].empty():
+                    try:
                         res["q"].get_nowait()
+                    except queue.Empty:
+                        break
             step("drain queue", _drain_q)
-            step("notifier", _stop_notifier)
         if res["layer"] is not None:
             step("layer", res["layer"].quit)
         if res["ctrl"] is not None:

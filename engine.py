@@ -199,6 +199,9 @@ def default_alert_message(symbol: str, alert: Alert, target_text: str = "") -> s
 
 def render_alert_message(template: str, ctx: dict) -> str:
     out = template
+    tgt_val = str(ctx.get("target", ""))
+    if "$" in tgt_val:
+        out = out.replace("${{target}}", tgt_val)
     for key in ("ticker", "price", "target", "change_pct", "session", "time"):
         out = out.replace("{{" + key + "}}", str(ctx.get(key, "")))
     return out
@@ -541,14 +544,16 @@ class AlertEngine:
             win_start = now_utc - timedelta(minutes=a.window_min)
             prices = [p for t, p in rt.history if t >= win_start]
             if len(prices) < 2:
-                return False, False, False, f"{a.value} ({a.window_min}m)"
+                pre_s = "$" if op in ("moving_up", "moving_down") else ""
+                suf_s = "%" if op in ("moving_up_pct", "moving_down_pct") else ""
+                return False, False, False, f"{pre_s}{q2(a.value):.2f}{suf_s} ({a.window_min}m)"
             if op in ("moving_up", "moving_up_pct"):
                 ref_low = min(prices[:-1])
                 if ref_low <= 0:
                     return False, False, False, ""
                 if op == "moving_up":
                     cond = (price - ref_low) >= a.value
-                    tgt_txt = f"+{q2(a.value):.2f} ({a.window_min}m)"
+                    tgt_txt = f"+${q2(a.value):.2f} ({a.window_min}m)"
                 else:
                     cond = ((price - ref_low) / ref_low * Decimal("100")) >= a.value
                     tgt_txt = f"+{q2(a.value):.2f}% ({a.window_min}m)"
@@ -558,7 +563,7 @@ class AlertEngine:
                     return False, False, False, ""
                 if op == "moving_down":
                     cond = (ref_high - price) >= a.value
-                    tgt_txt = f"-{q2(a.value):.2f} ({a.window_min}m)"
+                    tgt_txt = f"-${q2(a.value):.2f} ({a.window_min}m)"
                 else:
                     cond = ((ref_high - price) / ref_high * Decimal("100")) >= a.value
                     tgt_txt = f"-{q2(a.value):.2f}% ({a.window_min}m)"

@@ -290,3 +290,22 @@ def test_m20_main_calls_non_forcing_refresh_in_drain_and_housekeeping():
     from pathlib import Path
     src = (Path(__file__).resolve().parent.parent / "main.py").read_text(encoding="utf-8")
     assert src.count("view.refresh(force=False)") >= 2
+
+
+def test_h23_demo_provider_honors_mock_speed_env(monkeypatch):
+    monkeypatch.delenv("MOCK_SPEED", raising=False)
+    epoch0 = datetime(1970, 1, 1, tzinfo=timezone.utc)
+    t_5s = epoch0 + timedelta(seconds=5)
+    t_25s = epoch0 + timedelta(seconds=25)
+    dp_1x = DemoProvider(now_fn=lambda: t_25s)
+    p_1x = dp_1x.fetch_quotes(["AAPL"])[0].price
+
+    monkeypatch.setenv("MOCK_SPEED", "5")
+    dp_5x = DemoProvider(now_fn=lambda: t_5s)
+    p_5x = dp_5x.fetch_quotes(["AAPL"])[0].price
+    assert dp_5x.speed == 5.0
+    assert p_5x == p_1x
+
+    for bad in ("not-a-number", "-3", "0", "nan"):
+        monkeypatch.setenv("MOCK_SPEED", bad)
+        assert DemoProvider(now_fn=lambda: epoch0).speed == 1.0

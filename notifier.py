@@ -212,6 +212,7 @@ class Notifier:
         prev = self._latest
         unacked_prev = bool(prev and not prev.get("acked"))
         new_count = len(note.events)
+        rank = {"LOW": 0, "MEDIUM": 1, "HIGH": 2}
         is_offline_summary = bool(note.events) and all(
             getattr(ev, "kind", None) == "offline_summary" for ev in note.events
         )
@@ -227,6 +228,11 @@ class Notifier:
                 return "MEDIUM"
             return "LOW"
 
+        sys_prios = [
+            _ev_prio(ev) for ev in note.events if getattr(ev, "kind", None) in ("feed_stale", "key_invalid")
+        ]
+        cur_sys_prio = max(sys_prios, key=lambda p: rank.get(p, 1)) if sys_prios else None
+
         live_ids: list[str] = []
         live_prios: dict[str, str] = {}
         for ev in note.events:
@@ -240,27 +246,86 @@ class Notifier:
                 live_prios[eid] = _ev_prio(ev)
 
         if is_offline_summary:
-            if unacked_prev and prev is not None:
-                prev["acked"] = True
-            if self._pending_high is not None and self._pending_high is not prev:
-                self._pending_high["acked"] = True
-            if self._esc_h is not None:
-                self.t.cancel(self._esc_h)
-                self._esc_h = None
-            self._latest = {
-                "text": text,
-                "priority": eff_prio,
-                "acked": False,
-                "count": new_count,
-                "spec": spec,
-                "live_event_ids": [],
-                "live_event_prios": {},
-                "is_offline_summary": True,
-                "has_offline_summary": True,
-                "offline_summary_prio": eff_prio,
-                "has_system_events": False,
-            }
-            self._pending_high = self._latest if eff_prio == "HIGH" else None
+            active_high = (
+                self._pending_high
+                if (isinstance(self._pending_high, dict) and not self._pending_high.get("acked"))
+                else (prev if (unacked_prev and isinstance(prev, dict) and prev.get("priority") == "HIGH") else None)
+            )
+            prev_sys = bool(unacked_prev and prev and prev.get("has_system_events"))
+            prev_sys_prio = (prev.get("system_event_prio") or "MEDIUM") if prev_sys else None
+
+            if active_high is not None and eff_prio != "HIGH":
+                prev_live_ids = list(active_high.get("live_event_ids", []))
+                prev_live_prios = dict(active_high.get("live_event_prios", {}))
+                prev_off_prio = active_high.get("offline_summary_prio") if active_high.get("has_offline_summary") else None
+                merged_off_prio = max(
+                    [p for p in (prev_off_prio, eff_prio) if p], key=lambda p: rank.get(p, 1)
+                )
+                total_count = (prev.get("count", 1) if unacked_prev and prev else 1) + new_count
+                self._latest = {
+                    "text": text,
+                    "priority": "HIGH",
+                    "acked": False,
+                    "count": total_count,
+                    "spec": spec,
+                    "live_event_ids": prev_live_ids,
+                    "live_event_prios": prev_live_prios,
+                    "is_offline_summary": bool(not prev_live_ids and not prev_sys),
+                    "has_offline_summary": True,
+                    "offline_summary_prio": merged_off_prio,
+                    "has_system_events": prev_sys,
+                    "system_event_prio": prev_sys_prio,
+                }
+                self._pending_high = active_high
+            elif active_high is not None and eff_prio == "HIGH" and (active_high.get("live_event_ids") or prev_sys):
+                prev_live_ids = list(active_high.get("live_event_ids", []))
+                prev_live_prios = dict(active_high.get("live_event_prios", {}))
+                if unacked_prev and prev is not None:
+                    prev["acked"] = True
+                if active_high is not self._latest:
+                    active_high["acked"] = True
+                if self._esc_h is not None:
+                    self.t.cancel(self._esc_h)
+                    self._esc_h = None
+                total_count = (prev.get("count", 1) if unacked_prev and prev else 1) + new_count
+                self._latest = {
+                    "text": text,
+                    "priority": "HIGH",
+                    "acked": False,
+                    "count": total_count,
+                    "spec": spec,
+                    "live_event_ids": prev_live_ids,
+                    "live_event_prios": prev_live_prios,
+                    "is_offline_summary": False,
+                    "has_offline_summary": True,
+                    "offline_summary_prio": "HIGH",
+                    "has_system_events": prev_sys,
+                    "system_event_prio": prev_sys_prio,
+                }
+                self._pending_high = self._latest
+            else:
+                if unacked_prev and prev is not None:
+                    prev["acked"] = True
+                if self._pending_high is not None and self._pending_high is not prev:
+                    self._pending_high["acked"] = True
+                if self._esc_h is not None:
+                    self.t.cancel(self._esc_h)
+                    self._esc_h = None
+                self._latest = {
+                    "text": text,
+                    "priority": eff_prio,
+                    "acked": False,
+                    "count": new_count,
+                    "spec": spec,
+                    "live_event_ids": [],
+                    "live_event_prios": {},
+                    "is_offline_summary": True,
+                    "has_offline_summary": True,
+                    "offline_summary_prio": eff_prio,
+                    "has_system_events": False,
+                    "system_event_prio": None,
+                }
+                self._pending_high = self._latest if eff_prio == "HIGH" else None
         else:
             prev_live_ids = list(prev.get("live_event_ids", [])) if unacked_prev and prev else []
             prev_live_prios = dict(prev.get("live_event_prios", {})) if unacked_prev and prev else {}
@@ -271,6 +336,13 @@ class Notifier:
             )
             prev_summary_prio = prev.get("offline_summary_prio") if prev_has_summary and prev else None
             prev_sys = bool(unacked_prev and prev and prev.get("has_system_events"))
+            prev_sys_prio = (prev.get("system_event_prio") or "MEDIUM") if prev_sys else None
+            merged_sys = has_system_events or prev_sys
+            merged_sys_prio = (
+                max([p for p in (prev_sys_prio, cur_sys_prio) if p], key=lambda p: rank.get(p, 1))
+                if merged_sys
+                else None
+            )
 
             if unacked_prev and prev.get("priority") == "HIGH" and eff_prio != "HIGH":
                 total_count = prev.get("count", 1) + new_count
@@ -285,7 +357,8 @@ class Notifier:
                     "is_offline_summary": False,
                     "has_offline_summary": prev_has_summary,
                     "offline_summary_prio": prev_summary_prio,
-                    "has_system_events": has_system_events or prev_sys,
+                    "has_system_events": merged_sys,
+                    "system_event_prio": merged_sys_prio,
                 }
                 if self._pending_high is None:
                     self._pending_high = prev
@@ -302,7 +375,8 @@ class Notifier:
                     "is_offline_summary": False,
                     "has_offline_summary": prev_has_summary,
                     "offline_summary_prio": prev_summary_prio,
-                    "has_system_events": has_system_events or prev_sys,
+                    "has_system_events": merged_sys,
+                    "system_event_prio": merged_sys_prio,
                 }
                 if eff_prio == "HIGH":
                     if self._pending_high is not None and self._pending_high is not prev:
@@ -404,7 +478,7 @@ class Notifier:
         if active_summary:
             cand_prios.append(cur.get("offline_summary_prio") or "MEDIUM")
         if active_sys:
-            cand_prios.append(cur.get("priority") or "MEDIUM")
+            cand_prios.append(cur.get("system_event_prio") or "MEDIUM")
         new_prio = max(cand_prios, key=lambda p: rank.get(p, 1)) if cand_prios else "LOW"
         cur["priority"] = new_prio
         cur["count"] = len(active_live) + (1 if active_summary else 0) + (1 if active_sys else 0)

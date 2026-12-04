@@ -910,6 +910,8 @@ def test_finnhub_yahoo_extended_all_sessions_and_weekend_fallback():
             "result": [{
                 "meta": {
                     "chartPreviousClose": 195.0,
+                    "postMarketPrice": 201.75,
+                    "postMarketTime": ts_post,
                     "currentTradingPeriod": {
                         "pre": {"start": mon_pre_s, "end": mon_pre_e},
                         "regular": {"start": mon_reg_s, "end": mon_reg_e},
@@ -947,14 +949,14 @@ def test_finnhub_yahoo_extended_all_sessions_and_weekend_fallback():
     assert t_closed.ah_price == Decimal("201.75")
     assert t_closed.price == Decimal("201.75")
 
-    # REGULAR uses Finnhub live tick.price for RH/price while caching Yahoo ext across 15s polls
+    # REGULAR uses Finnhub live tick.price for RH/price and must NOT bleed prior-day post/AH into ah_price
     fp.current_session = "REGULAR"
     t_reg1 = fp._apply_yahoo_extended("AAPL", _tick("AAPL", "203.10", prev="195.00"))
     t_reg2 = fp._apply_yahoo_extended("AAPL", _tick("AAPL", "203.40", prev="195.00"))
     assert len(calls) == 2
     assert t_reg1.price == Decimal("203.10") and t_reg1.reg_price == Decimal("203.10")
-    assert t_reg1.pre_price == Decimal("196.25") and t_reg1.ah_price == Decimal("201.75")
-    assert t_reg2.price == Decimal("203.40") and t_reg2.pre_price == Decimal("196.25")
+    assert t_reg1.pre_price == Decimal("196.25") and t_reg1.ah_price is None
+    assert t_reg2.price == Decimal("203.40") and t_reg2.pre_price == Decimal("196.25") and t_reg2.ah_price is None
 
 
 def test_h5_m10_editor_alert_dlg_dirty_idle_and_wheel_cleanup(tmp_path, tk_root):
@@ -1082,6 +1084,8 @@ def test_finnhub_yahoo_extended_session_open_caches_900s_and_keeps_live_price():
             "result": [{
                 "meta": {
                     "chartPreviousClose": 195.0,
+                    "postMarketPrice": 201.75,
+                    "postMarketTime": ts_post,
                     "currentTradingPeriod": {
                         "pre": {"start": int(mon.replace(hour=4, minute=0).timestamp()),
                                 "end": int(mon.replace(hour=9, minute=30).timestamp())},
@@ -1125,7 +1129,7 @@ def test_finnhub_yahoo_extended_session_open_caches_900s_and_keeps_live_price():
         assert t1.price == Decimal("203.10")
         assert t1.reg_price == Decimal("203.10")
         assert t1.pre_price == Decimal("196.25")
-        assert t1.ah_price == Decimal("201.75")
+        assert t1.ah_price is None
         assert t1.session_kind == "OPEN"
 
         # 15s later (still inside 900s cache TTL): Yahoo not called again, live tick.price kept
@@ -1135,7 +1139,7 @@ def test_finnhub_yahoo_extended_session_open_caches_900s_and_keeps_live_price():
         assert t2.price == Decimal("203.40")
         assert t2.reg_price == Decimal("203.40")
         assert t2.pre_price == Decimal("196.25")
-        assert t2.ah_price == Decimal("201.75")
+        assert t2.ah_price is None
 
         # Past 900s TTL: refreshes cache once and still preserves live Finnhub tick.price
         clock[0] = 1001.0
@@ -1143,6 +1147,13 @@ def test_finnhub_yahoo_extended_session_open_caches_900s_and_keeps_live_price():
         assert len(calls) == 2
         assert t3.price == Decimal("204.00")
         assert t3.reg_price == Decimal("204.00")
+        assert t3.ah_price is None
+
+        # CLOSED allows prior-day AH to render for off-hours display
+        fp.current_session = "CLOSED"
+        clock[0] = 2001.0
+        t_closed = fp._apply_yahoo_extended("AAPL", _tick("AAPL", "200.50", prev="195.00"))
+        assert t_closed.ah_price == Decimal("201.75")
     finally:
         fp.close()
 
@@ -2059,6 +2070,9 @@ def test_m15_m18_view_cleanup_and_main_shutdown_lifecycle(tmp_path, tk_root, mon
         def request_now(self):
             pass
 
+        def stop(self):
+            events_order.append("sched_stop")
+
         def close(self):
             events_order.append("sched_close")
 
@@ -2122,11 +2136,14 @@ def test_m15_m18_view_cleanup_and_main_shutdown_lifecycle(tmp_path, tk_root, mon
 
     assert ("listeners", 1, 1) in events_order
     assert "view_cleanup" in events_order
+    assert "sched_stop" in events_order
     assert "sched_close" in events_order
     assert ("sched_join", 2.0) in events_order
     assert events_order.index("view_cleanup") < events_order.index("root_destroy")
-    assert events_order.index(("sched_join", 2.0)) < events_order.index("root_destroy")
-    assert captured_ctrl.provider_status == {"holiday": False}
+    assert events_order.index("sched_stop") < events_order.index(("sched_join", 2.0))
+    assert events_order.index(("sched_join", 2.0)) < events_order.index("sched_close")
+    assert events_order.index("sched_close") < events_order.index("root_destroy")
+    assert captured_ctrl.provider_status is None
     assert captured_notifier._esc_h is None
 
 

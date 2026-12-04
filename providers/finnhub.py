@@ -25,6 +25,8 @@ import re
 import threading
 import time
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import replace
 from datetime import date, datetime, timezone
 from decimal import Decimal
@@ -43,9 +45,9 @@ RATE_LIMIT_QUARANTINE_S = 60.0       # initial 429 cooldown (60s -> 120s -> 240s
 RATE_LIMIT_BACKOFFS_S = (60.0, 120.0, 240.0)
 REJECTED_RETRY_S = 900.0             # a 401/403 key is probed again after 15 minutes
 YAHOO_REGULAR_TTL_S = 900.0
-YAHOO_EXT_TTL_S = 45.0
+YAHOO_EXT_TTL_S = 12.0
 YAHOO_CLOSED_TTL_S = 300.0
-YAHOO_ERROR_TTL_S = 120.0
+YAHOO_ERROR_TTL_S = 15.0
 TOKEN_HEADER = "X-Finnhub-Token"
 _KEY_SPLIT = re.compile(r"[,;\s]+")
 
@@ -109,16 +111,21 @@ class FinnhubProvider(QuoteProvider):
         self.current_session: Optional[str] = None
         self.trading_periods: Optional[dict] = None
         self.key_source: str = "unknown"
+        self._yahoo_lock = threading.RLock()
         self._yahoo_s = None
+        self._yahoo_idle: list = []
+        self._yahoo_all: list = []
+        self._yahoo_closed: bool = False
+        self._default_yahoo_s = None
+        self._default_yahoo_get = None
         if session is None:
             import requests
             session = requests.Session()
-            self._yahoo_s = requests.Session()
-            self._yahoo_s.headers.update({
-                "User-Agent": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                               "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"),
-                "Accept": "application/json",
-            })
+            self._yahoo_s = self._make_yahoo_session()
+            self._default_yahoo_s = self._yahoo_s
+            self._default_yahoo_get = self._yahoo_s.get
+            self._yahoo_idle = [self._yahoo_s]
+            self._yahoo_all = [self._yahoo_s]
         keys = normalize_keys(api_key)
         self._s = session
         headers = {"Accept": "application/json"}
@@ -153,10 +160,63 @@ class FinnhubProvider(QuoteProvider):
         self._offline: bool = False             # True when internet check or all-symbol network fails
         self._last_reject_code = 401
         self._notices: deque = deque(maxlen=20)
-        self._yahoo_lock = threading.RLock()
         self._ext_regular_cache: dict[str, tuple[float, dict]] = {}
         self._ext_session_cache: dict[tuple[str, str], tuple[float, dict]] = {}
         self._yahoo_err_until: dict[str, float] = {}
+
+    @staticmethod
+    def _make_yahoo_session():
+        """Create a token-free requests.Session for public Yahoo Finance chart requests."""
+        import requests
+        from requests.adapters import HTTPAdapter
+
+        ys = requests.Session()
+        adapter = HTTPAdapter(pool_connections=4, pool_maxsize=4)
+        ys.mount("https://", adapter)
+        ys.mount("http://", adapter)
+        ys.headers.update({
+            "User-Agent": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                           "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"),
+            "Accept": "application/json",
+        })
+        return ys
+
+    @contextmanager
+    def _yahoo_session(self):
+        """Check out a dedicated Yahoo session so concurrent workers never mutate one CookieJar."""
+        pooled = False
+        sess = None
+        with self._yahoo_lock:
+            ys = self._yahoo_s
+            if ys is None:
+                sess = None
+            elif ys is not self._default_yahoo_s or getattr(ys, "get", None) != self._default_yahoo_get:
+                sess = ys
+            elif self._yahoo_closed:
+                sess = None
+            else:
+                pooled = True
+                if self._yahoo_idle:
+                    sess = self._yahoo_idle.pop()
+                else:
+                    sess = self._make_yahoo_session()
+                    self._yahoo_all.append(sess)
+        try:
+            yield sess
+        finally:
+            if pooled and sess is not None:
+                to_close = None
+                with self._yahoo_lock:
+                    if self._yahoo_closed or len(self._yahoo_idle) >= 8:
+                        self._yahoo_all = [s for s in self._yahoo_all if s is not sess]
+                        to_close = sess
+                    else:
+                        self._yahoo_idle.append(sess)
+                if to_close is not None:
+                    try:
+                        to_close.close()
+                    except Exception:
+                        pass
 
     def __repr__(self) -> str:                  # never include a key
         return f"<FinnhubProvider keys={len(self._keys)}>"
@@ -492,8 +552,6 @@ class FinnhubProvider(QuoteProvider):
                 raw = self._request_with_key(current_key_idx, "/quote", {"symbol": sym})
                 key_had_success = True
                 tick = self._parse_quote(sym, raw)
-                if self._uses_real_http and tick.price > 0:
-                    tick = self._apply_yahoo_extended(sym, tick)
                 ticks.append(tick)
                 consecutive_net_failures = 0
                 sym_idx += 1
@@ -517,6 +575,8 @@ class FinnhubProvider(QuoteProvider):
                         if not self._internet_check_fn():
                             with self._pool_lock:
                                 self._offline = True
+                            if ticks:
+                                self._enrich_ticks_yahoo(ticks)
                             exc.partial_ticks = list(ticks)
                             raise exc
                     except NetworkFailure:
@@ -526,6 +586,8 @@ class FinnhubProvider(QuoteProvider):
                 if consecutive_net_failures >= 3:
                     with self._pool_lock:
                         self._offline = True
+                    if ticks:
+                        self._enrich_ticks_yahoo(ticks)
                     exc.partial_ticks = list(ticks)
                     raise exc
                 # Transient per-symbol timeout/connection error: skip symbol without blaming the key
@@ -535,6 +597,8 @@ class FinnhubProvider(QuoteProvider):
                 # Single-key mode: abort batch immediately (or on 5xx) carrying partial_ticks
                 if not self._multi:
                     if isinstance(exc, RateLimited):
+                        if ticks:
+                            self._enrich_ticks_yahoo(ticks)
                         exc.partial_ticks = list(ticks)
                     raise
                 # Multi-key mode: fail over remaining symbols (starting with current `sym`)
@@ -542,6 +606,8 @@ class FinnhubProvider(QuoteProvider):
                 next_key_idx = self._acquire_slot_key(tried_keys)
                 if next_key_idx is None:
                     final_exc = self._exhausted(last_exc)
+                    if ticks:
+                        self._enrich_ticks_yahoo(ticks)
                     if isinstance(final_exc, RateLimited):
                         final_exc.partial_ticks = list(ticks)
                     elif ticks:
@@ -560,6 +626,24 @@ class FinnhubProvider(QuoteProvider):
         if key_had_success and current_key_idx is not None:
             self._on_slot_key_succeeded(current_key_idx)
 
+        return self._enrich_ticks_yahoo(ticks)
+
+    def _enrich_ticks_yahoo(self, ticks: list[PriceTick]) -> list[PriceTick]:
+        if not self._uses_real_http or not ticks:
+            return ticks
+        idxs = [i for i, t in enumerate(ticks) if t.price > 0]
+        if not idxs:
+            return ticks
+        if len(idxs) == 1:
+            i = idxs[0]
+            ticks[i] = self._apply_yahoo_extended(ticks[i].symbol, ticks[i])
+            return ticks
+        with ThreadPoolExecutor(max_workers=min(6, len(idxs))) as pool:
+            for i, enriched in pool.map(
+                lambda idx: (idx, self._apply_yahoo_extended(ticks[idx].symbol, ticks[idx])),
+                idxs,
+            ):
+                ticks[i] = enriched
         return ticks
 
     def _parse_quote(self, sym: str, d) -> PriceTick:
@@ -588,13 +672,15 @@ class FinnhubProvider(QuoteProvider):
     def _fetch_yahoo_extended(self, sym: str) -> Optional[dict]:
         """Fetch pre/regular/after-hours prices for `sym` from Yahoo v8 chart endpoint
         using the separate token-free session (never sends X-Finnhub-Token)."""
-        if not self._uses_real_http or self._yahoo_s is None:
+        if not self._uses_real_http:
             return None
         url = f"https://query1.finance.yahoo.com/v8/finance/chart/{quote(sym, safe='')}"
         params = {"interval": "1m", "range": "1d", "includePrePost": "true"}
         try:
-            with self._yahoo_lock:
-                r = self._yahoo_s.get(url, params=params, timeout=3.0)
+            with self._yahoo_session() as ys:
+                if ys is None:
+                    return None
+                r = ys.get(url, params=params, timeout=3.0)
             if r.status_code != 200:
                 return None
             data = json.loads(r.text, parse_float=Decimal)
@@ -621,7 +707,8 @@ class FinnhubProvider(QuoteProvider):
         reg_s, reg_e = _bounds("regular")
         _, post_e = _bounds("post")
         if reg_s is not None and reg_e is not None and reg_s < reg_e:
-            self.trading_periods = {"regular_start": reg_s, "regular_end": reg_e, "post_end": post_e}
+            with self._yahoo_lock:
+                self.trading_periods = {"regular_start": reg_s, "regular_end": reg_e, "post_end": post_e}
 
         def _last_bar(key: str) -> tuple[Optional[Decimal], Optional[int]]:
             start, end = _bounds(key)
@@ -636,7 +723,9 @@ class FinnhubProvider(QuoteProvider):
                         best_p, best_t = p, ts
                 if best_p is not None:
                     return best_p, best_t
-            if key == "post" and self.current_session == "PRE":
+            if key == "post" and self.current_session in ("PRE", "REGULAR", "OPEN"):
+                return None, None
+            if key == "post" and self.current_session == "AFTER" and start is not None and end is not None:
                 return None, None
 
             # Fallback when currentTradingPeriod bounds are on another date (e.g. weekend/holiday)
@@ -674,7 +763,7 @@ class FinnhubProvider(QuoteProvider):
                 if start is not None and end is not None and ts is not None:
                     if start <= ts <= end or allow_outside_window:
                         return p, ts
-                elif allow_outside_window or not (period_key == "post" and self.current_session == "PRE"):
+                elif allow_outside_window or not (period_key == "post" and self.current_session in ("PRE", "REGULAR", "OPEN")):
                     return p, ts
             return _last_bar(period_key)
 
@@ -682,7 +771,7 @@ class FinnhubProvider(QuoteProvider):
         reg_price, reg_ts = _extract("regularMarketPrice", "regularMarketTime", "regular",
                                      allow_outside_window=True)
         ah_price, ah_ts = _extract("postMarketPrice", "postMarketTime", "post",
-                                   allow_outside_window=(self.current_session != "PRE"))
+                                   allow_outside_window=(self.current_session == "CLOSED"))
         prev_close = _pos_dec(meta.get("chartPreviousClose")) or _pos_dec(meta.get("previousClose"))
         return {
             "pre_price": pre_price, "pre_ts": pre_ts,
@@ -701,32 +790,38 @@ class FinnhubProvider(QuoteProvider):
         )
         now_m = self._clock()
         ext = None
+        stale_ext = None
+        skip_fetch = False
         with self._yahoo_lock:
-            if now_m < self._yahoo_err_until.get(sym, 0.0):
-                return tick
-            if is_regular:
-                cached = self._ext_regular_cache.get(sym)
-            else:
-                cached = self._ext_session_cache.get((sym, sess_key))
-            if cached is not None and (now_m - cached[0]) < ttl:
-                ext = cached[1]
-        if ext is None:
+            cached = (
+                self._ext_regular_cache.get(sym)
+                if is_regular
+                else self._ext_session_cache.get((sym, sess_key))
+            )
+            if cached is not None:
+                stale_ext = cached[1]
+                if (now_m - cached[0]) < ttl:
+                    ext = cached[1]
+            if ext is None and now_m < self._yahoo_err_until.get(sym, 0.0):
+                skip_fetch = True
+                ext = stale_ext
+        if ext is None and not skip_fetch:
             try:
-                ext = self._fetch_yahoo_extended(sym)
+                fetched = self._fetch_yahoo_extended(sym)
             except Exception as exc:
                 log.debug("yahoo extended parse failed for %s: %s", sym, type(exc).__name__)
-                with self._yahoo_lock:
-                    self._yahoo_err_until[sym] = self._clock() + YAHOO_ERROR_TTL_S
-                return tick
+                fetched = None
             with self._yahoo_lock:
-                if ext:
+                if fetched:
                     self._yahoo_err_until.pop(sym, None)
                     if is_regular:
-                        self._ext_regular_cache[sym] = (self._clock(), ext)
+                        self._ext_regular_cache[sym] = (self._clock(), fetched)
                     else:
-                        self._ext_session_cache[(sym, sess_key)] = (self._clock(), ext)
+                        self._ext_session_cache[(sym, sess_key)] = (self._clock(), fetched)
+                    ext = fetched
                 else:
                     self._yahoo_err_until[sym] = self._clock() + YAHOO_ERROR_TTL_S
+                    ext = stale_ext
         if not ext:
             return tick
 
@@ -822,8 +917,12 @@ class FinnhubProvider(QuoteProvider):
         p2 = int(until.timestamp()) + 60
         params = {"interval": "1m", "period1": p1, "period2": p2, "includePrePost": "true"}
         try:
-            with self._yahoo_lock:
-                r = self._yahoo_s.get(url, params=params, timeout=5.0)
+            with self._yahoo_session() as ys:
+                if ys is None:
+                    raise NetworkFailure("no yahoo session")
+                r = ys.get(url, params=params, timeout=5.0)
+        except NetworkFailure:
+            raise
         except Exception as exc:
             raise NetworkFailure(type(exc).__name__) from exc
         if r.status_code != 200:
@@ -888,7 +987,15 @@ class FinnhubProvider(QuoteProvider):
     def close(self) -> None:
         """Close the HTTP session's socket pool. Safe to call twice or during shutdown; it does not
         take the request lock, so it never blocks the caller behind a request in flight."""
-        for sess in (self._s, self._yahoo_s):
+        sessions = [self._s]
+        with self._yahoo_lock:
+            self._yahoo_closed = True
+            for ys in (self._yahoo_s, *self._yahoo_all):
+                if ys is not None and not any(ys is s for s in sessions):
+                    sessions.append(ys)
+            self._yahoo_idle.clear()
+            self._yahoo_all.clear()
+        for sess in sessions:
             if sess is None:
                 continue
             try:
