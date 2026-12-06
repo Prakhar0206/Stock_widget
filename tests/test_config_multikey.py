@@ -4,8 +4,8 @@ from decimal import Decimal
 
 import pytest
 
-from config import (BudgetError, Config, check_budget, get_api_key, get_api_keys, load_config,
-                    min_poll_seconds, parse_config)
+from config import (BudgetError, Config, adaptive_poll_seconds, check_budget, get_api_key, get_api_keys,
+                    load_config, min_poll_seconds, parse_config)
 
 
 def test_get_api_keys_comma_separated_with_quotes_and_spaces():
@@ -138,3 +138,27 @@ def test_m9_load_config_partial_field_recovery_preserves_api_keys_and_look(tmp_p
     assert cfg.api_keys == ["k1", "k2"]
     assert cfg.look == {"opacity": Decimal("0.85"), "bg": "#111111"}
     assert cfg.pop_seconds == 10
+
+
+def test_adaptive_poll_seconds_formula_and_config_defaults(tmp_path):
+    from config import MAX_CALLS_PER_MIN
+
+    assert adaptive_poll_seconds(11, 4) == 4
+    assert adaptive_poll_seconds(11, 4, session="PRE") == 12
+    assert adaptive_poll_seconds(11, 4, session="AFTER") == 12
+    assert adaptive_poll_seconds(11, 3) == 5
+    assert adaptive_poll_seconds(11, 2) == 8
+    assert adaptive_poll_seconds(11, 1) == 15
+    assert adaptive_poll_seconds(3, 4) == 3
+    assert adaptive_poll_seconds(30, 4) == 10
+    assert adaptive_poll_seconds(30, 1) == 40
+
+    # Budget safety invariant: quote calls/min + 1 status call/min <= 48 * keys
+    for stocks, keys in [(1, 1), (5, 1), (11, 1), (11, 2), (11, 3), (11, 4), (30, 1), (30, 4)]:
+        interval = adaptive_poll_seconds(stocks, keys, session="REGULAR")
+        assert (Decimal(stocks) * 60 / Decimal(interval)) + 1 <= MAX_CALLS_PER_MIN * keys
+
+    # Real configs enable adaptive_polling by default unless opted out
+    assert load_config(tmp_path / "missing.json")[0].adaptive_polling is True
+    assert parse_config({}).adaptive_polling is True
+    assert parse_config({"adaptive_polling": False}).adaptive_polling is False

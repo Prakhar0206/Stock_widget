@@ -1152,3 +1152,30 @@ def test_move_mode_tooltip_leave_button_bindtags_and_bar_side_lock(app, monkeypa
 
     view.exit_move_mode()
     assert view._move_bar is None and view._move_bar_side is None
+
+
+def test_api_keys_status_dialog_displays_adaptive_poll_cadence(app, monkeypatch):
+    from dataclasses import replace
+    from ui.editor import ApiKeysStatusDialog
+
+    root, ctrl, view, layer, st, quits = app
+    monkeypatch.setattr(
+        ctrl.provider, "pool_status",
+        lambda: [{"num": i + 1, "label": f"key #{i + 1}", "state": "ok", "retry_in_s": 0.0, "calls": 10} for i in range(4)],
+        raising=False,
+    )
+    monkeypatch.setattr(ctrl.provider, "usable_key_count", lambda: 4, raising=False)
+    monkeypatch.setattr(ctrl.provider, "key_source", "environment", raising=False)
+
+    ctrl.cfg = replace(ctrl.cfg, adaptive_polling=True, poll_seconds=15, num_keys=4)
+    d_adapt = ApiKeysStatusDialog(root, ctrl)
+    root.update()
+    assert "Adaptive (~" in d_adapt.lbl_cadence.cget("text")
+    assert "12s PH/AH for 2 stocks" in d_adapt.lbl_cadence.cget("text")
+    d_adapt.destroy()
+
+    ctrl.cfg = replace(ctrl.cfg, adaptive_polling=False, poll_seconds=15, num_keys=4)
+    d_fixed = ApiKeysStatusDialog(root, ctrl)
+    root.update()
+    assert d_fixed.lbl_cadence.cget("text") == "Poll cadence: Fixed (15s)"
+    d_fixed.destroy()

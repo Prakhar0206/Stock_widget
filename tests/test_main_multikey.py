@@ -81,3 +81,18 @@ def test_forward_pool_notices_dedupes_and_tolerates_plain_providers():
     assert warns == ["Finnhub key #2 was rejected (HTTP 401) and is skipped."]
     main.forward_pool_notices(object(), warns)           # no pop_notices: silently ignored
     assert len(warns) == 1
+
+
+def test_live_runtime_enables_adaptive_polling_by_default_and_respects_opt_out(tmp_path):
+    r_default = rt(tmp_path, {"FINNHUB_API_KEY": "k1,k2,k3,k4"})
+    assert r_default.cfg.adaptive_polling is True
+
+    d_opt_out = tmp_path / "optout"
+    d_opt_out.mkdir()
+    r_opt = rt(d_opt_out, {"FINNHUB_API_KEY": "k1,k2,k3,k4"}, config={"adaptive_polling": False})
+    assert r_opt.cfg.adaptive_polling is False
+
+    d_demo = tmp_path / "demo"
+    d_demo.mkdir()
+    r_demo = rt(d_demo, {"FINNHUB_API_KEY": "k1,k2,k3,k4"}, extra=["--mock"])
+    assert r_demo.cfg.adaptive_polling is False and r_demo.cfg.poll_seconds == main.DEMO_POLL_S

@@ -12,7 +12,7 @@ from decimal import Decimal
 from typing import Callable, Optional
 from uuid import uuid4
 
-from config import Config
+from config import Config, adaptive_poll_seconds
 from data_checks import FeedHealth
 from engine import AlertEngine, Notification, compute_expires_at, merge_events, sort_by_priority
 from market_clock import ET, IST, MarketCalendar, Session, fmt_ist, is_active_session, resolve_session, utcnow
@@ -24,6 +24,7 @@ from store import Store
 
 log = logging.getLogger("saw.app")
 DEFAULT_SESSION_ALERTS = {"enabled": False, "scope": "rh", "chime": True, "notification": True}
+STATE_SAVE_INTERVAL_S = 30.0
 
 
 def _safe_dec(v) -> Optional[Decimal]:
@@ -168,6 +169,8 @@ class AppController:
             self._pending_catchup_since or _parse_iso_utc(self.engine.state.get("last_active_at"))
         )
         self._last_active_saved_at: Optional[datetime] = None
+        self._last_state_saved_at: Optional[datetime] = None
+        self._state_dirty: bool = False
         add_ack = getattr(self.notifier, "add_ack_listener", None)
         if callable(add_ack):
             add_ack(self.acknowledge_live_events)
@@ -385,6 +388,20 @@ class AppController:
                     return
         self._process_ticks_now(ticks, now)
 
+    def _tick_state_signature(self) -> tuple:
+        syms_state = self.engine.state.get("symbols") or {}
+        out = []
+        for s in self.wl.symbols:
+            row = self.rows.get(s.symbol)
+            ss = syms_state.get(s.symbol) or {}
+            out.append((
+                s.symbol,
+                bool(row.paused) if row is not None else False,
+                ss.get("session_date"),
+                tuple((a.id, self.engine.alert_state(s.symbol, a.id).get("state")) for a in s.alerts),
+            ))
+        return tuple(out)
+
     def _process_ticks_now(self, ticks: list, now: datetime) -> None:
         self._check_provider_invalid_keys(now)
         by = {t.symbol: t for t in ticks}
@@ -399,6 +416,7 @@ class AppController:
             self.server_down = False
         self.feed.note_session(active_sess, now)
         et_date = now.astimezone(ET).strftime("%Y-%m-%d")
+        before_sig = self._tick_state_signature()
         events = []
         for stock in list(self.wl.symbols):
             t = by.get(stock.symbol)
@@ -459,10 +477,28 @@ class AppController:
                     "prev_close": str(t.prev_close) if t.prev_close else None,
                     "time": now.isoformat(),
                 }
+        touched_active = False
         if ticks and not self._catchup_in_flight and self._pending_catchup_since is None:
             self._touch_active(now)
-        self.dispatch(events)
-        self._save_state()
+            touched_active = True
+        now_utc = _to_utc(now)
+        saved_now = bool(self.dispatch(events, now=now_utc))
+        after_sig = self._tick_state_signature()
+        elapsed_s = None if self._last_state_saved_at is None else (now_utc - self._last_state_saved_at).total_seconds()
+        must_save = (
+            bool(events)
+            or (after_sig != before_sig)
+            or (elapsed_s is None)
+            or (elapsed_s >= STATE_SAVE_INTERVAL_S)
+            or (elapsed_s < 0)
+        )
+        if saved_now:
+            if touched_active:
+                self._last_active_saved_at = now_utc
+        elif must_save:
+            self._save_state(now_utc, active_touched=touched_active)
+        else:
+            self._state_dirty = True
         self._notify_quote_listeners()
 
     def on_invalid_key(self, key_num: int, code: int, now: datetime) -> None:
@@ -499,10 +535,10 @@ class AppController:
             self.feed_kind = kind
         log.warning("poll error: %s %s", kind, text)
 
-    def dispatch(self, events: list) -> None:
-        """Every alert is logged BEFORE any notification is sent."""
+    def dispatch(self, events: list, *, now: Optional[datetime] = None) -> bool:
+        """Every alert is logged BEFORE any notification is sent. Returns True if state was saved."""
         if not events:
-            return
+            return False
         added_inbox = False
         for ev in events:
             try:
@@ -512,12 +548,13 @@ class AppController:
             if self._record_unacked_event(ev):
                 added_inbox = True
         if added_inbox:
-            self._save_state()
+            self._save_state(now)
             self._notify_inbox_listeners()
         try:
             self.notifier.notify(merge_events(events))
         except Exception:
             log.exception("notification failed")      # a broken backend never stops evaluation
+        return added_inbox
 
     def _record_unacked_event(self, ev: AlertEvent) -> bool:
         if ev.kind in ("feed_stale", "key_invalid", "offline_summary") or ev.alert_id == "__test_alert__":
@@ -810,8 +847,7 @@ class AppController:
         if not self._catchup_in_flight and self._pending_catchup_since is None:
             if self._last_active_saved_at is None or (now_utc - self._last_active_saved_at).total_seconds() >= 25:
                 self._touch_active(now_utc)
-                self._save_state()
-                self._last_active_saved_at = now_utc
+                self._save_state(now_utc, active_touched=True)
 
     def mark_shutdown(self, now: Optional[datetime] = None) -> None:
         t_now = now or self.now_fn()
@@ -823,7 +859,7 @@ class AppController:
         else:
             self._set_pending_catchup_since(None)
             self._touch_active(t_now)
-        self._save_state()
+        self._save_state(t_now, active_touched=True)
 
     def on_wake(self, now: datetime) -> None:
         """Wake, unlock or remote-desktop reconnect: poll immediately and run async offline catch-up."""
@@ -1158,11 +1194,17 @@ class AppController:
         self._notify_quote_listeners()
         self._notify_inbox_listeners()
 
-    def _save_state(self) -> None:
+    def _save_state(self, now: Optional[datetime] = None, *, active_touched: bool = False) -> None:
         try:
             self.store.save_state(self.engine.state)
         except OSError:
             log.exception("could not save state.json")
+        else:
+            t_now = _to_utc(now) if now is not None else _to_utc(self.now_fn())
+            self._last_state_saved_at = t_now
+            self._state_dirty = False
+            if active_touched:
+                self._last_active_saved_at = t_now
 
     def get_mini_tracker_state(self) -> dict:
         raw = self.engine.state.get("mini_tracker")
@@ -1211,6 +1253,29 @@ class AppController:
     def symbols(self) -> list:
         return [s.symbol for s in self.wl.symbols]
 
+    def poll_cadence_info(self) -> dict:
+        """Current target poll cadence for Regular Hours and Extended Hours."""
+        adaptive = bool(getattr(self.cfg, "adaptive_polling", False))
+        stocks = len(self.wl.symbols)
+        usable_fn = getattr(self.provider, "usable_key_count", None)
+        if callable(usable_fn):
+            usable_keys = max(1, int(usable_fn()))
+        else:
+            usable_keys = max(1, int(getattr(self.provider, "key_count", 1) or 1))
+        if adaptive:
+            rh_s = adaptive_poll_seconds(stocks, usable_keys, session="REGULAR")
+            ext_s = adaptive_poll_seconds(stocks, usable_keys, session="PRE")
+        else:
+            rh_s = int(getattr(self.cfg, "poll_seconds", 60) or 60)
+            ext_s = rh_s
+        return {
+            "adaptive": adaptive,
+            "stocks": stocks,
+            "usable_keys": usable_keys,
+            "rh_seconds": rh_s,
+            "ext_seconds": ext_s,
+        }
+
     def key_pool_info(self) -> dict:
         """Read-only summary of configured API keys and their pool health."""
         pool_fn = getattr(self.provider, "pool_status", None)
@@ -1226,6 +1291,7 @@ class AppController:
             "rejected": sum(1 for k in keys if k.get("state") == "rejected"),
             "keys": keys,
             "reject_code": getattr(self.provider, "_last_reject_code", 401),
+            "poll_cadence": self.poll_cadence_info(),
         }
 
     def send_test_alert(self, now: Optional[datetime] = None) -> None:

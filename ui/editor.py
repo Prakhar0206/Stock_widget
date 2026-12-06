@@ -1560,8 +1560,21 @@ class ApiKeysStatusDialog(tk.Toplevel):
         body = tk.Frame(self, bg=BG)
         body.pack(fill="both", expand=True, padx=16, pady=12)
 
+        cadence = info.get("poll_cadence")
+        show_cadence = total > 0 and isinstance(cadence, dict)
         label(body, f"Configured keys: {total}", bold=True).pack(anchor="w")
-        label(body, f"Source: {source_text}", fg=MUTED).pack(anchor="w", pady=(2, 8))
+        label(body, f"Source: {source_text}", fg=MUTED).pack(anchor="w", pady=(2, 2 if show_cadence else 8))
+        if show_cadence:
+            rh_s = int(cadence.get("rh_seconds", 15))
+            ext_s = int(cadence.get("ext_seconds", rh_s))
+            n_stocks = int(cadence.get("stocks", 0))
+            stock_lbl = f"{n_stocks} stock{'s' if n_stocks != 1 else ''}"
+            if cadence.get("adaptive"):
+                cad_txt = f"Poll cadence: Adaptive (~{rh_s}s RH · {ext_s}s PH/AH for {stock_lbl})"
+            else:
+                cad_txt = f"Poll cadence: Fixed ({rh_s}s)"
+            self.lbl_cadence = label(body, cad_txt, fg=MUTED)
+            self.lbl_cadence.pack(anchor="w", pady=(0, 8))
 
         if total == 0:
             summary_text = ("No Finnhub API keys configured (Demo mode)"

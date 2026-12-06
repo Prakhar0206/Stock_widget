@@ -17,6 +17,9 @@ from models import PRIORITIES
 IST = ZoneInfo("Asia/Kolkata")
 MAX_CALLS_PER_MIN = 48          # 80% of the 60/min free-tier limit, PER API KEY
 SLOT_POLL_S = 15                # 15-second slot cadence during regular market hours with 4-key rotation
+ADAPTIVE_MIN_POLL_S = 3         # fastest Regular Hours (RH) adaptive REST cadence
+EXTENDED_MIN_POLL_S = 12        # matches YAHOO_EXT_TTL_S=12s in PH/AH so extended quotes never churn quota
+STATUS_RESERVE_CALLS_PER_MIN = 2  # reserve budget for 60s /stock/market-status & ad-hoc ticker checks
 _KEY_SPLIT = re.compile(r"[,;\s]+")           # keys never contain commas, semicolons or whitespace
 
 
@@ -51,6 +54,26 @@ def min_poll_seconds(symbols: int, num_keys: int = 1) -> int:
     return max(1, math.ceil(Decimal(symbols + 1) * 60 / max_calls_per_minute(num_keys)))
 
 
+def adaptive_poll_seconds(
+    symbols: int,
+    num_keys: int = 1,
+    *,
+    session: Optional[str] = None,
+    min_poll_s: int = ADAPTIVE_MIN_POLL_S,
+    extended_min_s: int = EXTENDED_MIN_POLL_S,
+) -> int:
+    """Dynamic safe poll interval (whole seconds) for active trading sessions.
+    Regular Hours uses `min_poll_s` (3s floor); PRE/AFTER uses `extended_min_s` (12s floor)
+    to align with Yahoo extended-hours caching without wasting Finnhub quota."""
+    n = max(1, int(symbols))
+    k = max(1, int(num_keys))
+    budget = max(1, max_calls_per_minute(k) - STATUS_RESERVE_CALLS_PER_MIN)
+    raw = math.ceil(Decimal(n) * 60 / Decimal(budget))
+    sess_key = str(session or "").upper()
+    floor_s = int(extended_min_s) if sess_key in ("PRE", "AFTER", "PH", "AH") else int(min_poll_s)
+    return max(1, floor_s, raw)
+
+
 @dataclass(frozen=True)
 class Config:
     poll_seconds: int = 60
@@ -65,6 +88,7 @@ class Config:
     quiet_hours_ist: Optional[tuple] = None      # (start, end) as datetime.time
     hotkeys_enabled: bool = True
     extended_hours: bool = True
+    adaptive_polling: bool = False
     look: dict = field(default_factory=dict)     # desktop-layer look settings
     api_keys: list = field(default_factory=list, repr=False)
     num_keys: int = 1
@@ -184,6 +208,7 @@ def parse_config(d: dict, num_env_keys: int = 0) -> Config:
         quiet_hours_ist=_parse_quiet(d.get("quiet_hours_ist")),
         hotkeys_enabled=_bool(d, "hotkeys_enabled", True),
         extended_hours=_bool(d, "extended_hours", True),
+        adaptive_polling=_bool(d, "adaptive_polling", True),
         look=dict(_obj(d, "look")),
         api_keys=api_keys,
         num_keys=num_keys,
@@ -220,6 +245,7 @@ def _recover_config(data: dict, num_env_keys: int = 0) -> Config:
         "quiet_hours_ist",
         "hotkeys_enabled",
         "extended_hours",
+        "adaptive_polling",
     ):
         if key not in data:
             continue
@@ -243,7 +269,8 @@ def _recover_config(data: dict, num_env_keys: int = 0) -> Config:
                 return parse_config(clean, num_env_keys=num_env_keys)
             except Exception:
                 default_poll = 15 if num_keys >= 4 else 60
-                return Config(poll_seconds=default_poll, num_keys=num_keys, api_keys=api_keys, look=look)
+                return Config(poll_seconds=default_poll, num_keys=num_keys, adaptive_polling=True,
+                              api_keys=api_keys, look=look)
 
 
 def load_config(path: Path, num_env_keys: int = 0):
@@ -252,18 +279,22 @@ def load_config(path: Path, num_env_keys: int = 0):
     num_keys = max(1, int(num_env_keys))
     default_poll = 15 if num_keys >= 4 else 60
     if not path.exists():
-        return Config(poll_seconds=default_poll, num_keys=num_keys), []
+        return Config(poll_seconds=default_poll, num_keys=num_keys, adaptive_polling=True), []
     try:
         data = json.loads(path.read_text(encoding="utf-8"), parse_float=Decimal)
     except Exception as exc:
-        return Config(poll_seconds=default_poll, num_keys=num_keys), [f"config.json is invalid ({exc}); using built-in defaults."]
+        return Config(poll_seconds=default_poll, num_keys=num_keys, adaptive_polling=True), [
+            f"config.json is invalid ({exc}); using built-in defaults."
+        ]
     try:
         return parse_config(data, num_env_keys=num_env_keys), []
     except Exception as exc:
         if isinstance(data, dict):
             recovered = _recover_config(data, num_env_keys=num_env_keys)
             return recovered, [f"config.json is invalid ({exc}); using built-in defaults for invalid fields."]
-        return Config(poll_seconds=default_poll, num_keys=num_keys), [f"config.json is invalid ({exc}); using built-in defaults."]
+        return Config(poll_seconds=default_poll, num_keys=num_keys, adaptive_polling=True), [
+            f"config.json is invalid ({exc}); using built-in defaults."
+        ]
 
 
 def in_quiet_hours(cfg: Config, now_utc: datetime) -> bool:

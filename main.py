@@ -169,7 +169,7 @@ def build_runtime(args, environ=os.environ) -> Runtime:
             atomic_write_json(folder / "watchlist.json", DEMO_WATCHLIST)
         provider = DemoProvider()
         provider.key_source = "demo"
-        return Runtime(replace(cfg, poll_seconds=DEMO_POLL_S, num_keys=4), folder, provider, True, Session.REGULAR,
+        return Runtime(replace(cfg, poll_seconds=DEMO_POLL_S, num_keys=4, adaptive_polling=False), folder, provider, True, Session.REGULAR,
                        [DEMO_BANNER] + warnings, mutex_name, True, num_keys=4)
     keys = env_keys or list(cfg.api_keys)                    # env wins; config.json "api_keys" is the fallback
     redact_keys = list(dict.fromkeys(env_keys + list(cfg.api_keys)))

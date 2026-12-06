@@ -257,3 +257,100 @@ def test_l2_request_now_during_poll_not_lost_before_wait():
         sc.stop()
         sc.join(timeout=2.0)
         assert orig_poll is not None
+
+
+def test_adaptive_scheduler_rh_extended_key_degradation_and_status_throttle():
+    from dataclasses import replace
+    from datetime import timedelta
+    from market_clock import ET
+
+    epoch = [1000.0]
+    clock_m = [100.0]
+    t_now = [datetime(2026, 10, 14, 15, 0, tzinfo=timezone.utc)]  # 11:00 ET (REGULAR)
+    status_calls = []
+
+    class _Sess(FakeSession):
+        def get(self, url, params=None, timeout=None):
+            if url.endswith("/stock/market-status"):
+                status_calls.append(t_now[0])
+                return Resp(200, {"exchange": "US", "holiday": None, "isOpen": True, "session": "regular", "t": 1})
+            return Resp(200, QUOTE)
+
+    p = FinnhubProvider(
+        ["k1", "k2", "k3", "k4"],
+        session=_Sess([]),
+        now_fn=lambda: t_now[0],
+        sleep_fn=lambda _s: None,
+        clock_fn=lambda: clock_m[0],
+    )
+    orig_fetch = p.fetch_quotes
+
+    def timed_fetch(syms):
+        res = orig_fetch(syms)
+        epoch[0] += 1.5
+        return res
+
+    p.fetch_quotes = timed_fetch
+
+    syms = [f"S{i}" for i in range(11)]
+    q = queue.Queue()
+    cfg = replace(Config(), poll_seconds=15, num_keys=4, adaptive_polling=True)
+    sc = Scheduler(p, lambda: syms, q, cfg, now_fn=lambda: t_now[0],
+                   jitter_fn=lambda: 0.0, epoch_fn=lambda: epoch[0])
+
+    # Poll #1 in REGULAR (11 stocks, 4 keys -> 4s target - 1.5s fetch = 2.5s); status fetched once
+    d1 = sc.poll_once()
+    assert d1 == 2.5 and sc.current_poll_seconds == 4
+    assert len(status_calls) == 1
+    drain(q)
+
+    # Poll #2 at +4s: /stock/market-status is throttled (skipped)
+    t_now[0] += timedelta(seconds=4)
+    d2 = sc.poll_once()
+    assert d2 == 2.5 and len(status_calls) == 1
+    drain(q)
+
+    # Poll #3 at +61s: /stock/market-status runs again after 60s
+    t_now[0] += timedelta(seconds=57)
+    sc.poll_once()
+    assert len(status_calls) == 2
+    drain(q)
+
+    # Degrade 1 key -> usable=3 -> target widens dynamically from 4s to 5s (5.0 - 1.5 = 3.5s)
+    p.quarantined_until["k1"] = clock_m[0] + 60.0
+    d_deg = sc.poll_once()
+    assert sc.current_poll_seconds == 5 and d_deg == 3.5
+    drain(q)
+
+    # Key recovers -> snaps back to 4s
+    p.quarantined_until.clear()
+    d_rec = sc.poll_once()
+    assert sc.current_poll_seconds == 4 and d_rec == 2.5
+    drain(q)
+
+    # PRE and AFTER sessions enforce Yahoo 12s cache floor
+    t_pre = datetime(2026, 10, 14, 8, 30, tzinfo=ET).astimezone(timezone.utc)
+    t_aft = datetime(2026, 10, 14, 17, 0, tzinfo=ET).astimezone(timezone.utc)
+    t_now[0] = t_pre
+    d_pre = sc.poll_once()
+    assert sc.current_poll_seconds == 12 and d_pre == 10.5
+    drain(q)
+    t_now[0] = t_aft
+    d_aft = sc.poll_once()
+    assert sc.current_poll_seconds == 12 and d_aft == 10.5
+    drain(q)
+
+    # Shrinking to 3 symbols in RH respects 3s floor (3.0 - 1.5 = 1.5s)
+    t_now[0] = datetime(2026, 10, 14, 15, 5, tzinfo=timezone.utc)
+    syms[:] = ["AAPL", "MSFT", "NVDA"]
+    d_floor = sc.poll_once()
+    assert sc.current_poll_seconds == 3 and d_floor == 1.5
+    drain(q)
+
+    # NetworkFailure in adaptive mode backs off 2 -> 4 -> 8 -> 15 instead of hammering every 3s
+    def fail_fetch(_syms):
+        raise NetworkFailure("offline")
+
+    p.fetch_quotes = fail_fetch
+    net_delays = [sc.poll_once() for _ in range(4)]
+    assert net_delays == [2.0, 4.0, 8.0, 15.0]

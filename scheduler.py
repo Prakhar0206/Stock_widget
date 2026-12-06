@@ -10,13 +10,14 @@ import time
 from datetime import datetime
 from typing import Callable, Optional
 
-from config import BudgetError, Config, check_budget, min_poll_seconds
+from config import BudgetError, Config, adaptive_poll_seconds, check_budget, min_poll_seconds
 from data_checks import Backoff
 from market_clock import MarketCalendar, is_active_session, resolve_session, utcnow
 from providers.base import MalformedResponse, NetworkFailure, ProviderError, QuoteProvider, RateLimited
 
 log = logging.getLogger("saw.scheduler")
 CLOSED_POLL_S = 900            # outside the regular session: every 15 minutes, display only
+STATUS_POLL_S = 60.0           # throttle /stock/market-status calls when polling faster than 15s
 
 
 def next_delay(regular: bool, now_epoch: float, poll_seconds: int, jitter: float,
@@ -52,6 +53,23 @@ class Scheduler(threading.Thread):
         self._wake = threading.Event()
         self._stop_evt = threading.Event()   # NOT `_stop`: that name is Thread's own internal method
         self.provider_session = None            # set by the controller when the provider says otherwise
+        self._last_status_at: Optional[datetime] = None
+        self._last_session: Optional[Session] = None
+        self.current_poll_seconds: int = int(cfg.poll_seconds)
+
+    def effective_poll_seconds(self, symbol_count: int, session: Session) -> int:
+        """Target poll interval in seconds for the current session and usable key count."""
+        extended = getattr(self.cfg, "extended_hours", True)
+        if not is_active_session(session, extended):
+            return CLOSED_POLL_S
+        if not getattr(self.cfg, "adaptive_polling", False):
+            return int(self.cfg.poll_seconds)
+        usable_fn = getattr(self.provider, "usable_key_count", None)
+        if callable(usable_fn):
+            keys = max(1, int(usable_fn()))
+        else:
+            keys = max(1, int(getattr(self.provider, "key_count", 1) or 1))
+        return adaptive_poll_seconds(symbol_count, keys, session=session.name)
 
     def request_now(self):
         """Wake, unlock, stock added: poll immediately."""
@@ -104,6 +122,7 @@ class Scheduler(threading.Thread):
             self.out.put(("ticks", partial, now))
 
     def poll_once(self) -> float:
+        cycle_start = self.epoch_fn()
         now = self.now_fn()
         session = self.provider_session or resolve_session(
             self.calendar,
@@ -112,6 +131,7 @@ class Scheduler(threading.Thread):
         )
         extended = getattr(self.cfg, "extended_hours", True)
         active = is_active_session(session, extended)
+        adaptive = bool(getattr(self.cfg, "adaptive_polling", False))
 
         def _calc_nominal() -> float:
             cur_now = self.now_fn()
@@ -130,14 +150,25 @@ class Scheduler(threading.Thread):
 
         symbols = list(self.get_symbols())
         if not symbols:
+            self.current_poll_seconds = int(self.cfg.poll_seconds)
             return _calc_nominal()
         num_keys = max(1, getattr(self.provider, "key_count", 1) or 1)
-        interval = self.cfg.poll_seconds if active else CLOSED_POLL_S
-        try:
-            check_budget(len(symbols), interval, num_keys=num_keys)
-        except BudgetError as exc:
-            self.out.put(("error", "budget", str(exc), now))
-            return _calc_nominal()
+        interval = self.effective_poll_seconds(len(symbols), session)
+        self.current_poll_seconds = interval
+        if not adaptive:
+            try:
+                check_budget(len(symbols), interval, num_keys=num_keys)
+            except BudgetError as exc:
+                self.out.put(("error", "budget", str(exc), now))
+                return _calc_nominal()
+
+        def _adaptive_wait() -> float:
+            target_s = self.effective_poll_seconds(len(symbols), session)
+            self.current_poll_seconds = target_s
+            elapsed = max(0.0, float(self.epoch_fn()) - float(cycle_start))
+            raw_jitter = max(0.0, float(self.jitter_fn()))
+            capped_jitter = min(raw_jitter, max(0.0, target_s * 0.1)) if target_s < 15 else raw_jitter
+            return max(0.5, float(target_s) - elapsed) + capped_jitter
 
         def _widened_delay() -> float:
             d = _calc_nominal()
@@ -149,6 +180,11 @@ class Scheduler(threading.Thread):
                 except BudgetError:
                     d = max(d, float(min_poll_seconds(len(symbols), usable)))
             return d
+
+        def _next_delay_after_attempt() -> float:
+            if adaptive and active:
+                return _adaptive_wait()
+            return _widened_delay()
 
         try:
             setattr(self.provider, "current_session", session.value)
@@ -165,35 +201,48 @@ class Scheduler(threading.Thread):
             # Multi-key slot rotation pauses until the next slot when all keys fail;
             # single-key retains exponential backoff compatibility.
             if num_keys > 1:
-                return _widened_delay()
+                return _next_delay_after_attempt()
             delay = float(self.backoff.next_delay())
             return min(_calc_nominal(), delay) if not active else delay
         except NetworkFailure as exc:
             self._emit_partial(exc, self.now_fn())
-            d = min(self.backoff.next_delay(), _calc_nominal())
+            cap = max(15.0, float(self.effective_poll_seconds(len(symbols), session))) if (adaptive and active) else _calc_nominal()
+            d = min(float(self.backoff.next_delay()), cap)
             self.out.put(("error", "network", str(exc), now))
             return d
         except MalformedResponse as exc:
             self._emit_invalid_keys(now)
             self.out.put(("error", "malformed", str(exc), now))
-            return _widened_delay()
+            return _next_delay_after_attempt()
         except ProviderError as exc:
             self._emit_invalid_keys(now)
             self._emit_partial(exc, self.now_fn())
             self.out.put(("error", "auth", str(exc), now))
             if num_keys > 1:
-                return _widened_delay()
+                return _next_delay_after_attempt()
             return max(_calc_nominal(), 300.0)          # do not hammer with a rejected key
         except Exception as exc:                # never let the worker die
             log.exception("unexpected poll failure")
             self.out.put(("error", "malformed", type(exc).__name__, now))
-            return _calc_nominal()
+            return _next_delay_after_attempt() if (adaptive and active) else _calc_nominal()
         if self.provider_session is None:
-            try:                                    # market status rides along with polls
-                st = self.provider.fetch_market_status()
-                if st is not None:
-                    self.out.put(("status", st, self.now_fn()))
-            except Exception as exc:
-                log.info("market status unavailable: %s", type(exc).__name__)
+            if not adaptive or interval >= 15:
+                need_status = True
+            else:
+                session_changed = (self._last_session is not None and self._last_session != session)
+                need_status = (
+                    self._last_status_at is None
+                    or session_changed
+                    or abs((ticks_now - self._last_status_at).total_seconds()) >= STATUS_POLL_S
+                )
+            if need_status:
+                try:                                    # market status rides along with polls
+                    st = self.provider.fetch_market_status()
+                    if st is not None:
+                        self._last_status_at = ticks_now
+                        self.out.put(("status", st, ticks_now))
+                except Exception as exc:
+                    log.info("market status unavailable: %s", type(exc).__name__)
+        self._last_session = session
         self.out.put(("ticks", ticks, ticks_now))
-        return _widened_delay()
+        return _next_delay_after_attempt()

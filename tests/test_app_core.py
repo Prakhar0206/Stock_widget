@@ -879,3 +879,39 @@ def test_widget_position_persistence_and_reset(tmp_path):
     assert "widget_position" not in Store(tmp_path).load_state()
     c3 = AppController(cfg, Store(tmp_path), MockProvider({}), Rec(), now_fn=lambda: T0)
     assert c3.get_widget_position() is None
+
+
+def test_throttled_state_saves_flush_on_alerts_interval_and_shutdown(tmp_path, monkeypatch):
+    st = Store(tmp_path)
+    write(st.watchlist_path, EXAMPLE)
+    save_calls = []
+    orig_save = st.save_state
+    monkeypatch.setattr(st, "save_state", lambda state: (save_calls.append(len(save_calls) + 1), orig_save(state))[1])
+
+    c = AppController(Config(), st, MockProvider({}), Rec(st), now_fn=lambda: T0)
+
+    # First tick at T0 saves initial session/state
+    feed(c, T0, AAPL=("200.00", "198.00"))
+    assert len(save_calls) == 1 and c._state_dirty is False
+
+    # 5 routine price ticks within 30s (no alert) -> 0 SSD writes
+    for sec, px in ((4, "200.50"), (8, "201.00"), (12, "201.25"), (16, "201.50"), (20, "201.75")):
+        feed(c, T0 + timedelta(seconds=sec), AAPL=(px, "198.00"))
+    assert len(save_calls) == 1 and c._state_dirty is True
+
+    # Alert trigger at +24s writes state.json immediately
+    feed(c, T0 + timedelta(seconds=24), AAPL=("212.00", "198.00"))
+    assert len(save_calls) == 2 and c._state_dirty is False
+
+    # Routine tick at +28s is skipped, then +60s (>= 30s elapsed) flushes periodically
+    feed(c, T0 + timedelta(seconds=28), AAPL=("212.50", "198.00"))
+    assert len(save_calls) == 2 and c._state_dirty is True
+    feed(c, T0 + timedelta(seconds=60), AAPL=("213.00", "198.00"))
+    assert len(save_calls) == 3 and c._state_dirty is False
+
+    # Routine tick at +64s is buffered in memory, then mark_shutdown flushes it unconditionally
+    feed(c, T0 + timedelta(seconds=64), AAPL=("213.75", "198.00"))
+    assert len(save_calls) == 3 and c._state_dirty is True
+    c.mark_shutdown(T0 + timedelta(seconds=65))
+    assert len(save_calls) == 4 and c._state_dirty is False
+    assert Store(tmp_path).load_state()["last_regular"]["AAPL"]["price"] == "213.75"
