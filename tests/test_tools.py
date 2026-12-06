@@ -61,6 +61,7 @@ def test_startup_shortcut_create_passes_timeout_and_capture_output(tmp_path, mon
         calls.append((cmd, kwargs))
         return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
+    monkeypatch.setattr(sc.sys, "platform", "win32")
     monkeypatch.setattr(sc.subprocess, "run", fake_run)
     lnk = sc.create()
     assert lnk == sc.shortcut_path()
@@ -69,6 +70,7 @@ def test_startup_shortcut_create_passes_timeout_and_capture_output(tmp_path, mon
     assert kwargs["check"] is True
     assert kwargs["timeout"] == 30
     assert kwargs["capture_output"] is True
+    assert kwargs["creationflags"] == getattr(sc.subprocess, "CREATE_NO_WINDOW", 0x08000000)
 
 
 def test_launch_shortcut_and_ensure_defaults(tmp_path, monkeypatch):

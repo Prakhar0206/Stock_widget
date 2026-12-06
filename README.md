@@ -2,7 +2,7 @@
 
 [![Platform](https://img.shields.io/badge/Platform-Windows%2010%20%7C%2011-0078D6?logo=windows&logoColor=white)](https://microsoft.com/windows)
 [![Python](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)](https://python.org)
-[![Tests](https://img.shields.io/badge/Tests-372%20Passed-brightgreen?logo=pytest&logoColor=white)](https://pytest.org)
+[![Tests](https://img.shields.io/badge/Tests-375%20Passed-brightgreen?logo=pytest&logoColor=white)](https://pytest.org)
 [![License](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Zero Cloud](https://img.shields.io/badge/Privacy-100%25%20Local%20%26%20Redacted-success)](README.md#privacy--security)
 
@@ -74,6 +74,7 @@ An ultra-responsive, privacy-focused desktop Heads-Up Display (HUD) and alert en
 
 ### 🖥️ Native Windows Desktop & Status Integration
 * **Wallpaper Layer Pinning & `Win+D` Immunity**: Lives on the Windows desktop layer (`WorkerW`/`Progman`) beneath active windows, scales across high-DPI & multi-monitor setups, and supports optional hover tooltips (`click_through: false` by default).
+* **Drag-to-Position (`✥ Move`) & `Reset position`**: Click **`✥ Move`** in Edit Mode to preview and drag the compact HUD anywhere across any monitor (clamped to taskbar work areas, persisted in `state.json`, and locked again when done), or hit **`Reset position`** (in Edit Mode or the floating Move bar) to snap back to default top-right.
 * **Dynamic Status Strip**: Session icons (`🌅` Pre-Market, `☀️` Regular Open, `🌇` After-Hours, `🌙` Closed), live IST/ET clocks, 35 ms/frame (~28.6 FPS) expanding sonar pulse heartbeat, rich hover tooltips, and specific problem badges (`🚫📶` offline, `⏳` rate-limited keys, `🔑❌` rejected keys, `☁️❌` upstream 5xx/timeout).
 
 ### 🔒 Privacy & Security

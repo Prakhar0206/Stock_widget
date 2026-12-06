@@ -857,3 +857,25 @@ def test_bootstrap_windows_shortcuts_skips_demo_and_datadir_and_runs_once(tmp_pa
     # Does not run again once bootstrapped
     main._bootstrap_windows_shortcuts(c, SimpleNamespace(demo=False), SimpleNamespace(data_dir=None))
     assert calls == [1]
+
+
+def test_widget_position_persistence_and_reset(tmp_path):
+    from models import Watchlist
+
+    st = Store(tmp_path)
+    cfg = Config()
+    st.save_watchlist(Watchlist(symbols=[]), cfg)
+    c1 = AppController(cfg, st, MockProvider({}), Rec(), now_fn=lambda: T0)
+    assert c1.get_widget_position() is None
+
+    assert c1.set_widget_position(-1200, 140) == (-1200, 140)
+    assert st.load_state()["widget_position"] == {"pos_x": -1200, "pos_y": 140}
+
+    c2 = AppController(cfg, Store(tmp_path), MockProvider({}), Rec(), now_fn=lambda: T0)
+    assert c2.get_widget_position() == (-1200, 140)
+
+    c2.reset_widget_position()
+    assert c2.get_widget_position() is None
+    assert "widget_position" not in Store(tmp_path).load_state()
+    c3 = AppController(cfg, Store(tmp_path), MockProvider({}), Rec(), now_fn=lambda: T0)
+    assert c3.get_widget_position() is None

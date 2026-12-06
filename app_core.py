@@ -1177,6 +1177,29 @@ class AppController:
         st.pop("pinned", None)
         self._save_state()
 
+    def get_widget_position(self) -> Optional[tuple[int, int]]:
+        raw = self.engine.state.get("widget_position")
+        if not isinstance(raw, dict):
+            return None
+        px, py = raw.get("pos_x"), raw.get("pos_y")
+        if px is None or py is None or isinstance(px, bool) or isinstance(py, bool):
+            return None
+        try:
+            return int(px), int(py)
+        except (TypeError, ValueError):
+            return None
+
+    def set_widget_position(self, pos_x: int, pos_y: int) -> tuple[int, int]:
+        px, py = int(pos_x), int(pos_y)
+        self.engine.state["widget_position"] = {"pos_x": px, "pos_y": py}
+        self._save_state()
+        return px, py
+
+    def reset_widget_position(self) -> None:
+        if "widget_position" in self.engine.state:
+            self.engine.state.pop("widget_position", None)
+            self._save_state()
+
     def add_quote_listener(self, fn: Callable) -> None:
         if fn not in self._quote_listeners:
             self._quote_listeners.append(fn)

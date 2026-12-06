@@ -106,6 +106,10 @@ class EditPanel(tk.Frame):
         bottom.pack(side="bottom", fill="x", padx=10, pady=(0, 8))
         self.btn_settings = button(bottom, "⚙ Settings", self._open_settings)
         self.btn_settings.pack(side="left")
+        self.btn_move = button(bottom, "✥ Move", view.enter_move_mode)
+        self.btn_move.pack(side="left", padx=(6, 0))
+        self.btn_reset_pos = button(bottom, "Reset position", view.reset_position)
+        self.btn_reset_pos.pack(side="left", padx=(6, 0))
         self._restart_tip_win: tk.Toplevel | None = None
         self._restart_tip_lbl: tk.Label | None = None
         self.btn_restart = button(bottom, "↻", view._on_restart_click)
@@ -368,6 +372,15 @@ class WidgetView:
         self.root, self.ctrl, self.layer, self.now_fn, self.request_quit = root, ctrl, layer, now_fn, request_quit
         self.request_restart = request_restart or (lambda: None)
         self.look = merged_look(look)
+        get_pos = getattr(self.ctrl, "get_widget_position", None)
+        saved_pos = get_pos() if callable(get_pos) else None
+        if saved_pos is not None:
+            px, py = int(saved_pos[0]), int(saved_pos[1])
+            self.look["pos_x"], self.look["pos_y"] = px, py
+            layer_look = getattr(self.layer, "look", None)
+            if isinstance(layer_look, dict):
+                layer_look["pos_x"] = px
+                layer_look["pos_y"] = py
         lk = self.look
         self.transparent = lk["background_mode"] == "transparent"
         self.bg = TRANSPARENT_KEY if self.transparent else lk["panel_color"]
@@ -419,6 +432,12 @@ class WidgetView:
         self.mini: MiniTrackerWindow | None = None
         self.inbox_dlg: AlertInboxDialog | None = None
         self.hidden: bool = False
+        self.moving: bool = False
+        self._move_bar: tk.Toplevel | None = None
+        self._dragging: bool = False
+        self._drag_origin: tuple[int, int] | None = None
+        self._drag_pos: tuple[int, int] | None = None
+        self._pending_move_refresh: bool = False
         self._bind_static_tags()
         try:
             self.layer.on_peek_change = self._on_peek_change
@@ -440,6 +459,7 @@ class WidgetView:
         root.bind_all("<Button>", self._touch, add="+")
         root.bind_all("<Key>", self._touch, add="+")
         root.bind_all("<Escape>", self._escape, add="+")
+        root.bind_all("<Return>", self._return_key, add="+")
 
     def _root_exists(self) -> bool:
         try:
@@ -519,6 +539,13 @@ class WidgetView:
             except tk.TclError:
                 pass
         self._flash_jobs.clear()
+        if self._move_bar is not None:
+            try:
+                if self._move_bar.winfo_exists():
+                    self._move_bar.destroy()
+            except tk.TclError:
+                pass
+            self._move_bar = None
         if self._tip_win is not None:
             try:
                 if self._tip_win.winfo_exists():
@@ -615,6 +642,7 @@ class WidgetView:
             unacked_n,
             mini_open,
             self.transparent,
+            self.moving,
         )
 
     def _sync_tooltips(self, strip, hv, unacked_n: int, mini_open: bool) -> None:
@@ -650,6 +678,9 @@ class WidgetView:
 
     def refresh(self, force: bool = False):
         if self._cleaned_up or not self._root_exists():
+            return
+        if self._dragging:
+            self._pending_move_refresh = True
             return
         if self.hidden and not self.peeking:
             return
@@ -699,7 +730,7 @@ class WidgetView:
 
         c.tag_bind("status_inbox_badge", "<Enter>", self._on_inbox_enter)
         c.tag_bind("status_inbox_badge", "<Leave>", self._on_inbox_leave)
-        c.tag_bind("status_inbox_badge", "<ButtonPress-1>", lambda _e: "break")
+        c.tag_bind("status_inbox_badge", "<ButtonPress-1>", self._on_inbox_press)
         c.tag_bind("status_inbox_badge", "<ButtonRelease-1>", self._on_inbox_release)
         self._bound_tooltip_tags.add("status_inbox_badge")
 
@@ -710,9 +741,13 @@ class WidgetView:
 
         c.tag_bind("status_settings_gear", "<Enter>", self._on_gear_enter)
         c.tag_bind("status_settings_gear", "<Leave>", self._on_gear_leave)
-        c.tag_bind("status_settings_gear", "<ButtonPress-1>", lambda _e: "break")
+        c.tag_bind("status_settings_gear", "<ButtonPress-1>", self._on_gear_press)
         c.tag_bind("status_settings_gear", "<ButtonRelease-1>", self._on_gear_release)
         self._bound_tooltip_tags.add("status_settings_gear")
+
+        c.bind("<ButtonPress-1>", self._on_move_drag_start, add="+")
+        c.bind("<B1-Motion>", self._on_move_drag_move, add="+")
+        c.bind("<ButtonRelease-1>", self._on_move_drag_end, add="+")
 
     def _bind_tooltip(self, tag: str, text: str) -> None:
         if not text:
@@ -769,6 +804,8 @@ class WidgetView:
 
     def show_tooltip(self, tag: str, event=None) -> str:
         """Display a crisp single-line tooltip for `tag`. Returns the tooltip text."""
+        if self.moving:
+            return ""
         text = self.tooltips.get(tag, "")
         if not text:
             return ""
@@ -813,6 +850,13 @@ class WidgetView:
         if tag is not None and self._active_tooltip_tag not in (None, tag):
             return
         self._active_tooltip_tag = None
+        if self._move_bar is not None:
+            try:
+                if self._move_bar.winfo_exists():
+                    self._move_bar.destroy()
+            except tk.TclError:
+                pass
+            self._move_bar = None
         if self._tip_win is not None:
             try:
                 self._tip_win.withdraw()
@@ -1194,6 +1238,13 @@ class WidgetView:
         self._clock_slot_w = f.measure(clock_str)
         if new_fetch:
             self._trigger_heartbeat_pulse()
+        if self.moving:
+            c.create_rectangle(
+                1, 1, max(2, total_w - 2), max(2, total_h - 2),
+                outline=ACCENT, width=2, tags=("move_mode_outline",),
+            )
+            if self._move_bar is not None:
+                self._position_move_bar()
         return total_w, total_h
 
     # ---- Inbox badge, Mini Tracker switch & Settings gear ----------------------------------------
@@ -1270,6 +1321,8 @@ class WidgetView:
                 self.panel.editor._open_alert(alert)
 
     def _on_inbox_enter(self, e) -> None:
+        if self.moving:
+            return
         self.show_tooltip("status_inbox_badge", e)
         c = self.canvas
         items = self._inbox_items
@@ -1283,6 +1336,8 @@ class WidgetView:
             pass
 
     def _on_inbox_leave(self, _e) -> None:
+        if self.moving:
+            return
         self.hide_tooltip("status_inbox_badge")
         c = self.canvas
         items = self._inbox_items
@@ -1295,7 +1350,14 @@ class WidgetView:
         except tk.TclError:
             pass
 
+    def _on_inbox_press(self, _e):
+        if self.moving:
+            return None
+        return "break"
+
     def _on_inbox_release(self, e) -> None:
+        if self.moving:
+            return
         bbox = self.canvas.bbox("status_inbox_badge")
         if bbox and bbox[0] <= e.x <= bbox[2] and bbox[1] <= e.y <= bbox[3]:
             self.hide_tooltip()
@@ -1337,6 +1399,8 @@ class WidgetView:
         return self.mini is not None
 
     def _on_mini_enter(self, e) -> None:
+        if self.moving:
+            return
         self.show_tooltip("status_mini_tracker", e)
         try:
             self.canvas.config(cursor="hand2")
@@ -1344,6 +1408,8 @@ class WidgetView:
             pass
 
     def _on_mini_leave(self, _e) -> None:
+        if self.moving:
+            return
         self.hide_tooltip("status_mini_tracker")
         try:
             self.canvas.config(cursor="")
@@ -1374,10 +1440,14 @@ class WidgetView:
         self._bind_tooltip(tag, "Disable Mini Tracker" if on else "Enable Mini Tracker")
 
     def on_mini_toggle_click(self, event=None) -> None:
+        if self.moving:
+            return
         self.hide_tooltip()
         self.toggle_mini()
 
     def _on_gear_enter(self, e) -> None:
+        if self.moving:
+            return
         self.show_tooltip("status_settings_gear", e)
         c = self.canvas
         items = self._gear_items
@@ -1391,6 +1461,8 @@ class WidgetView:
             pass
 
     def _on_gear_leave(self, _e) -> None:
+        if self.moving:
+            return
         self.hide_tooltip("status_settings_gear")
         c = self.canvas
         items = self._gear_items
@@ -1403,7 +1475,14 @@ class WidgetView:
         except tk.TclError:
             pass
 
+    def _on_gear_press(self, _e):
+        if self.moving:
+            return None
+        return "break"
+
     def _on_gear_release(self, e) -> None:
+        if self.moving:
+            return
         bbox = self.canvas.bbox("status_settings_gear")
         if bbox and bbox[0] <= e.x <= bbox[2] and bbox[1] <= e.y <= bbox[3]:
             self.on_settings_gear_click()
@@ -1445,11 +1524,16 @@ class WidgetView:
                     self._clock_job = self.root.after(int((15 - now % 15) * 1000) + 50, tick)
         tick()
 
-    # ---- edit mode ---------------------------------------------------------------------------------
+    # ---- edit mode & move mode ---------------------------------------------------------------------
     def toggle_edit(self):
+        if self.moving:
+            self.exit_move_mode()
+            return
         (self.exit_edit if self.editing else self.enter_edit)()
 
     def enter_edit(self):
+        if self.moving:
+            self.exit_move_mode()
         if self.editing:
             return
         if self.hidden:
@@ -1489,26 +1573,259 @@ class WidgetView:
             return
         self.request_restart()
 
+    def _destroy_edit_panel(self) -> None:
+        for w in list(self.root.winfo_children()):
+            if isinstance(w, _EDIT_DIALOG_TYPES):
+                w.destroy()
+        if self.panel is not None:
+            self.panel.destroy()
+            self.panel = None
+        if self._idle_job is not None:
+            self.root.after_cancel(self._idle_job)
+            self._idle_job = None
+
     def exit_edit(self, *, hide_after: bool = False, force: bool = False) -> bool:
         if not self.editing:
             return True
         if not force and not self._confirm_discard_unsaved():
             self._touch()
             return False
-        for w in list(self.root.winfo_children()):
-            if isinstance(w, _EDIT_DIALOG_TYPES):
-                w.destroy()
-        self.panel.destroy()
-        self.panel = None
-        if self._idle_job is not None:
-            self.root.after_cancel(self._idle_job)
-            self._idle_job = None
+        self._destroy_edit_panel()
         self.root.configure(bg=self.bg)
         self.canvas.pack()
         if not hide_after:
             self.layer.set_interactive(False)          # back on the desktop layer
             self.render()
         return True
+
+    def enter_move_mode(self) -> bool:
+        """Temporarily show the compact HUD with an interactive drag frame and Reset/Done bar."""
+        if self.moving:
+            return True
+        if self.editing and not self._confirm_discard_unsaved():
+            self._touch()
+            return False
+        if self.hidden:
+            self.set_hidden(False)
+        self.hide_tooltip()
+        was_editing = self.editing
+        if was_editing:
+            self._destroy_edit_panel()
+        else:
+            self.layer.set_interactive(True)
+        self.moving = True
+        self._dragging = False
+        self._drag_origin = None
+        self._drag_pos = None
+        self._pending_move_refresh = False
+        move_bg = BG if self.transparent else self.bg
+        self.root.configure(bg=move_bg)
+        if self.transparent:
+            self.canvas.config(bg=move_bg, highlightthickness=0, cursor="fleur")
+        else:
+            self.canvas.config(bg=move_bg, highlightthickness=1,
+                               highlightbackground=ACCENT, highlightcolor=ACCENT, cursor="fleur")
+        self.canvas.pack()
+        self.render()
+        self._build_move_bar()
+        self._position_move_bar()
+        self._touch()
+        self._schedule_idle()
+        return True
+
+    def _build_move_bar(self) -> None:
+        if self._move_bar is not None:
+            try:
+                if self._move_bar.winfo_exists():
+                    self._move_bar.destroy()
+            except tk.TclError:
+                pass
+            self._move_bar = None
+        bar = tk.Toplevel(self.root, bg=BG2, highlightthickness=1,
+                          highlightbackground=ACCENT, highlightcolor=ACCENT)
+        bar.overrideredirect(True)
+        for attr, val in (("-topmost", True), ("-alpha", 0.96)):
+            try:
+                bar.attributes(attr, val)
+            except tk.TclError:
+                pass
+        bar.protocol("WM_DELETE_WINDOW", self.exit_move_mode)
+        bar.bind("<Escape>", lambda _e: self.exit_move_mode())
+        bar.bind("<Return>", lambda _e: self.exit_move_mode())
+        lbl = tk.Label(
+            bar, text="✥ Drag widget to move", bg=BG2, fg=FG,
+            font=("Segoe UI", 9, "bold"), cursor="fleur", padx=8, pady=4,
+        )
+        lbl.pack(side="left")
+        btn_done = button(bar, "✓ Done", self.exit_move_mode, bg=ACCENT)
+        btn_done.pack(side="right", padx=(4, 6), pady=3)
+        btn_reset = button(bar, "↺ Reset", self.reset_position, bg=BTN)
+        btn_reset.pack(side="right", padx=(6, 0), pady=3)
+        bar.btn_reset = btn_reset
+        bar.btn_done = btn_done
+        for w in (bar, lbl):
+            w.bind("<ButtonPress-1>", self._on_move_drag_start, add="+")
+            w.bind("<B1-Motion>", self._on_move_drag_move, add="+")
+            w.bind("<ButtonRelease-1>", self._on_move_drag_end, add="+")
+        self._move_bar = bar
+
+    def _position_move_bar(self, wx: int | None = None, wy: int | None = None) -> None:
+        bar = self._move_bar
+        if bar is None:
+            return
+        try:
+            if not bar.winfo_exists():
+                return
+            self.root.update_idletasks()
+            bar.update_idletasks()
+            if wx is None:
+                wx = int(self.root.winfo_x())
+            if wy is None:
+                wy = int(self.root.winfo_y())
+            ww = max(1, int(self.root.winfo_width() or self.canvas.winfo_reqwidth() or 1))
+            wh = max(1, int(self.root.winfo_height() or self.canvas.winfo_reqheight() or 1))
+            bw = max(1, int(bar.winfo_reqwidth()))
+            bh = max(1, int(bar.winfo_reqheight()))
+            wl, wt, wr, wb = self._tooltip_work_area(wx + ww // 2, wy + wh // 2)
+            bx = max(wl, min(wx + (ww - bw) // 2, wr - bw))
+            gap = 6
+            if wy - bh - gap >= wt:
+                by = wy - bh - gap
+            elif wy + wh + gap + bh <= wb:
+                by = wy + wh + gap
+            else:
+                by = max(wt, min(wy, wb - bh))
+            bar.geometry(f"+{bx}+{by}")
+            bar.lift()
+        except tk.TclError:
+            pass
+
+    def _apply_live_move(self, x: int, y: int) -> None:
+        move_fn = getattr(self.layer, "move_to", None)
+        if callable(move_fn):
+            move_fn(int(x), int(y))
+        else:
+            try:
+                self.root.geometry(f"+{int(x)}+{int(y)}")
+            except tk.TclError:
+                pass
+
+    def _commit_widget_position(self, x: int, y: int) -> tuple[int, int]:
+        set_layer_pos = getattr(self.layer, "set_position", None)
+        if callable(set_layer_pos):
+            cx, cy = set_layer_pos(int(x), int(y))
+        else:
+            ww = max(1, int(self.root.winfo_width() or self.canvas.winfo_reqwidth() or 1))
+            wh = max(1, int(self.root.winfo_height() or self.canvas.winfo_reqheight() or 1))
+            wl, wt, wr, wb = self._tooltip_work_area(int(x) + ww // 2, int(y) + wh // 2)
+            cx = max(wl, min(int(x), wr - ww))
+            cy = max(wt, min(int(y), wb - wh))
+            layer_look = getattr(self.layer, "look", None)
+            if isinstance(layer_look, dict):
+                layer_look["pos_x"], layer_look["pos_y"] = cx, cy
+            try:
+                self.root.geometry(f"+{cx}+{cy}")
+            except tk.TclError:
+                pass
+        self.look["pos_x"], self.look["pos_y"] = int(cx), int(cy)
+        set_ctrl_pos = getattr(self.ctrl, "set_widget_position", None)
+        if callable(set_ctrl_pos):
+            set_ctrl_pos(int(cx), int(cy))
+        return int(cx), int(cy)
+
+    def _on_move_drag_start(self, e):
+        if not self.moving:
+            return None
+        try:
+            rx = int(self.root.winfo_x())
+            ry = int(self.root.winfo_y())
+        except tk.TclError:
+            return None
+        self._dragging = True
+        self._drag_origin = (int(e.x_root) - rx, int(e.y_root) - ry)
+        self._drag_pos = None
+        self._touch()
+        return "break"
+
+    def _on_move_drag_move(self, e):
+        if not self.moving or not self._dragging or self._drag_origin is None:
+            return None
+        nx = int(e.x_root) - self._drag_origin[0]
+        ny = int(e.y_root) - self._drag_origin[1]
+        self._drag_pos = (nx, ny)
+        self._apply_live_move(nx, ny)
+        self._position_move_bar(nx, ny)
+        self._touch()
+        return "break"
+
+    def _on_move_drag_end(self, _e):
+        if not self._dragging:
+            return None
+        self._dragging = False
+        pos = self._drag_pos
+        self._drag_origin = None
+        self._drag_pos = None
+        if pos is not None:
+            cx, cy = self._commit_widget_position(pos[0], pos[1])
+            self._position_move_bar(cx, cy)
+        self._touch()
+        if self._pending_move_refresh:
+            self._pending_move_refresh = False
+            self.refresh(force=True)
+        return "break"
+
+    def reset_position(self) -> None:
+        """Reset widget position back to the default anchor corner and clear saved coordinates."""
+        reset_ctrl = getattr(self.ctrl, "reset_widget_position", None)
+        if callable(reset_ctrl):
+            reset_ctrl()
+        self.look["pos_x"] = None
+        self.look["pos_y"] = None
+        x = y = None
+        reset_layer = getattr(self.layer, "reset_position", None)
+        if callable(reset_layer):
+            pos = reset_layer()
+            if isinstance(pos, (tuple, list)) and len(pos) >= 2:
+                x, y = int(pos[0]), int(pos[1])
+        else:
+            layer_look = getattr(self.layer, "look", None)
+            if isinstance(layer_look, dict):
+                layer_look["pos_x"] = None
+                layer_look["pos_y"] = None
+        if self.moving:
+            if x is not None and y is not None:
+                self._position_move_bar(x, y)
+            else:
+                self._position_move_bar()
+        self._touch()
+
+    def exit_move_mode(self, *, hide_after: bool = False) -> None:
+        if not self.moving:
+            return
+        self.moving = False
+        self._dragging = False
+        self._drag_origin = None
+        self._drag_pos = None
+        self._pending_move_refresh = False
+        if self._move_bar is not None:
+            try:
+                if self._move_bar.winfo_exists():
+                    self._move_bar.destroy()
+            except tk.TclError:
+                pass
+            self._move_bar = None
+        if self._idle_job is not None:
+            self.root.after_cancel(self._idle_job)
+            self._idle_job = None
+        self.root.configure(bg=self.bg)
+        if self.transparent:
+            self.canvas.config(bg=self.bg, highlightthickness=0, cursor="")
+        else:
+            self.canvas.config(bg=self.bg, highlightthickness=1,
+                               highlightbackground="#444444", highlightcolor="#444444", cursor="")
+        if not hide_after:
+            self.layer.set_interactive(False)
+            self.render()
 
     def _touch(self, event=None):
         if self._cleaned_up:
@@ -1519,11 +1836,24 @@ class WidgetView:
         if self._cleaned_up or not self._root_exists():
             return
         try:
-            on_root = event.widget.winfo_toplevel() is self.root
+            top = event.widget.winfo_toplevel()
         except (tk.TclError, AttributeError, KeyError):
             return
-        if self.editing and on_root:
+        if self.moving and top in (self.root, self._move_bar):
+            self.exit_move_mode()
+            return
+        if self.editing and top is self.root:
             self.exit_edit()                        # Esc leaves immediately (or prompts if unsaved)
+
+    def _return_key(self, event):
+        if self._cleaned_up or not self._root_exists() or not self.moving:
+            return
+        try:
+            top = event.widget.winfo_toplevel()
+        except (tk.TclError, AttributeError, KeyError):
+            return
+        if top in (self.root, self._move_bar):
+            self.exit_move_mode()
 
     def _has_open_edit_dialog(self) -> bool:
         containers = [self.root]
@@ -1545,13 +1875,16 @@ class WidgetView:
     def _schedule_idle(self):
         def check():
             self._idle_job = None
-            if not self.editing:
+            if not (self.editing or self.moving):
                 return
-            if self._has_open_edit_dialog() or self._has_unsaved_editor_changes():
+            if self._dragging or self._has_open_edit_dialog() or self._has_unsaved_editor_changes():
                 self._touch()
                 self._idle_job = self.root.after(1000, check)
             elif time.monotonic() - self._last_activity >= IDLE_EDIT_S:
-                self.exit_edit()
+                if self.moving:
+                    self.exit_move_mode()
+                else:
+                    self.exit_edit()
             else:
                 self._idle_job = self.root.after(1000, check)
         self._idle_job = self.root.after(1000, check)
@@ -1582,6 +1915,8 @@ class WidgetView:
                 self.inbox_dlg = None
             if self.editing:
                 self.exit_edit(hide_after=True, force=True)
+            if self.moving:
+                self.exit_move_mode(hide_after=True)
             if self.mini_open:
                 self.mini.set_privacy_hidden(True)
             setter = getattr(self.layer, "set_hidden", None)

@@ -616,11 +616,8 @@ class DesktopLayer:
         left, top, right, bottom = self.target_work_area()
         return right - left, bottom - top
 
-    def _target_position(self):
-        left, top, right, bottom = area = self.target_work_area()
-        pos = self._saved_position()
-        if pos is not None:                        # explicit position, kept inside that monitor
-            return fit_in_rect(pos[0], pos[1], self.width, self.height, area)
+    def _anchored_position(self, area):
+        left, top, right, bottom = area
         anchor = str(self.look.get("anchor", "top-right"))
         try:
             mx, my = int(self.look.get("margin_x", 24)), int(self.look.get("margin_y", 24))
@@ -629,6 +626,13 @@ class DesktopLayer:
         x = right - self.width - mx if "right" in anchor else left + mx
         y = bottom - self.height - my if "bottom" in anchor else top + my
         return fit_in_rect(x, y, self.width, self.height, area)
+
+    def _target_position(self):
+        area = self.target_work_area()
+        pos = self._saved_position()
+        if pos is not None:                        # explicit position, kept inside that monitor
+            return fit_in_rect(pos[0], pos[1], self.width, self.height, area)
+        return self._anchored_position(area)
 
     def fit(self, width: int, height: int) -> None:
         """Resize (rows added/removed, edit mode) keeping the anchor corner."""
@@ -651,9 +655,7 @@ class DesktopLayer:
         finally:
             self.allow_geometry = False
 
-    def _reposition(self):
-        """Re-anchor after resolution / DPI / taskbar changes."""
-        x, y = self._target_position()
+    def _apply_geometry(self, x: int, y: int) -> None:
         self.allow_geometry = True
         try:
             SetWindowPos(self.hwnd, 0, x, y, self.width, self.height, SWP_NOZORDER | SWP_NOACTIVATE)
@@ -663,6 +665,56 @@ class DesktopLayer:
                 pass
         finally:
             self.allow_geometry = False
+
+    def _reposition(self):
+        """Re-anchor after resolution / DPI / taskbar changes."""
+        x, y = self._target_position()
+        self._apply_geometry(x, y)
+
+    def move_to(self, x: int, y: int) -> None:
+        """Live-move the window during drag without persisting pos_x/pos_y yet."""
+        if self.hwnd is None:
+            return
+        ix, iy = int(x), int(y)
+        self.allow_geometry = True
+        try:
+            SetWindowPos(self.hwnd, 0, ix, iy, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE)
+            try:
+                self.root.geometry(f"+{ix}+{iy}")
+            except Exception:
+                pass
+        finally:
+            self.allow_geometry = False
+
+    def set_position(self, x: int, y: int) -> tuple[int, int]:
+        """Clamp (x, y) into the drop monitor's work area, store pos_x/pos_y, and reposition."""
+        ix, iy = int(x), int(y)
+        cx = ix + max(0, self.width) // 2
+        cy = iy + max(0, self.height) // 2
+        try:
+            area = work_area(point=(cx, cy))
+        except TypeError:
+            area = work_area()
+        clamped_x, clamped_y = fit_in_rect(ix, iy, self.width, self.height, area)
+        self.look["pos_x"] = clamped_x
+        self.look["pos_y"] = clamped_y
+        if self.hwnd is not None:
+            self._reposition()
+        return clamped_x, clamped_y
+
+    def reset_position(self) -> tuple[int, int]:
+        """Clear any explicit position and snap back to the default anchor on the default monitor."""
+        self.look["pos_x"] = None
+        self.look["pos_y"] = None
+        idx = self._monitor_index()
+        try:
+            area = work_area(index=idx) if idx is not None else work_area()
+        except TypeError:
+            area = work_area()
+        x, y = self._anchored_position(area)
+        if self.hwnd is not None:
+            self._apply_geometry(x, y)
+        return x, y
 
     # ---------- window styles & subclass ------------------------------------
     def _apply_window_styles(self):

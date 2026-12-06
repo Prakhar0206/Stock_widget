@@ -573,3 +573,52 @@ def test_show_desktop_keeps_widget_above_desktop_without_breaking_h18_m22_l10(dl
     )
     layer._apply_window_styles()
     assert (layer.hwnd, dl.DWMWA_EXCLUDED_FROM_PEEK, 1) in dwm_set
+
+
+def test_move_to_set_position_multi_monitor_and_reset_to_primary(dl, monkeypatch):
+    layer, root = make(dl)
+    layer.width, layer.height = 500, 200
+    primary = (0, 0, 1920, 1040)
+    secondary = (-1920, 0, 0, 1040)
+    swp_calls = []
+    geo_seen = []
+
+    def fake_work_area(hwnd=None, point=None, index=None):
+        if index == 0:
+            return primary
+        if point is not None:
+            return secondary if point[0] < 0 else primary
+        if hwnd:
+            return secondary  # simulate HWND currently resting on monitor 2
+        return primary
+
+    def fake_swp(hwnd, after, x, y, w, h, flags):
+        swp_calls.append((x, y, w, h, flags, layer.allow_geometry))
+        return 1
+
+    orig_geo = root.geometry
+    monkeypatch.setattr(dl, "work_area", fake_work_area)
+    monkeypatch.setattr(dl, "SetWindowPos", fake_swp)
+    monkeypatch.setattr(root, "geometry", lambda g: (geo_seen.append((g, layer.allow_geometry)), orig_geo(g)))
+
+    # 1. Live move_to allows geometry temporarily, supports negative monitor-2 coords, and does not persist look
+    layer.allow_geometry = False
+    layer.move_to(-800, 120)
+    assert layer.allow_geometry is False
+    assert layer.look.get("pos_x") is None and layer.look.get("pos_y") is None
+    assert swp_calls[-1] == (-800, 120, 0, 0, dl.SWP_NOSIZE | dl.SWP_NOZORDER | dl.SWP_NOACTIVATE, True)
+    assert geo_seen[-1] == ("+-800+120", True)
+
+    # 2. set_position picks monitor 2 via center point, clamps cleanly into secondary work area, and persists
+    cx, cy = layer.set_position(-2100, 990)
+    assert (cx, cy) == (-1920, 1040 - 200)
+    assert layer.look["pos_x"] == -1920 and layer.look["pos_y"] == 840
+    assert geo_seen[-1] == ("500x200+-1920+840", True)
+    assert layer.allow_geometry is False
+
+    # 3. reset_position clears pos_x/pos_y and snaps back to primary top-right even though hwnd is on monitor 2
+    rx, ry = layer.reset_position()
+    assert (rx, ry) == (1920 - 500 - 24, 24)
+    assert layer.look["pos_x"] is None and layer.look["pos_y"] is None
+    assert geo_seen[-1] == (f"500x200+{1920 - 500 - 24}+24", True)
+    assert layer.allow_geometry is False

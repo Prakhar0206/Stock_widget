@@ -1025,3 +1025,91 @@ def test_edit_panel_settings_dialog_toggles_shortcuts_and_session_alerts(app, mo
     # Exiting edit mode destroys SettingsDialog cleanly without breaking Exit edit mode invariant
     view.exit_edit()
     assert not dlg2.winfo_exists()
+
+
+def test_move_mode_drag_persist_reset_and_invariants(app, monkeypatch):
+    root, ctrl, view, layer, st, quits = app
+
+    # Edit mode bottom bar has Settings, Move, Reset position, Restart; top[-1] stays Exit edit mode
+    view.enter_edit()
+    top = view.panel.winfo_children()[0]
+    assert top.winfo_children()[-1].cget("text") == "Exit edit mode"
+    assert view.panel.btn_settings.cget("text") == "⚙ Settings"
+    assert view.panel.btn_move.cget("text") == "✥ Move"
+    assert view.panel.btn_reset_pos.cget("text") == "Reset position"
+    assert view.panel.btn_restart.cget("text") == "↻"
+
+    # Clicking Move opens live HUD Move Mode with floating Move bar & outline
+    view.panel.btn_move.invoke()
+    root.update()
+    assert view.moving is True and view.editing is False
+    assert view._move_bar is not None and view._move_bar.winfo_exists()
+    assert len(view.canvas.find_withtag("move_mode_outline")) == 1
+
+    # Clicking header actions (inbox, mini toggle, gear) during Move Mode must not trigger them
+    gear_bbox = view.canvas.bbox("status_settings_gear")
+    inbox_bbox = view.canvas.bbox("status_inbox_badge")
+    mini_bbox = view.canvas.bbox("status_mini_tracker")
+    view._on_gear_release(type("E", (), {"x": (gear_bbox[0] + gear_bbox[2]) // 2, "y": (gear_bbox[1] + gear_bbox[3]) // 2})())
+    view._on_inbox_release(type("E", (), {"x": (inbox_bbox[0] + inbox_bbox[2]) // 2, "y": (inbox_bbox[1] + inbox_bbox[3]) // 2})())
+    view.on_mini_toggle_click()
+    assert view.editing is False and view.inbox_dlg is None and view.mini_open is False
+
+    # Simulate drag start -> move (with deferred refresh check) -> release & clamp/persist
+    monkeypatch.setattr(root, "winfo_x", lambda: 100)
+    monkeypatch.setattr(root, "winfo_y", lambda: 80)
+    monkeypatch.setattr(root, "winfo_width", lambda: 420)
+    monkeypatch.setattr(root, "winfo_height", lambda: 180)
+    monkeypatch.setattr(view, "_tooltip_work_area", lambda _x, _y: (0, 0, 1200, 800))
+
+    moves = []
+    monkeypatch.setattr(view, "_apply_live_move", lambda x, y: moves.append((x, y)))
+
+    view._on_move_drag_start(type("E", (), {"x_root": 150, "y_root": 100})())
+    assert view._dragging is True
+    # Background tick refresh while dragging must defer cleanly without redrawing mid-drag
+    view.refresh(force=True)
+    assert view._pending_move_refresh is True
+
+    view._on_move_drag_move(type("E", (), {"x_root": 1150, "y_root": 850})())
+    assert moves == [(1100, 830)]
+
+    view._on_move_drag_end(type("E", (), {})())
+    assert view._dragging is False and view._pending_move_refresh is False
+    # Clamped into (0, 0, 1200, 800) for 420x180 HUD -> (780, 620)
+    assert ctrl.get_widget_position() == (780, 620)
+    assert st.load_state()["widget_position"] == {"pos_x": 780, "pos_y": 620}
+
+    # Startup hydration loads saved coordinates onto WidgetView & layer.look
+    hydrated_layer_look = {"anchor": "top-right", "margin_x": 24, "margin_y": 24}
+    hydrated_layer = type("L", (), {"look": hydrated_layer_look, "fit": lambda *a: None, "set_interactive": lambda *a: None})()
+    v2 = WidgetView(root, ctrl, hydrated_layer, {}, now_fn=lambda: T0)
+    assert (v2.look["pos_x"], v2.look["pos_y"]) == (780, 620)
+    assert (hydrated_layer_look["pos_x"], hydrated_layer_look["pos_y"]) == (780, 620)
+    v2.cleanup()
+
+    # Reset button in Move Bar clears saved position
+    view._move_bar.btn_reset.invoke()
+    assert ctrl.get_widget_position() is None
+    assert view.look["pos_x"] is None and view.look["pos_y"] is None
+
+    # Done button exits Move Mode, destroys Move bar, clears outline, restores desktop layer
+    view._move_bar.btn_done.invoke()
+    root.update()
+    assert view.moving is False
+    assert view._move_bar is None
+    assert view.canvas.find_withtag("move_mode_outline") == ()
+    assert layer.interactive_calls[-1] is False
+
+    # Escape, toggle_edit, and set_hidden(True) also exit Move Mode cleanly
+    view.enter_move_mode(); assert view.moving
+    view._escape(type("E", (), {"widget": root})())
+    assert view.moving is False and view._move_bar is None
+
+    view.enter_move_mode(); assert view.moving
+    view.toggle_edit()
+    assert view.moving is False and view._move_bar is None
+
+    view.enter_move_mode(); assert view.moving
+    view.set_hidden(True)
+    assert view.moving is False and view._move_bar is None and view.hidden is True

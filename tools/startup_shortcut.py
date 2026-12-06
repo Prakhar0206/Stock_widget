@@ -57,12 +57,17 @@ def _create_lnk(lnk: Path, *, hotkey: str = "") -> Path:
         SAW_DIR=str(ROOT),
         SAW_HOTKEY=hotkey,
     )
+    run_kw = {
+        "check": True,
+        "env": env,
+        "timeout": 30,
+        "capture_output": True,
+    }
+    if sys.platform == "win32":
+        run_kw["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
     subprocess.run(
         ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps],
-        check=True,
-        env=env,
-        timeout=30,
-        capture_output=True,
+        **run_kw,
     )
     return lnk
 
