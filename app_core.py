@@ -831,11 +831,6 @@ class AppController:
         self._save_state()
         self._notify_quote_listeners()
         self._notify_inbox_listeners()
-        if callable(self.on_symbols_changed):
-            try:
-                self.on_symbols_changed()
-            except Exception:
-                log.exception("on_symbols_changed failed")
         return True
 
     def housekeeping(self, now: datetime) -> None:
@@ -1106,11 +1101,6 @@ class AppController:
         self._save_state()
         self._notify_quote_listeners()
         self._notify_inbox_listeners()
-        if callable(self.on_symbols_changed):
-            try:
-                self.on_symbols_changed()
-            except Exception:
-                log.exception("on_symbols_changed failed")
 
     def save_alert(self, symbol: str, alert: Alert, choice: Optional[str] = None) -> None:
         """Immediately add or update a single alert on `symbol` and persist atomically."""
@@ -1149,11 +1139,6 @@ class AppController:
         self._save_state()
         self._notify_quote_listeners()
         self._notify_inbox_listeners()
-        if callable(self.on_symbols_changed):
-            try:
-                self.on_symbols_changed()
-            except Exception:
-                log.exception("on_symbols_changed failed")
 
     def delete_alert(self, symbol: str, alert_id: str) -> None:
         """Immediately remove an alert from `symbol` and persist atomically."""
@@ -1167,11 +1152,6 @@ class AppController:
         self._save_state()
         self._notify_quote_listeners()
         self._notify_inbox_listeners()
-        if callable(self.on_symbols_changed):
-            try:
-                self.on_symbols_changed()
-            except Exception:
-                log.exception("on_symbols_changed failed")
 
     def toggle_alert(self, symbol: str, alert_id: str, enabled: bool) -> None:
         """Immediately enable/disable an alert (re-arming DONE/EXPIRED alerts) and persist."""
@@ -1196,11 +1176,6 @@ class AppController:
         self._save_state()
         self._notify_quote_listeners()
         self._notify_inbox_listeners()
-        if callable(self.on_symbols_changed):
-            try:
-                self.on_symbols_changed()
-            except Exception:
-                log.exception("on_symbols_changed failed")
 
     def alert_status_label(self, symbol: str, alert: Alert) -> str:
         if not alert.enabled:
@@ -1336,11 +1311,13 @@ class AppController:
         ss = (self.engine.state.get("symbols") or {}).get(sym) or {}
         last_reg = (self.engine.state.get("last_regular") or {}).get(sym) or {}
         px = _safe_dec(ss.get("last_price")) or _safe_dec(last_reg.get("price")) or _safe_dec(ss.get("reg_price"))
-        pc = _safe_dec(ss.get("prev_close")) or _safe_dec(last_reg.get("prev_close"))
-        pre_p = row.pre_price if (row and row.pre_price) else _safe_dec(ss.get("pre_price"))
-        reg_p = row.reg_price if (row and row.reg_price) else _safe_dec(ss.get("reg_price"))
-        ah_p = row.ah_price if (row and row.ah_price) else _safe_dec(ss.get("ah_price"))
-        if px is None and pc is None and pre_p is None and reg_p is None and ah_p is None:
+        today_et = _to_utc(self.now_fn()).astimezone(ET).strftime("%Y-%m-%d")
+        same_day = (ss.get("session_date") == today_et)
+        pc = (_safe_dec(ss.get("prev_close")) or _safe_dec(last_reg.get("prev_close"))) if same_day else None
+        pre_p = (row.pre_price if (row and row.pre_price) else _safe_dec(ss.get("pre_price"))) if same_day else None
+        reg_p = (row.reg_price if (row and row.reg_price) else _safe_dec(ss.get("reg_price"))) if same_day else None
+        ah_p = None  # never seed prior-day AH into today's Regular Hours WebSocket ticks
+        if px is None and pc is None and pre_p is None and reg_p is None:
             return None
         return PriceTick(
             symbol=sym,

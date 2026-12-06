@@ -936,13 +936,29 @@ def test_ws_streaming_preference_seed_tick_and_live_ws_tooltip(tmp_path):
     c2 = AppController(Config(), Store(tmp_path), MockProvider({}), Rec(st), now_fn=lambda: T0)
     assert c2.get_ws_streaming_enabled() is False
 
-    # Seed tick builds from state on cold start & add/remove triggers on_symbols_changed
-    feed(c, T0, AAPL=("205.00", "198.00"))
+    from dataclasses import replace
+
+    # Seed tick builds from state on cold start (same ET day) & never bleeds prior-day AH/PH/prev_close
+    c.on_ticks([replace(tick("205.00", "AAPL", T0, prev_close="198.00"), pre_price=Dc("201.00"), ah_price=Dc("206.50"))], T0)
     c.mark_shutdown(T0 + timedelta(seconds=5))
     c3 = AppController(Config(), Store(tmp_path), MockProvider({}), Rec(st), now_fn=lambda: T0)
-    seed = c3.seed_tick_for("AAPL")
-    assert seed is not None and seed.price == Dc("205.00") and seed.prev_close == Dc("198.00")
+    seed_same = c3.seed_tick_for("AAPL")
+    assert seed_same is not None and seed_same.price == Dc("205.00")
+    assert seed_same.prev_close == Dc("198.00") and seed_same.pre_price == Dc("201.00") and seed_same.ah_price is None
 
+    c_next_day = AppController(
+        Config(), Store(tmp_path), MockProvider({}), Rec(st),
+        now_fn=lambda: T0 + timedelta(days=1),
+    )
+    seed_next = c_next_day.seed_tick_for("AAPL")
+    assert seed_next is not None and seed_next.price == Dc("205.00")
+    assert seed_next.prev_close is None and seed_next.pre_price is None and seed_next.ah_price is None
+
+    # Alert edits do NOT invoke on_symbols_changed; only add_stock / remove_stock do
+    c.save_alert("AAPL", al("ws-extra", "greater_than", "250.00"))
+    c.toggle_alert("AAPL", "ws-extra", False)
+    c.delete_alert("AAPL", "ws-extra")
+    assert sym_calls == []
     c.add_stock(StockConfig("MSFT", "WATCH"))
     c.remove_stock("MSFT")
     assert sym_calls == [1, 1]
