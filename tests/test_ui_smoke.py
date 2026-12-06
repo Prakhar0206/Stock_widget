@@ -1113,3 +1113,42 @@ def test_move_mode_drag_persist_reset_and_invariants(app, monkeypatch):
     view.enter_move_mode(); assert view.moving
     view.set_hidden(True)
     assert view.moving is False and view._move_bar is None and view.hidden is True
+
+
+def test_move_mode_tooltip_leave_button_bindtags_and_bar_side_lock(app, monkeypatch):
+    root, ctrl, view, layer, st, quits = app
+
+    view.enter_move_mode()
+    root.update()
+    assert view.moving is True
+    assert view._move_bar is not None and view._move_bar.winfo_exists()
+
+    # Bug #1: hide_tooltip() on <Leave> during Move Mode must never destroy _move_bar
+    view.hide_tooltip("status_clocks")
+    view.hide_tooltip()
+    assert view._move_bar is not None and view._move_bar.winfo_exists()
+
+    # Bug #2: Toplevel bar must not carry <ButtonPress-1> drag bindings that fire on child buttons
+    assert view._move_bar.bind("<ButtonPress-1>") == ""
+    assert view._on_move_drag_start(
+        type("E", (), {"widget": view._move_bar.btn_reset, "x_root": 10, "y_root": 10})()
+    ) is None
+    assert view._dragging is False
+
+    # Polish #3: Move bar keeps its docked side while actively dragging, then flips cleanly after release
+    monkeypatch.setattr(view, "_tooltip_work_area", lambda _x, _y: (0, 0, 1200, 800))
+    monkeypatch.setattr(root, "winfo_width", lambda: 420)
+    monkeypatch.setattr(root, "winfo_height", lambda: 180)
+    view._position_move_bar(700, 20)
+    assert view._move_bar_side == "below"
+
+    view._dragging = True
+    view._position_move_bar(700, 120)
+    assert view._move_bar_side == "below"
+
+    view._dragging = False
+    view._position_move_bar(700, 120)
+    assert view._move_bar_side == "above"
+
+    view.exit_move_mode()
+    assert view._move_bar is None and view._move_bar_side is None

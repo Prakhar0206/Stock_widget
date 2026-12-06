@@ -434,6 +434,7 @@ class WidgetView:
         self.hidden: bool = False
         self.moving: bool = False
         self._move_bar: tk.Toplevel | None = None
+        self._move_bar_side: str | None = None
         self._dragging: bool = False
         self._drag_origin: tuple[int, int] | None = None
         self._drag_pos: tuple[int, int] | None = None
@@ -850,13 +851,6 @@ class WidgetView:
         if tag is not None and self._active_tooltip_tag not in (None, tag):
             return
         self._active_tooltip_tag = None
-        if self._move_bar is not None:
-            try:
-                if self._move_bar.winfo_exists():
-                    self._move_bar.destroy()
-            except tk.TclError:
-                pass
-            self._move_bar = None
         if self._tip_win is not None:
             try:
                 self._tip_win.withdraw()
@@ -1614,6 +1608,7 @@ class WidgetView:
         else:
             self.layer.set_interactive(True)
         self.moving = True
+        self._move_bar_side = None
         self._dragging = False
         self._drag_origin = None
         self._drag_pos = None
@@ -1652,18 +1647,20 @@ class WidgetView:
         bar.protocol("WM_DELETE_WINDOW", self.exit_move_mode)
         bar.bind("<Escape>", lambda _e: self.exit_move_mode())
         bar.bind("<Return>", lambda _e: self.exit_move_mode())
+        row = tk.Frame(bar, bg=BG2)
+        row.pack(fill="both", expand=True)
         lbl = tk.Label(
-            bar, text="✥ Drag widget to move", bg=BG2, fg=FG,
+            row, text="✥ Drag widget to move", bg=BG2, fg=FG,
             font=("Segoe UI", 9, "bold"), cursor="fleur", padx=8, pady=4,
         )
         lbl.pack(side="left")
-        btn_done = button(bar, "✓ Done", self.exit_move_mode, bg=ACCENT)
+        btn_done = button(row, "✓ Done", self.exit_move_mode, bg=ACCENT)
         btn_done.pack(side="right", padx=(4, 6), pady=3)
-        btn_reset = button(bar, "↺ Reset", self.reset_position, bg=BTN)
+        btn_reset = button(row, "↺ Reset", self.reset_position, bg=BTN)
         btn_reset.pack(side="right", padx=(6, 0), pady=3)
         bar.btn_reset = btn_reset
         bar.btn_done = btn_done
-        for w in (bar, lbl):
+        for w in (row, lbl):
             w.bind("<ButtonPress-1>", self._on_move_drag_start, add="+")
             w.bind("<B1-Motion>", self._on_move_drag_move, add="+")
             w.bind("<ButtonRelease-1>", self._on_move_drag_end, add="+")
@@ -1682,18 +1679,27 @@ class WidgetView:
                 wx = int(self.root.winfo_x())
             if wy is None:
                 wy = int(self.root.winfo_y())
-            ww = max(1, int(self.root.winfo_width() or self.canvas.winfo_reqwidth() or 1))
-            wh = max(1, int(self.root.winfo_height() or self.canvas.winfo_reqheight() or 1))
+            rw = int(self.root.winfo_width())
+            rh = int(self.root.winfo_height())
+            ww = max(1, rw if rw > 1 else int(self.canvas.winfo_reqwidth() or 1))
+            wh = max(1, rh if rh > 1 else int(self.canvas.winfo_reqheight() or 1))
             bw = max(1, int(bar.winfo_reqwidth()))
             bh = max(1, int(bar.winfo_reqheight()))
             wl, wt, wr, wb = self._tooltip_work_area(wx + ww // 2, wy + wh // 2)
             bx = max(wl, min(wx + (ww - bw) // 2, wr - bw))
             gap = 6
-            if wy - bh - gap >= wt:
-                by = wy - bh - gap
-            elif wy + wh + gap + bh <= wb:
-                by = wy + wh + gap
+            above_y = wy - bh - gap
+            below_y = wy + wh + gap
+            if self._dragging and self._move_bar_side in ("above", "below"):
+                by = max(wt, min(above_y if self._move_bar_side == "above" else below_y, wb - bh))
+            elif above_y >= wt:
+                self._move_bar_side = "above"
+                by = above_y
+            elif below_y + bh <= wb:
+                self._move_bar_side = "below"
+                by = below_y
             else:
+                self._move_bar_side = "above"
                 by = max(wt, min(wy, wb - bh))
             bar.geometry(f"+{bx}+{by}")
             bar.lift()
@@ -1734,7 +1740,7 @@ class WidgetView:
         return int(cx), int(cy)
 
     def _on_move_drag_start(self, e):
-        if not self.moving:
+        if not self.moving or isinstance(getattr(e, "widget", None), tk.Button):
             return None
         try:
             rx = int(self.root.winfo_x())
@@ -1793,6 +1799,7 @@ class WidgetView:
                 layer_look["pos_x"] = None
                 layer_look["pos_y"] = None
         if self.moving:
+            self._move_bar_side = None
             if x is not None and y is not None:
                 self._position_move_bar(x, y)
             else:
@@ -1803,6 +1810,7 @@ class WidgetView:
         if not self.moving:
             return
         self.moving = False
+        self._move_bar_side = None
         self._dragging = False
         self._drag_origin = None
         self._drag_pos = None
