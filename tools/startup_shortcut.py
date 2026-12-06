@@ -9,30 +9,54 @@ import sys
 from pathlib import Path
 
 NAME = "Stock Alert Widget.lnk"
+LAUNCH_HOTKEY = "Ctrl+Alt+S"
 ROOT = Path(__file__).resolve().parent.parent
 ALIASES = {"--install": "create", "--remove": "remove", "--status": "status"}
 
 
-def startup_dir() -> Path:
+def programs_dir() -> Path:
     base = os.environ.get("APPDATA") or str(Path.home() / "AppData" / "Roaming")
-    return Path(base) / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "Startup"
+    return Path(base) / "Microsoft" / "Windows" / "Start Menu" / "Programs"
+
+
+def startup_dir() -> Path:
+    return programs_dir() / "Startup"
 
 
 def shortcut_path() -> Path:
     return startup_dir() / NAME
 
 
-def create() -> Path:
+def launch_shortcut_path() -> Path:
+    return programs_dir() / NAME
+
+
+def is_installed() -> bool:
+    return shortcut_path().exists()
+
+
+def is_launch_shortcut_installed() -> bool:
+    return launch_shortcut_path().exists()
+
+
+def _create_lnk(lnk: Path, *, hotkey: str = "") -> Path:
     pyw = Path(sys.executable).with_name("pythonw.exe")
     if not pyw.exists():
-        sys.exit(f"pythonw.exe not found next to {sys.executable}")
-    lnk = shortcut_path()
+        raise FileNotFoundError(f"pythonw.exe not found next to {sys.executable}")
     lnk.parent.mkdir(parents=True, exist_ok=True)
     # paths go through the environment, not into the PowerShell text, so apostrophes in a path are safe
     ps = ("$s=(New-Object -ComObject WScript.Shell).CreateShortcut($env:SAW_LNK);"
           "$s.TargetPath=$env:SAW_TARGET;$s.Arguments=$env:SAW_ARGS;$s.WorkingDirectory=$env:SAW_DIR;"
+          "if($env:SAW_HOTKEY){$s.Hotkey=$env:SAW_HOTKEY};"
           "$s.Description='Stock Alert Widget';$s.Save()")
-    env = dict(os.environ, SAW_LNK=str(lnk), SAW_TARGET=str(pyw), SAW_ARGS=f'"{ROOT / "main.py"}"', SAW_DIR=str(ROOT))
+    env = dict(
+        os.environ,
+        SAW_LNK=str(lnk),
+        SAW_TARGET=str(pyw),
+        SAW_ARGS=f'"{ROOT / "main.py"}"',
+        SAW_DIR=str(ROOT),
+        SAW_HOTKEY=hotkey,
+    )
     subprocess.run(
         ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps],
         check=True,
@@ -41,6 +65,38 @@ def create() -> Path:
         capture_output=True,
     )
     return lnk
+
+
+def create_startup_shortcut() -> Path:
+    return _create_lnk(shortcut_path())
+
+
+def create_launch_shortcut(hotkey: str = LAUNCH_HOTKEY) -> Path:
+    return _create_lnk(launch_shortcut_path(), hotkey=hotkey)
+
+
+def remove_launch_shortcut() -> bool:
+    lnk = launch_shortcut_path()
+    if lnk.exists():
+        lnk.unlink()
+        return True
+    return False
+
+
+def ensure_default_shortcuts(hotkey: str = LAUNCH_HOTKEY) -> dict[str, bool]:
+    """Ensure both Windows Startup and Ctrl+Alt+S Start Menu launch shortcuts exist."""
+    if not is_installed():
+        create_startup_shortcut()
+    if not is_launch_shortcut_installed():
+        create_launch_shortcut(hotkey=hotkey)
+    return {"startup": is_installed(), "launch_hotkey": is_launch_shortcut_installed()}
+
+
+def create() -> Path:
+    try:
+        return create_startup_shortcut()
+    except FileNotFoundError as exc:
+        sys.exit(str(exc))
 
 
 def remove() -> bool:

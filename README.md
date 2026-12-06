@@ -2,7 +2,7 @@
 
 [![Platform](https://img.shields.io/badge/Platform-Windows%2010%20%7C%2011-0078D6?logo=windows&logoColor=white)](https://microsoft.com/windows)
 [![Python](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)](https://python.org)
-[![Tests](https://img.shields.io/badge/Tests-367%20Passed-brightgreen?logo=pytest&logoColor=white)](https://pytest.org)
+[![Tests](https://img.shields.io/badge/Tests-372%20Passed-brightgreen?logo=pytest&logoColor=white)](https://pytest.org)
 [![License](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Zero Cloud](https://img.shields.io/badge/Privacy-100%25%20Local%20%26%20Redacted-success)](README.md#privacy--security)
 
@@ -43,6 +43,10 @@ An ultra-responsive, privacy-focused desktop Heads-Up Display (HUD) and alert en
 * **`HIGH` (Persistent Alarm)**: Row highlight flash + Mini Tracker critical pill (`🚨`) + centered 10s dark-card Desktop Overlay Popup + persistent Windows Toast + 10s alarm sound + **auto-repeats every 2 minutes until acknowledged** (`Alt + A`, popup **Acknowledge** / `✕`, or clicking the Mini Tracker alert pill).
 * **`CUSTOM...`**: Open **`< Notifications`** to pick bespoke combinations of Desktop Popup, Windows Toast, Sound Tone (`none`, `chime`, `beep`, `bell`, `alarm`), Sound Duration (`Once`, `5s`, `10s`, `30s`), and Repeat-until-acknowledged.
 * **Centered Dark-Card Pop-Up & Diagnostics**: Styled priority card (`alert` strip, ticker/price hero row, condition summary, source/data age) centered on the active monitor work area without stealing focus, plus a **`Test Alert`** button in Edit Mode and optional **IST Quiet Hours**.
+
+### ⚙️ Windows Startup, Launch Shortcut & Market Session Alerts (`⚙ Settings`)
+* **Auto-Configured Shortcuts on Live First Run**: Automatically registers both a per-user **Windows Startup** shortcut and a global **`Ctrl + Alt + S`** launch shortcut (so pressing **`Ctrl + Alt + S`** launches the widget even when it isn't running—no Windows Settings setup required).
+* **Market Session Alerts**: Optional live session bells (default **Off**) inside Edit Mode's **`⚙ Settings`** modal. Choose **Regular Hours only (`RH` Open & Close)** or **All sessions (`PH`, `RH`, `AH` & Market Closed)** with independent **`Play chime`** and **`Show Windows notification`** (silent Windows toast) toggles, persisted in `state.json`, respecting Mute & Quiet Hours without cluttering Alerts Inbox.
 
 ### 📥 Unacknowledged Alerts Inbox & Offline Catch-Up
 * **Pure Unacknowledged Inbox**: Collects only missed alerts awaiting your attention—live alerts whose 10s pop-ups timed out while you were away plus alerts triggered while your laptop was closed or the widget was off (no "All History" UI clutter; `alerts_log.jsonl` remains on disk).
@@ -212,10 +216,11 @@ stock_alert_widget/
 │   ├── finnhub.py           # Multi-key round-robin rotation, in-slot failover, 429 backoff, Yahoo PH/AH
 │   └── mock.py              # Demo/mock provider with scripted price trajectories
 ├── tools/
-│   ├── startup_shortcut.py  # Windows Startup folder shortcut status/create/remove CLI
+│   ├── startup_shortcut.py  # Windows Startup + Ctrl+Alt+S launch shortcut manager & CLI
 │   └── make_sample_day.py   # Sample fixture generator for replay/soak verification
 └── ui/
     ├── widget.py            # Dark-card Canvas HUD, PH/RH/AH columns, sonar pulse, Inbox & Mini switches, EditPanel
+    ├── settings.py          # Unified Settings dialog (Startup/Launch shortcuts & Market Session Alerts)
     ├── mini_tracker.py      # Floating always-on-top companion HUD, Inbox button, overflow indicators, Filter dialog
     ├── inbox.py             # Clean unacknowledged Alerts Inbox dialog (Peak vs Now, Re-arm, live ack sync)
     ├── editor.py            # Edit mode StockEditor, TradingView AlertDialog, AddStock & API Keys modals
@@ -234,7 +239,7 @@ All runtime and persistent user data is kept isolated in `%APPDATA%\StockAlertWi
 | `config.json` | Settings (`poll_seconds` `60` or `15` w/ 4+ keys, `stale_after_seconds` `180`, `max_symbols` `30`, `level_rearm_band_pct` `"0.5"`, `default_priority` `"MEDIUM"`, `pop_seconds` `10`, `escalation_seconds` `120`, `sound` `true`, `toast` `true`, `quiet_hours_ist` `null`, `hotkeys_enabled` `true`, `extended_hours` `true`, `look` `{}`, `api_keys` `[]`). |
 | `watchlist.json` | Current stock watchlist, optional manual trade details (`buy_price`, `shares`, `sell_price`, `fees`), and alert rules. |
 | `watchlist.last_good.json` | Automatic fallback copy preserved across atomic writes. |
-| `state.json` | Runtime state, `PH`/`RH`/`AH` session prices, alert arming/cooldown states, `last_active_at`, `unacked_alerts`, and Mini Tracker layout preferences. |
+| `state.json` | Runtime state, `PH`/`RH`/`AH` session prices, alert arming/cooldown states, `last_active_at`, `unacked_alerts`, `session_alerts`, and Mini Tracker layout preferences. |
 | `alerts_log.jsonl` | Append-only alert audit log (redacted: no shares, cost basis, or profits). |
 | `alerts_archive/` | Monthly archives (`alerts_log_YYYY-MM.jsonl`) created when logs older than 60 days are pruned on startup. |
 | `app.log` | Rotating operational log (1 MB $\times$ 3 files, strict key/PII redaction). |
@@ -243,7 +248,7 @@ All runtime and persistent user data is kept isolated in `%APPDATA%\StockAlertWi
 
 ## Testing & Quality Assurance
 
-The codebase includes an automated test suite (**367 tests**) covering all business logic, 13 alert operators, shifted notifications, multi-key rotation, privacy hiding, and Tkinter UI flows under fake Win32 layers.
+The codebase includes an automated test suite (**372 tests**) covering all business logic, 13 alert operators, shifted notifications, multi-key rotation, privacy hiding, and Tkinter UI flows under fake Win32 layers.
 
 To run the full suite (install dev dependencies from `requirements-dev.txt` first):
 ```powershell

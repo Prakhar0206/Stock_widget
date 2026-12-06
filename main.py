@@ -125,6 +125,23 @@ def forward_pool_notices(provider, warnings: list) -> None:
                 warnings.append(msg)
 
 
+def _bootstrap_windows_shortcuts(ctrl, rt: Runtime, args) -> None:
+    """Create default Windows Startup and Ctrl+Alt+S launch shortcuts on live first run."""
+    if sys.platform != "win32" or rt.demo or getattr(args, "data_dir", None):
+        return
+    if ctrl.shortcuts_bootstrapped():
+        return
+    from tools import startup_shortcut
+
+    def on_done(_res, exc):
+        if exc is None:
+            ctrl.mark_shortcuts_bootstrapped()
+        else:
+            log.warning("could not create default Windows shortcuts: %s", exc)
+
+    ctrl.run_call(startup_shortcut.ensure_default_shortcuts, on_done)
+
+
 def resolve_mutex_name(args) -> str:
     base = ("Local\\StockAlertWidget_SingleInstance_DEMO"
             if getattr(args, "mock", False)
@@ -432,6 +449,7 @@ def run(argv=None) -> None:
             for hid in failed:
                 ctrl.warnings.append(f"Hotkey {names[hid]} is used by another program and was not registered.")
         ctrl.housekeeping(utcnow())
+        _bootstrap_windows_shortcuts(ctrl, rt, args)
         view.start_clock()
         ctrl.start_offline_catchup(utcnow())
         if rt.polling:

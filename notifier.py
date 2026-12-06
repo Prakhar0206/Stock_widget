@@ -202,6 +202,32 @@ class Notifier:
         self._notify_listeners()
         return self.muted
 
+    def notify_session_transition(
+        self,
+        title: str,
+        body: str,
+        *,
+        chime: bool = False,
+        toast: bool = False,
+        now: Optional[datetime] = None,
+    ) -> bool:
+        """Deliver a live-only market session bell (toast and/or chime) without affecting
+        _latest stock alert batches, active popups, escalation alarms, or Alerts Inbox."""
+        if not chime and not toast:
+            return False
+        t_now = now or self.now_fn()
+        delivered = False
+        if toast and not self.muted:
+            text = f"{title}\n{body}" if body else title
+            self.b.toast(text, stay=False, silent=True)
+            delivered = True
+        if chime:
+            quiet = self.muted or in_quiet_hours(self.cfg, t_now) or not self.cfg.sound
+            if not quiet:
+                self.b.beep("chime")
+                delivered = True
+        return delivered
+
     def notify(self, note, now: Optional[datetime] = None) -> None:
         if now is None:
             now = self.now_fn()

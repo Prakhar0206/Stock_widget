@@ -13,6 +13,7 @@ from ui.common import (ACCENT, AMBER, BG, BG2, BTN, DIM, FG, GREEN, GREY,
 from ui.editor import AddStockDialog, AlertDialog, ApiKeysStatusDialog, ChoiceDialog, StockEditor
 from ui.inbox import AlertInboxDialog
 from ui.mini_tracker import MiniTrackerWindow, rounded_rect_points
+from ui.settings import SettingsDialog
 from market_clock import utcnow
 
 try:
@@ -38,7 +39,7 @@ TOGGLE_W, TOGGLE_H, TOGGLE_GAP = 32, 16, 12      # Mini Tracker switch (far righ
 TOGGLE_OFF = {"track": BG2, "outline": MUTED, "thumb": FG, "thumb_outline": ""}
 TOGGLE_ON = {"track": ACCENT, "outline": ACCENT, "thumb": "#FFFFFF", "thumb_outline": ""}
 IDLE_EDIT_S = 60
-_EDIT_DIALOG_TYPES = (AddStockDialog, AlertDialog, ApiKeysStatusDialog, ChoiceDialog)
+_EDIT_DIALOG_TYPES = (AddStockDialog, AlertDialog, ApiKeysStatusDialog, ChoiceDialog, SettingsDialog)
 MAX_NICKNAME_CHARS = 16
 _STATIC_TOOLTIP_TAGS = (
     "status_sun_moon",
@@ -79,6 +80,7 @@ class EditPanel(tk.Frame):
         self.editor = None
         self._add_dlg = None
         self._keys_dlg = None
+        self._settings_dlg = None
         self._rows: dict = {}
         self._resize_job = None
         top = tk.Frame(self, bg=BG)
@@ -102,6 +104,8 @@ class EditPanel(tk.Frame):
         self.lbl_warn.pack(fill="x", padx=12)
         bottom = tk.Frame(self, bg=BG)
         bottom.pack(side="bottom", fill="x", padx=10, pady=(0, 8))
+        self.btn_settings = button(bottom, "⚙ Settings", self._open_settings)
+        self.btn_settings.pack(side="left")
         self._restart_tip_win: tk.Toplevel | None = None
         self._restart_tip_lbl: tk.Label | None = None
         self.btn_restart = button(bottom, "↻", view._on_restart_click)
@@ -135,7 +139,7 @@ class EditPanel(tk.Frame):
             except tk.TclError:
                 pass
             self._wheel_bind_id = None
-        for attr in ("_add_dlg", "_keys_dlg", "_restart_tip_win"):
+        for attr in ("_add_dlg", "_keys_dlg", "_settings_dlg", "_restart_tip_win"):
             dlg = getattr(self, attr, None)
             if dlg is not None:
                 try:
@@ -281,6 +285,19 @@ class EditPanel(tk.Frame):
         dlg = ApiKeysStatusDialog(self.view.root, self.ctrl)
         if dlg.winfo_exists():
             self._keys_dlg = dlg
+
+    def _open_settings(self):
+        if self._settings_dlg is not None:
+            try:
+                if self._settings_dlg.winfo_exists():
+                    self._settings_dlg.lift()
+                    self._settings_dlg.focus_force()
+                    return
+            except tk.TclError:
+                pass
+        dlg = SettingsDialog(self.view.root, self.ctrl, place_anchor=self.view.root)
+        if dlg.winfo_exists():
+            self._settings_dlg = dlg
 
     def _test_alert(self):
         self.ctrl.send_test_alert(self.view.now_fn())

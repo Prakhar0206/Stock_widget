@@ -15,7 +15,7 @@ from uuid import uuid4
 from config import Config
 from data_checks import FeedHealth
 from engine import AlertEngine, Notification, compute_expires_at, merge_events, sort_by_priority
-from market_clock import ET, IST, MarketCalendar, Session, is_active_session, resolve_session, utcnow
+from market_clock import ET, IST, MarketCalendar, Session, fmt_ist, is_active_session, resolve_session, utcnow
 from models import (ARMED, COOLDOWN, DISABLED, DISARMED, DONE, EXPIRED, MOVING_OPERATORS, WAIT_CROSS,
                     Alert, AlertEvent, PriceTick, StockConfig, ValidationError, Watchlist, resolve_notification_spec)
 from positions import q2
@@ -23,6 +23,7 @@ from scheduler import CLOSED_POLL_S
 from store import Store
 
 log = logging.getLogger("saw.app")
+DEFAULT_SESSION_ALERTS = {"enabled": False, "scope": "rh", "chime": True, "notification": True}
 
 
 def _safe_dec(v) -> Optional[Decimal]:
@@ -247,13 +248,106 @@ class AppController:
             self._pending_catchup_since = since_utc
             self.engine.state["pending_catchup_since"] = since_utc.isoformat(timespec="seconds")
 
-    def _check_session_transition(self, sess: Session) -> None:
-        if self._last_session is not None and self._last_session != sess:
-            if is_active_session(sess, getattr(self.cfg, "extended_hours", True)):
-                log.info("Session changed (%s -> %s), requesting immediate poll",
-                         self._last_session.name, sess.name)
-                self.poll_now()
+    def get_session_alert_settings(self) -> dict:
+        raw = self.engine.state.get("session_alerts")
+        if not isinstance(raw, dict):
+            raw = {}
+        scope = raw.get("scope", DEFAULT_SESSION_ALERTS["scope"])
+        if scope not in ("rh", "all"):
+            scope = "rh"
+        return {
+            "enabled": bool(raw.get("enabled", DEFAULT_SESSION_ALERTS["enabled"])),
+            "scope": scope,
+            "chime": bool(raw.get("chime", DEFAULT_SESSION_ALERTS["chime"])),
+            "notification": bool(raw.get("notification", DEFAULT_SESSION_ALERTS["notification"])),
+        }
+
+    def set_session_alert_settings(
+        self,
+        *,
+        enabled: Optional[bool] = None,
+        scope: Optional[str] = None,
+        chime: Optional[bool] = None,
+        notification: Optional[bool] = None,
+    ) -> dict:
+        cur = self.get_session_alert_settings()
+        if enabled is not None:
+            cur["enabled"] = bool(enabled)
+        if scope is not None:
+            cur["scope"] = scope if scope in ("rh", "all") else "rh"
+        if chime is not None:
+            cur["chime"] = bool(chime)
+        if notification is not None:
+            cur["notification"] = bool(notification)
+        self.engine.state["session_alerts"] = dict(cur)
+        self._save_state()
+        return cur
+
+    def shortcuts_bootstrapped(self) -> bool:
+        return bool(self.engine.state.get("shortcuts_bootstrapped", False))
+
+    def mark_shortcuts_bootstrapped(self) -> None:
+        if not self.engine.state.get("shortcuts_bootstrapped"):
+            self.engine.state["shortcuts_bootstrapped"] = True
+            self._save_state()
+
+    def _check_session_transition(self, sess: Session, now: Optional[datetime] = None) -> None:
+        prev = self._last_session
         self._last_session = sess
+        if prev is None or prev == sess:
+            return
+        if is_active_session(sess, getattr(self.cfg, "extended_hours", True)):
+            log.info("Session changed (%s -> %s), requesting immediate poll",
+                     prev.name, sess.name)
+            self.poll_now()
+        self._maybe_notify_session_transition(prev, sess, now or self.now_fn())
+
+    def _maybe_notify_session_transition(self, prev: Session, sess: Session, now: datetime) -> bool:
+        if self.session_override is not None:
+            return False
+        prefs = self.get_session_alert_settings()
+        if not prefs["enabled"] or (not prefs["chime"] and not prefs["notification"]):
+            return False
+        t_str = fmt_ist(now)
+        scope = prefs["scope"]
+        title = body = ""
+        if scope == "rh":
+            if sess == Session.REGULAR:
+                title = "US Regular Market Open (RH)"
+                body = f"Regular trading session started · {t_str} IST"
+            elif prev == Session.REGULAR and sess == Session.AFTER:
+                title = "US Regular Market Closed"
+                body = f"Regular session ended · After-Hours active · {t_str} IST"
+            elif prev == Session.REGULAR and sess == Session.CLOSED:
+                title = "US Regular Market Closed"
+                body = f"Regular trading session ended · {t_str} IST"
+            else:
+                return False
+        else:
+            if sess == Session.PRE:
+                title = "US Pre-Market Open (PH)"
+                body = f"Pre-market session started · {t_str} IST"
+            elif sess == Session.REGULAR:
+                title = "US Regular Market Open (RH)"
+                body = f"Regular trading session started · {t_str} IST"
+            elif sess == Session.AFTER:
+                title = "US After-Hours Started (AH)"
+                body = f"Regular session closed · After-Hours active · {t_str} IST"
+            elif sess == Session.CLOSED:
+                title = "US Market Closed"
+                body = f"All US trading sessions ended · {t_str} IST"
+            else:
+                return False
+        notify_fn = getattr(self.notifier, "notify_session_transition", None)
+        if not callable(notify_fn):
+            return False
+        return bool(notify_fn(
+            title,
+            body,
+            chime=prefs["chime"],
+            toast=prefs["notification"],
+            now=now,
+        ))
 
     def session(self, now: datetime) -> Session:
         """Resolve authoritative US session from calendar rules, holiday closures, and live exchange periods."""
@@ -703,7 +797,7 @@ class AppController:
         """Call every few seconds: stale-feed alert (>3 min offline during market hours)."""
         self._check_provider_invalid_keys(now)
         session = self.session(now)
-        self._check_session_transition(session)
+        self._check_session_transition(session, now)
         self.feed.note_session(is_active_session(session, getattr(self.cfg, "extended_hours", True)), now)
         if self.polling_enabled:
             r = self.feed.check(now)
@@ -734,6 +828,7 @@ class AppController:
     def on_wake(self, now: datetime) -> None:
         """Wake, unlock or remote-desktop reconnect: poll immediately and run async offline catch-up."""
         prev_active = self._pending_catchup_since or _parse_iso_utc(self.engine.state.get("last_active_at"))
+        self._last_session = self.session(now)
         self.feed.reset_clock(now)
         self.poll_now()
         self.start_offline_catchup(now, since=prev_active)

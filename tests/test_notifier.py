@@ -365,3 +365,47 @@ def test_l16_toggle_mute_notifies_listeners():
     assert n.toggle_mute() is True
     assert n.toggle_mute() is False
     assert calls == [True, False]
+
+
+def test_notify_session_transition_delivery_and_isolation():
+    from datetime import time as dtime
+
+    n, b, _ = make()
+
+    # Keep an unread HIGH stock alert + popup active to prove session bells don't clobber it
+    n.notify(Notification([ev("HIGH", "AAPL")]))
+    snap = dict(n._latest)
+
+    # 1. Both False -> no-op
+    assert n.notify_session_transition("T", "B", chime=False, toast=False, now=T) is False
+    assert b.count("toast") == 1 and b.count("beep") == 1
+
+    # 2. Toast-only -> silent=True toast, no beep
+    assert n.notify_session_transition("RH Open", "Started", chime=False, toast=True, now=T) is True
+    assert b.count("toast") == 2 and b.count("beep") == 1
+    assert b.log[-1] == ("toast", False, True)
+
+    # 3. Chime-only -> chime beep, no toast
+    assert n.notify_session_transition("RH Close", "Ended", chime=True, toast=False, now=T) is True
+    assert b.count("toast") == 2 and b.count("beep") == 2
+    assert b.log[-1] == ("beep", "chime")
+
+    # 4. Both -> silent toast + chime beep
+    assert n.notify_session_transition("AH Start", "Active", chime=True, toast=True, now=T) is True
+    assert b.count("toast") == 3 and b.count("beep") == 3
+    assert ("toast", False, True) in b.log
+    assert b.log[-1] == ("beep", "chime")
+
+    # Stock alert state untouched
+    assert n._latest == snap and n._pending_high is n._latest
+
+    # 5. Muted -> neither toast nor beep
+    n.muted = True
+    assert n.notify_session_transition("X", "Y", chime=True, toast=True, now=T) is False
+    assert b.count("toast") == 3 and b.count("beep") == 3
+
+    # 6. Quiet hours -> chime suppressed, toast still shows
+    n_q, b_q, _ = make(Config(quiet_hours_ist=(dtime(22, 0), dtime(6, 0))))
+    quiet_t = datetime(2026, 3, 2, 18, 0, tzinfo=timezone.utc)  # 23:30 IST
+    assert n_q.notify_session_transition("AH Start", "Active", chime=True, toast=True, now=quiet_t) is True
+    assert b_q.count("toast") == 1 and b_q.count("beep") == 0

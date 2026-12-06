@@ -734,3 +734,126 @@ def test_c1_poll_jitter_does_not_trigger_spurious_offline_catchup(tmp_path):
     t_wake = t_jitter + timedelta(seconds=125)
     c.on_ticks([tick("202", "AAPL", t_wake, "198")], t_wake)
     assert prov.bar_calls == 1
+
+
+def test_session_alert_settings_persistence_and_transitions(tmp_path):
+    from market_clock import ET
+    from models import Watchlist
+
+    # Fake notifier capturing notify_session_transition calls without Inbox/log side effects
+    class _BellNotifier(Rec):
+        def __init__(self):
+            super().__init__()
+            self.bells = []
+
+        def notify_session_transition(self, title, body, *, chime=False, toast=False, now=None):
+            self.bells.append((title, body, chime, toast, now))
+            return True
+
+    st = Store(tmp_path)
+    cfg = Config()
+    st.save_watchlist(Watchlist(symbols=[StockConfig("AAPL", "BUY", alerts=[al("a1", "greater_than", "250")])]), cfg)
+    bell = _BellNotifier()
+    c = AppController(cfg, st, MockProvider({"AAPL": [200]}), bell, polling_enabled=False, now_fn=lambda: T0)
+
+    # Defaults: off, scope='rh', chime=True, notification=True
+    assert c.get_session_alert_settings() == {
+        "enabled": False, "scope": "rh", "chime": True, "notification": True
+    }
+
+    # Normal trading day timestamps (Monday 2026-03-02 ET)
+    t_closed = datetime(2026, 3, 2, 3, 55, tzinfo=ET).astimezone(timezone.utc)
+    t_pre = datetime(2026, 3, 2, 4, 5, tzinfo=ET).astimezone(timezone.utc)
+    t_reg = datetime(2026, 3, 2, 9, 31, tzinfo=ET).astimezone(timezone.utc)
+    t_aft = datetime(2026, 3, 2, 16, 1, tzinfo=ET).astimezone(timezone.utc)
+    t_end = datetime(2026, 3, 2, 20, 1, tzinfo=ET).astimezone(timezone.utc)
+
+    # When disabled, zero bells fire across full day transitions
+    for ts in (t_closed, t_pre, t_reg, t_aft, t_end):
+        c.housekeeping(ts)
+    assert bell.bells == []
+
+    # Enable rh scope with chime only, verify persistence across restart
+    saved = c.set_session_alert_settings(enabled=True, scope="rh", chime=True, notification=False)
+    assert saved == {"enabled": True, "scope": "rh", "chime": True, "notification": False}
+
+    st2 = Store(tmp_path)
+    bell2 = _BellNotifier()
+    c2 = AppController(cfg, st2, MockProvider({"AAPL": [200]}), bell2, polling_enabled=False, now_fn=lambda: t_closed)
+    assert c2.get_session_alert_settings() == saved
+
+    # First housekeeping establishes initial session (no alert on startup)
+    c2.housekeeping(t_closed)
+    assert bell2.bells == []
+    # PH open is skipped under scope='rh'
+    c2.housekeeping(t_pre)
+    assert bell2.bells == []
+    # RH open and RH close (REGULAR -> AFTER) fire
+    c2.housekeeping(t_reg)
+    c2.housekeeping(t_aft)
+    # Final CLOSED after AH is skipped under scope='rh'
+    c2.housekeeping(t_end)
+    assert [b[0] for b in bell2.bells] == ["US Regular Market Open (RH)", "US Regular Market Closed"]
+    assert all(b[2] is True and b[3] is False for b in bell2.bells)
+
+    # Verify early close REGULAR -> CLOSED also triggers RH close under scope='rh'
+    t_bf_reg = datetime(2026, 11, 27, 12, 59, tzinfo=ET).astimezone(timezone.utc)
+    c2._last_session = None
+    c2.housekeeping(t_bf_reg)
+    c2._maybe_notify_session_transition(c2._last_session, Session.CLOSED, t_bf_reg)
+    assert bell2.bells[-1][0] == "US Regular Market Closed"
+
+    # Enable scope='all' -> all 4 transitions fire
+    c2.set_session_alert_settings(enabled=True, scope="all", chime=True, notification=True)
+    bell2.bells.clear()
+    c2._last_session = None
+    c2.housekeeping(t_closed)
+    c2.housekeeping(t_pre)
+    c2.housekeeping(t_reg)
+    c2.housekeeping(t_aft)
+    c2.housekeeping(t_end)
+    assert [b[0] for b in bell2.bells] == [
+        "US Pre-Market Open (PH)",
+        "US Regular Market Open (RH)",
+        "US After-Hours Started (AH)",
+        "US Market Closed",
+    ]
+    assert c2.unacked_summary() == {"total": 0, "offline": 0, "live": 0}
+    assert st2.read_alert_log() == []
+
+    # on_wake syncs _last_session so sleeping from RH to CLOSED does not fire a stale bell
+    bell2.bells.clear()
+    c2._last_session = Session.REGULAR
+    c2.on_wake(t_end)
+    c2.housekeeping(t_end)
+    assert bell2.bells == []
+
+
+def test_bootstrap_windows_shortcuts_skips_demo_and_datadir_and_runs_once(tmp_path, monkeypatch):
+    import main
+    from models import Watchlist
+    from types import SimpleNamespace
+    from tools import startup_shortcut
+
+    calls = []
+    monkeypatch.setattr(main.sys, "platform", "win32")
+    monkeypatch.setattr(startup_shortcut, "ensure_default_shortcuts", lambda: (calls.append(1), {"startup": True, "launch_hotkey": True})[1])
+
+    st = Store(tmp_path)
+    cfg = Config()
+    st.save_watchlist(Watchlist(symbols=[]), cfg)
+    c = AppController(cfg, st, MockProvider({}), Rec(), run_call=lambda w, cb: cb(w(), None), now_fn=lambda: T0)
+
+    # Skips demo and --data-dir
+    main._bootstrap_windows_shortcuts(c, SimpleNamespace(demo=True), SimpleNamespace(data_dir=None))
+    main._bootstrap_windows_shortcuts(c, SimpleNamespace(demo=False), SimpleNamespace(data_dir=str(tmp_path)))
+    assert calls == [] and not c.shortcuts_bootstrapped()
+
+    # Runs once on live first run and marks shortcuts_bootstrapped in state.json
+    main._bootstrap_windows_shortcuts(c, SimpleNamespace(demo=False), SimpleNamespace(data_dir=None))
+    assert calls == [1] and c.shortcuts_bootstrapped() is True
+    assert Store(tmp_path).load_state()["shortcuts_bootstrapped"] is True
+
+    # Does not run again once bootstrapped
+    main._bootstrap_windows_shortcuts(c, SimpleNamespace(demo=False), SimpleNamespace(data_dir=None))
+    assert calls == [1]

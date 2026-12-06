@@ -69,3 +69,47 @@ def test_startup_shortcut_create_passes_timeout_and_capture_output(tmp_path, mon
     assert kwargs["check"] is True
     assert kwargs["timeout"] == 30
     assert kwargs["capture_output"] is True
+
+
+def test_launch_shortcut_and_ensure_defaults(tmp_path, monkeypatch):
+    sc = _load_tool("startup_shortcut")
+    monkeypatch.setenv("APPDATA", str(tmp_path))
+    pyw = sc.Path(sc.sys.executable).with_name("pythonw.exe")
+    orig_exists = sc.Path.exists
+
+    def _fake_exists(self):
+        if self == pyw:
+            return True
+        return orig_exists(self)
+
+    monkeypatch.setattr(sc.Path, "exists", _fake_exists)
+
+    runs = []
+
+    def _fake_run(cmd, **kwargs):
+        lnk = sc.Path(kwargs["env"]["SAW_LNK"])
+        lnk.parent.mkdir(parents=True, exist_ok=True)
+        lnk.write_text("lnk")
+        runs.append(dict(kwargs["env"]))
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(sc.subprocess, "run", _fake_run)
+
+    # First run creates BOTH startup and Ctrl+Alt+S launch shortcuts
+    res = sc.ensure_default_shortcuts()
+    assert res == {"startup": True, "launch_hotkey": True}
+    assert sc.is_installed() and sc.is_launch_shortcut_installed()
+    assert len(runs) == 2
+    by_lnk = {r["SAW_LNK"]: r for r in runs}
+    assert by_lnk[str(sc.shortcut_path())]["SAW_HOTKEY"] == ""
+    assert by_lnk[str(sc.launch_shortcut_path())]["SAW_HOTKEY"] == "Ctrl+Alt+S"
+
+    # Second run is idempotent with zero PowerShell invocations
+    res2 = sc.ensure_default_shortcuts()
+    assert res2 == {"startup": True, "launch_hotkey": True}
+    assert len(runs) == 2
+
+    # Removal cleans launch shortcut
+    assert sc.remove_launch_shortcut() is True
+    assert not sc.is_launch_shortcut_installed()
+    assert sc.remove_launch_shortcut() is False

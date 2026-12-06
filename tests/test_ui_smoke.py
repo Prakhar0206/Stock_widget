@@ -957,3 +957,71 @@ def test_l16_editor_no_unused_imports_and_widget_no_zone_tag():
     assert unused == []
     w_src = (root_dir / "ui" / "widget.py").read_text(encoding="utf-8")
     assert "zone_tag" not in w_src
+
+
+def test_edit_panel_settings_dialog_toggles_shortcuts_and_session_alerts(app, monkeypatch):
+    from tools import startup_shortcut
+    from ui.settings import SettingsDialog
+
+    root, ctrl, view, layer, st, quits = app
+
+    ops_state = {"startup": True, "hotkey": False, "calls": []}
+    monkeypatch.setattr(startup_shortcut, "is_installed", lambda: ops_state["startup"])
+    monkeypatch.setattr(startup_shortcut, "create_startup_shortcut", lambda: (ops_state.__setitem__("startup", True), ops_state["calls"].append("create_startup"))[0])
+    monkeypatch.setattr(startup_shortcut, "remove", lambda: (ops_state.__setitem__("startup", False), ops_state["calls"].append("remove_startup"))[0])
+    monkeypatch.setattr(startup_shortcut, "is_launch_shortcut_installed", lambda: ops_state["hotkey"])
+    monkeypatch.setattr(startup_shortcut, "create_launch_shortcut", lambda hotkey="Ctrl+Alt+S": (ops_state.__setitem__("hotkey", True), ops_state["calls"].append(("create_hotkey", hotkey)))[0])
+    monkeypatch.setattr(startup_shortcut, "remove_launch_shortcut", lambda: (ops_state.__setitem__("hotkey", False), ops_state["calls"].append("remove_hotkey"))[0])
+
+    view.enter_edit()
+    assert view.panel.btn_settings.cget("text") == "⚙ Settings"
+    view.panel.btn_settings.invoke()
+    root.update()
+    dlg = view.panel._settings_dlg
+    assert isinstance(dlg, SettingsDialog) and dlg.winfo_exists()
+
+    # Initial states: shortcuts synced from ops; session alerts disabled by default with sub-controls disabled
+    assert dlg.v_startup.get() is True
+    assert dlg.v_hotkey.get() is False
+    assert dlg.v_sess_enabled.get() is False
+    assert str(dlg.rb_rh.cget("state")) == "disabled"
+    assert str(dlg.cb_chime.cget("state")) == "disabled"
+
+    # Toggle Ctrl+Alt+S shortcut ON and Startup OFF
+    dlg.cb_hotkey.invoke()
+    dlg.cb_startup.invoke()
+    assert ("create_hotkey", "Ctrl+Alt+S") in ops_state["calls"]
+    assert "remove_startup" in ops_state["calls"]
+    assert ops_state["hotkey"] is True and ops_state["startup"] is False
+
+    # Enable Market Session Alerts -> All sessions -> chime ON, notif OFF
+    dlg.cb_sess_enabled.invoke()
+    assert str(dlg.rb_all.cget("state")) == "normal"
+    dlg.rb_all.invoke()
+    dlg.cb_notif.invoke()
+    root.update()
+
+    assert ctrl.get_session_alert_settings() == {
+        "enabled": True,
+        "scope": "all",
+        "chime": True,
+        "notification": False,
+    }
+    assert dlg.lbl_status.cget("text") == "Saved"
+
+    # Close and reopen SettingsDialog -> persisted session alert choices & synced shortcut states reload
+    dlg.btn_close.invoke()
+    root.update()
+    view.panel.btn_settings.invoke()
+    root.update()
+    dlg2 = view.panel._settings_dlg
+    assert dlg2.v_startup.get() is False
+    assert dlg2.v_hotkey.get() is True
+    assert dlg2.v_sess_enabled.get() is True
+    assert dlg2.v_scope.get() == "all"
+    assert dlg2.v_chime.get() is True
+    assert dlg2.v_notif.get() is False
+
+    # Exiting edit mode destroys SettingsDialog cleanly without breaking Exit edit mode invariant
+    view.exit_edit()
+    assert not dlg2.winfo_exists()
