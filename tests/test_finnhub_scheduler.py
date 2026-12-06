@@ -354,3 +354,61 @@ def test_adaptive_scheduler_rh_extended_key_degradation_and_status_throttle():
     p.fetch_quotes = fail_fetch
     net_delays = [sc.poll_once() for _ in range(4)]
     assert net_delays == [2.0, 4.0, 8.0, 15.0]
+
+
+def test_hybrid_ws_relaxes_rest_after_initial_seed_and_falls_back_on_disconnect_and_all_quarantined():
+    from dataclasses import replace
+    from market_clock import ET
+
+    epoch = [1000.0]
+    clock_m = [100.0]
+    t_now = [datetime(2026, 10, 14, 15, 0, tzinfo=timezone.utc)]  # REGULAR
+    ws_live = [True]
+
+    class _Sess(FakeSession):
+        def get(self, url, params=None, timeout=None):
+            if url.endswith("/stock/market-status"):
+                return Resp(200, {"exchange": "US", "holiday": None, "isOpen": True, "session": "regular", "t": 1})
+            return Resp(200, QUOTE)
+
+    p = FinnhubProvider(
+        ["k1", "k2", "k3", "k4"],
+        session=_Sess([]),
+        now_fn=lambda: t_now[0],
+        sleep_fn=lambda _s: None,
+        clock_fn=lambda: clock_m[0],
+    )
+    syms = [f"S{i}" for i in range(11)]
+    q = queue.Queue()
+    cfg = replace(Config(), poll_seconds=15, num_keys=4, adaptive_polling=True)
+    sc = Scheduler(
+        p, lambda: syms, q, cfg, now_fn=lambda: t_now[0],
+        jitter_fn=lambda: 0.0, epoch_fn=lambda: epoch[0],
+        ws_live_fn=lambda: ws_live[0],
+    )
+
+    # First poll always completes initial seeding before relaxing REST to 60s
+    d1 = sc.poll_once()
+    assert d1 == 60.0 and sc.current_poll_seconds == 60
+    drain(q)
+
+    # If WebSocket disconnects -> snaps right back to 4s adaptive REST
+    ws_live[0] = False
+    d2 = sc.poll_once()
+    assert sc.current_poll_seconds == 4 and d2 == 4.0
+    drain(q)
+
+    # Extended hours stays at 12s even if ws_live_fn returned True
+    ws_live[0] = True
+    t_now[0] = datetime(2026, 10, 14, 17, 0, tzinfo=ET).astimezone(timezone.utc)
+    d3 = sc.poll_once()
+    assert sc.current_poll_seconds == 12 and d3 == 12.0
+    drain(q)
+
+    # Phase 1 audit fix: when ALL keys are quarantined (usable==0), RateLimited waits >= 15s (not 3-4s)
+    t_now[0] = datetime(2026, 10, 14, 15, 5, tzinfo=timezone.utc)
+    ws_live[0] = False
+    for k in ("k1", "k2", "k3", "k4"):
+        p.quarantined_until[k] = clock_m[0] + 60.0
+    d_rl = sc.poll_once()
+    assert d_rl >= 15.0

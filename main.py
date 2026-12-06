@@ -321,7 +321,7 @@ def run(argv=None) -> None:
     except BaseException as exc:
         _record_early_startup_failure(early_stderr, exc, folder)
         raise
-    res = {"mutex": MutexGuard(raw_mutex), "sched": None, "layer": None, "ctrl": None, "root": None,
+    res = {"mutex": MutexGuard(raw_mutex), "ws": None, "sched": None, "layer": None, "ctrl": None, "root": None,
            "provider": None, "notifier": None, "view": None, "q": None, "done": False, "restart": False}
 
     def step(label, fn):                        # one failing teardown step must not skip the rest
@@ -353,6 +353,8 @@ def run(argv=None) -> None:
         step("notifier", _stop_notifier)
         if res["view"] is not None:
             step("view cleanup", res["view"].cleanup)
+        if res["ws"] is not None:
+            step("websocket", res["ws"].close)
         if res["sched"] is not None:
             stop_fn = getattr(res["sched"], "stop", None)
             if callable(stop_fn):
@@ -420,6 +422,36 @@ def run(argv=None) -> None:
         res["sched"] = sched
         sched.provider_session = rt.session_override
         ctrl.run_call, ctrl.poll_now = sched.run_call, sched.request_now
+        if not rt.demo and rt.polling and hasattr(rt.provider, "_keys") and rt.num_keys > 0:
+            from providers.finnhub_ws import FinnhubWebSocketStream
+
+            def _ws_keys():
+                all_keys = list(getattr(rt.provider, "_keys", []) or [])
+                pool_fn = getattr(rt.provider, "pool_status", None)
+                if callable(pool_fn):
+                    bad = {k["num"] for k in pool_fn() if k.get("state") == "rejected"}
+                    healthy = [key for idx, key in enumerate(all_keys, start=1) if idx not in bad]
+                    if healthy:
+                        return healthy
+                return all_keys
+
+            def _is_rh_active():
+                return bool(ctrl.session(utcnow()) == Session.REGULAR)
+
+            ws_stream = FinnhubWebSocketStream(
+                _ws_keys,
+                ctrl.symbols,
+                ctrl.seed_tick_for,
+                _is_rh_active,
+                q,
+                enabled=ctrl.get_ws_streaming_enabled(),
+                on_disconnect=sched.request_now,
+            )
+            res["ws"] = ws_stream
+            ctrl.ws_stream = ws_stream
+            sched.ws_live_fn = ws_stream.is_streaming_live
+            ctrl.on_ws_setting_changed = lambda on: (ws_stream.set_enabled(on), sched.request_now())
+            ctrl.on_symbols_changed = ws_stream.sync_symbols
 
         def quit_app():
             shutdown()
@@ -454,6 +486,8 @@ def run(argv=None) -> None:
         ctrl.start_offline_catchup(utcnow())
         if rt.polling:
             sched.start()
+            if res["ws"] is not None:
+                res["ws"].start()
 
         last_beat = [time.monotonic()]
 
@@ -506,6 +540,8 @@ def run(argv=None) -> None:
                 if layer.wake_pending or now - last_beat[0] > WAKE_GAP_S:
                     layer.wake_pending = False
                     ctrl.on_wake(utcnow())
+                    if res["ws"] is not None:
+                        res["ws"].on_wake()
                 last_beat[0] = now
                 ctrl.housekeeping(utcnow())
                 forward_pool_notices(rt.provider, ctrl.warnings)

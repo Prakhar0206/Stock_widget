@@ -915,3 +915,43 @@ def test_throttled_state_saves_flush_on_alerts_interval_and_shutdown(tmp_path, m
     c.mark_shutdown(T0 + timedelta(seconds=65))
     assert len(save_calls) == 4 and c._state_dirty is False
     assert Store(tmp_path).load_state()["last_regular"]["AAPL"]["price"] == "213.75"
+
+
+def test_ws_streaming_preference_seed_tick_and_live_ws_tooltip(tmp_path):
+    st = Store(tmp_path)
+    write(st.watchlist_path, EXAMPLE)
+    c = AppController(Config(), st, MockProvider({}), Rec(st), now_fn=lambda: T0)
+
+    # Default enabled is True; toggles persist and fire callback
+    assert c.get_ws_streaming_enabled() is True
+    cb_calls = []
+    sym_calls = []
+    c.on_ws_setting_changed = cb_calls.append
+    c.on_symbols_changed = lambda: sym_calls.append(1)
+
+    assert c.set_ws_streaming_enabled(False) is False
+    assert st.load_state()["ws_streaming"] is False
+    assert cb_calls == [False]
+
+    c2 = AppController(Config(), Store(tmp_path), MockProvider({}), Rec(st), now_fn=lambda: T0)
+    assert c2.get_ws_streaming_enabled() is False
+
+    # Seed tick builds from state on cold start & add/remove triggers on_symbols_changed
+    feed(c, T0, AAPL=("205.00", "198.00"))
+    c.mark_shutdown(T0 + timedelta(seconds=5))
+    c3 = AppController(Config(), Store(tmp_path), MockProvider({}), Rec(st), now_fn=lambda: T0)
+    seed = c3.seed_tick_for("AAPL")
+    assert seed is not None and seed.price == Dc("205.00") and seed.prev_close == Dc("198.00")
+
+    c.add_stock(StockConfig("MSFT", "WATCH"))
+    c.remove_stock("MSFT")
+    assert sym_calls == [1, 1]
+
+    # Status strip tooltip reports "Live (WS)" when live WebSocket streaming is active
+    class _WsStub:
+        def status(self):
+            return {"available": True, "enabled": True, "connected": True, "streaming_live": True, "subscribed": 2, "active_key_num": 1}
+    c.ws_stream = _WsStub()
+    assert c.is_ws_streaming_live() is True
+    strip = c.status_strip(T0)
+    assert strip.heartbeat_tooltip == "Live (WS), updated 0s ago"

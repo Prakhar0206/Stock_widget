@@ -213,7 +213,7 @@ class _Runtime:
     def __init__(self):
         self.filter = PriceFilter()
         self.prev_price: Optional[Decimal] = None
-        self.history: deque[tuple[datetime, Decimal]] = deque(maxlen=6000)
+        self.history: deque[tuple[datetime, Decimal]] = deque(maxlen=30000)
         self.confirm: dict[str, int] = {}
 
     @property

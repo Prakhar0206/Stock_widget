@@ -12,12 +12,13 @@ from typing import Callable, Optional
 
 from config import BudgetError, Config, adaptive_poll_seconds, check_budget, min_poll_seconds
 from data_checks import Backoff
-from market_clock import MarketCalendar, is_active_session, resolve_session, utcnow
+from market_clock import MarketCalendar, Session, is_active_session, resolve_session, utcnow
 from providers.base import MalformedResponse, NetworkFailure, ProviderError, QuoteProvider, RateLimited
 
 log = logging.getLogger("saw.scheduler")
 CLOSED_POLL_S = 900            # outside the regular session: every 15 minutes, display only
 STATUS_POLL_S = 60.0           # throttle /stock/market-status calls when polling faster than 15s
+WS_REST_RECONCILE_S = 60       # slow background REST reconciliation while WebSocket streams RH live
 
 
 def next_delay(regular: bool, now_epoch: float, poll_seconds: int, jitter: float,
@@ -44,24 +45,37 @@ class Scheduler(threading.Thread):
 
     def __init__(self, provider: QuoteProvider, get_symbols: Callable[[], list], out: queue.Queue,
                  cfg: Config, calendar: MarketCalendar = None, now_fn=utcnow,
-                 jitter_fn=lambda: random.uniform(0, 2.0), epoch_fn=time.time):
+                 jitter_fn=lambda: random.uniform(0, 2.0), epoch_fn=time.time,
+                 ws_live_fn: Optional[Callable[[], bool]] = None):
         super().__init__(daemon=True, name="poller")
         self.provider, self.get_symbols, self.out, self.cfg = provider, get_symbols, out, cfg
         self.calendar = calendar or MarketCalendar()
         self.now_fn, self.jitter_fn, self.epoch_fn = now_fn, jitter_fn, epoch_fn
+        self.ws_live_fn = ws_live_fn
         self.backoff = Backoff()
         self._wake = threading.Event()
         self._stop_evt = threading.Event()   # NOT `_stop`: that name is Thread's own internal method
         self.provider_session = None            # set by the controller when the provider says otherwise
         self._last_status_at: Optional[datetime] = None
         self._last_session: Optional[Session] = None
+        self._completed_polls: int = 0
         self.current_poll_seconds: int = int(cfg.poll_seconds)
+
+    def _ws_reconcile_active(self, session: Session) -> bool:
+        if self._completed_polls < 1 or session != Session.REGULAR or not callable(self.ws_live_fn):
+            return False
+        try:
+            return bool(self.ws_live_fn())
+        except Exception:
+            return False
 
     def effective_poll_seconds(self, symbol_count: int, session: Session) -> int:
         """Target poll interval in seconds for the current session and usable key count."""
         extended = getattr(self.cfg, "extended_hours", True)
         if not is_active_session(session, extended):
             return CLOSED_POLL_S
+        if self._ws_reconcile_active(session):
+            return WS_REST_RECONCILE_S
         if not getattr(self.cfg, "adaptive_polling", False):
             return int(self.cfg.poll_seconds)
         usable_fn = getattr(self.provider, "usable_key_count", None)
@@ -201,6 +215,10 @@ class Scheduler(threading.Thread):
             # Multi-key slot rotation pauses until the next slot when all keys fail;
             # single-key retains exponential backoff compatibility.
             if num_keys > 1:
+                if adaptive and active:
+                    usable_fn = getattr(self.provider, "usable_key_count", None)
+                    if callable(usable_fn) and usable_fn() == 0:
+                        return max(15.0, _next_delay_after_attempt())
                 return _next_delay_after_attempt()
             delay = float(self.backoff.next_delay())
             return min(_calc_nominal(), delay) if not active else delay
@@ -244,5 +262,6 @@ class Scheduler(threading.Thread):
                 except Exception as exc:
                     log.info("market status unavailable: %s", type(exc).__name__)
         self._last_session = session
+        self._completed_polls += 1
         self.out.put(("ticks", ticks, ticks_now))
         return _next_delay_after_attempt()

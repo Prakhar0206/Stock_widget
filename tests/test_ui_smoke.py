@@ -1179,3 +1179,64 @@ def test_api_keys_status_dialog_displays_adaptive_poll_cadence(app, monkeypatch)
     root.update()
     assert d_fixed.lbl_cadence.cget("text") == "Poll cadence: Fixed (15s)"
     d_fixed.destroy()
+
+
+def test_settings_ws_toggle_heartbeat_throttle_and_hybrid_cadence_label(app, monkeypatch):
+    from dataclasses import replace
+    from ui.editor import ApiKeysStatusDialog
+    from ui.settings import SettingsDialog
+
+    root, ctrl, view, layer, st, quits = app
+
+    # Settings dialog exposes Live 1-second WebSocket streaming toggle and persists choice
+    view.enter_edit()
+    dlg = SettingsDialog(root, ctrl)
+    root.update()
+    assert dlg.v_ws.get() is True
+    dlg.cb_ws.invoke()
+    root.update()
+    assert ctrl.get_ws_streaming_enabled() is False
+    assert dlg.lbl_status.cget("text") == "Saved"
+    dlg.destroy()
+
+    dlg2 = SettingsDialog(root, ctrl)
+    root.update()
+    assert dlg2.v_ws.get() is False
+    dlg2.destroy()
+    view.exit_edit()
+
+    # Heartbeat sonar pulse throttles rapid 1s automatic calls but manual pulse_heartbeat() always fires
+    t_now = [100.0]
+    import ui.widget as w_mod
+    monkeypatch.setattr(w_mod.time, "monotonic", lambda: t_now[0])
+    view.render()
+    view._last_pulse_mono = 0.0
+    view._trigger_heartbeat_pulse()
+    assert view._last_pulse_mono == 100.0
+    t_now[0] = 101.0
+    view._trigger_heartbeat_pulse()
+    assert view._last_pulse_mono == 100.0  # suppressed within 4s window
+    t_now[0] = 104.5
+    view._trigger_heartbeat_pulse()
+    assert view._last_pulse_mono == 104.5  # allowed after >=4s
+    t_now[0] = 105.0
+    view.pulse_heartbeat()
+    assert view._last_pulse_mono == 105.0  # forced manual pulse always runs
+
+    # ApiKeysStatusDialog displays Live ~1s WebSocket label when ws_streaming_live is True
+    monkeypatch.setattr(
+        ctrl.provider, "pool_status",
+        lambda: [{"num": 1, "label": "key #1", "state": "ok", "retry_in_s": 0.0, "calls": 5}],
+        raising=False,
+    )
+    monkeypatch.setattr(ctrl.provider, "usable_key_count", lambda: 1, raising=False)
+    monkeypatch.setattr(ctrl.provider, "key_source", "environment", raising=False)
+    ctrl.cfg = replace(ctrl.cfg, adaptive_polling=True, poll_seconds=15, num_keys=1)
+    ctrl.ws_stream = type("WS", (), {"status": lambda self: {
+        "available": True, "enabled": True, "connected": True,
+        "streaming_live": True, "subscribed": 2, "active_key_num": 1,
+    }})()
+    d_ws = ApiKeysStatusDialog(root, ctrl)
+    root.update()
+    assert "Live ~1s WebSocket (RH)" in d_ws.lbl_cadence.cget("text")
+    d_ws.destroy()

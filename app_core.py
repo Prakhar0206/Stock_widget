@@ -171,6 +171,9 @@ class AppController:
         self._last_active_saved_at: Optional[datetime] = None
         self._last_state_saved_at: Optional[datetime] = None
         self._state_dirty: bool = False
+        self.ws_stream = None
+        self.on_ws_setting_changed: Optional[Callable[[bool], None]] = None
+        self.on_symbols_changed: Optional[Callable[[], None]] = None
         add_ack = getattr(self.notifier, "add_ack_listener", None)
         if callable(add_ack):
             add_ack(self.acknowledge_live_events)
@@ -828,6 +831,11 @@ class AppController:
         self._save_state()
         self._notify_quote_listeners()
         self._notify_inbox_listeners()
+        if callable(self.on_symbols_changed):
+            try:
+                self.on_symbols_changed()
+            except Exception:
+                log.exception("on_symbols_changed failed")
         return True
 
     def housekeeping(self, now: datetime) -> None:
@@ -1060,6 +1068,11 @@ class AppController:
         self._commit(cand)
         self.engine.remove_stock(stock.symbol)       # new stock: its first reading only sets state
         self._notify_quote_listeners()
+        if callable(self.on_symbols_changed):
+            try:
+                self.on_symbols_changed()
+            except Exception:
+                log.exception("on_symbols_changed failed")
         self.poll_now()
 
     def update_stock(self, new: StockConfig, choices: Optional[dict] = None) -> None:
@@ -1093,6 +1106,11 @@ class AppController:
         self._save_state()
         self._notify_quote_listeners()
         self._notify_inbox_listeners()
+        if callable(self.on_symbols_changed):
+            try:
+                self.on_symbols_changed()
+            except Exception:
+                log.exception("on_symbols_changed failed")
 
     def save_alert(self, symbol: str, alert: Alert, choice: Optional[str] = None) -> None:
         """Immediately add or update a single alert on `symbol` and persist atomically."""
@@ -1131,6 +1149,11 @@ class AppController:
         self._save_state()
         self._notify_quote_listeners()
         self._notify_inbox_listeners()
+        if callable(self.on_symbols_changed):
+            try:
+                self.on_symbols_changed()
+            except Exception:
+                log.exception("on_symbols_changed failed")
 
     def delete_alert(self, symbol: str, alert_id: str) -> None:
         """Immediately remove an alert from `symbol` and persist atomically."""
@@ -1144,6 +1167,11 @@ class AppController:
         self._save_state()
         self._notify_quote_listeners()
         self._notify_inbox_listeners()
+        if callable(self.on_symbols_changed):
+            try:
+                self.on_symbols_changed()
+            except Exception:
+                log.exception("on_symbols_changed failed")
 
     def toggle_alert(self, symbol: str, alert_id: str, enabled: bool) -> None:
         """Immediately enable/disable an alert (re-arming DONE/EXPIRED alerts) and persist."""
@@ -1168,6 +1196,11 @@ class AppController:
         self._save_state()
         self._notify_quote_listeners()
         self._notify_inbox_listeners()
+        if callable(self.on_symbols_changed):
+            try:
+                self.on_symbols_changed()
+            except Exception:
+                log.exception("on_symbols_changed failed")
 
     def alert_status_label(self, symbol: str, alert: Alert) -> str:
         if not alert.enabled:
@@ -1193,6 +1226,11 @@ class AppController:
         self._save_state()
         self._notify_quote_listeners()
         self._notify_inbox_listeners()
+        if callable(self.on_symbols_changed):
+            try:
+                self.on_symbols_changed()
+            except Exception:
+                log.exception("on_symbols_changed failed")
 
     def _save_state(self, now: Optional[datetime] = None, *, active_touched: bool = False) -> None:
         try:
@@ -1253,6 +1291,73 @@ class AppController:
     def symbols(self) -> list:
         return [s.symbol for s in self.wl.symbols]
 
+    def get_ws_streaming_enabled(self) -> bool:
+        val = self.engine.state.get("ws_streaming")
+        if isinstance(val, bool):
+            return val
+        return True
+
+    def set_ws_streaming_enabled(self, enabled: bool) -> bool:
+        on = bool(enabled)
+        self.engine.state["ws_streaming"] = on
+        self._save_state()
+        cb = self.on_ws_setting_changed
+        if callable(cb):
+            try:
+                cb(on)
+            except Exception:
+                log.exception("on_ws_setting_changed failed")
+        return on
+
+    def get_ws_status(self) -> dict:
+        ws = self.ws_stream
+        if ws is not None and callable(getattr(ws, "status", None)):
+            try:
+                return dict(ws.status())
+            except Exception:
+                pass
+        return {
+            "available": False,
+            "enabled": self.get_ws_streaming_enabled(),
+            "connected": False,
+            "streaming_live": False,
+            "subscribed": 0,
+            "active_key_num": None,
+        }
+
+    def is_ws_streaming_live(self) -> bool:
+        return bool(self.get_ws_status().get("streaming_live", False))
+
+    def seed_tick_for(self, symbol: str) -> Optional[PriceTick]:
+        sym = str(symbol).strip().upper()
+        row = self.rows.get(sym)
+        if row is not None and row.tick is not None and row.tick.price > 0:
+            return row.tick
+        ss = (self.engine.state.get("symbols") or {}).get(sym) or {}
+        last_reg = (self.engine.state.get("last_regular") or {}).get(sym) or {}
+        px = _safe_dec(ss.get("last_price")) or _safe_dec(last_reg.get("price")) or _safe_dec(ss.get("reg_price"))
+        pc = _safe_dec(ss.get("prev_close")) or _safe_dec(last_reg.get("prev_close"))
+        pre_p = row.pre_price if (row and row.pre_price) else _safe_dec(ss.get("pre_price"))
+        reg_p = row.reg_price if (row and row.reg_price) else _safe_dec(ss.get("reg_price"))
+        ah_p = row.ah_price if (row and row.ah_price) else _safe_dec(ss.get("ah_price"))
+        if px is None and pc is None and pre_p is None and reg_p is None and ah_p is None:
+            return None
+        return PriceTick(
+            symbol=sym,
+            price=px or Decimal(0),
+            prev_close=pc,
+            change=None,
+            change_pct=None,
+            day_high=None,
+            day_low=None,
+            provider_time=None,
+            fetched_at=utcnow(),
+            source="state_seed",
+            pre_price=pre_p,
+            reg_price=reg_p,
+            ah_price=ah_p,
+        )
+
     def poll_cadence_info(self) -> dict:
         """Current target poll cadence for Regular Hours and Extended Hours."""
         adaptive = bool(getattr(self.cfg, "adaptive_polling", False))
@@ -1268,12 +1373,17 @@ class AppController:
         else:
             rh_s = int(getattr(self.cfg, "poll_seconds", 60) or 60)
             ext_s = rh_s
+        ws_st = self.get_ws_status()
         return {
             "adaptive": adaptive,
             "stocks": stocks,
             "usable_keys": usable_keys,
             "rh_seconds": rh_s,
             "ext_seconds": ext_s,
+            "ws_enabled": bool(ws_st.get("enabled", False)),
+            "ws_connected": bool(ws_st.get("connected", False)),
+            "ws_streaming_live": bool(ws_st.get("streaming_live", False)),
+            "ws_available": bool(ws_st.get("available", False)),
         }
 
     def key_pool_info(self) -> dict:
@@ -1534,7 +1644,8 @@ class AppController:
             else:
                 if self.last_heartbeat_at is not None:
                     age_s = max(0, int((now - self.last_heartbeat_at).total_seconds()))
-                    hb_tooltip = f"Live, updated {age_s}s ago"
+                    live_lbl = "Live (WS)" if self.is_ws_streaming_live() else "Live"
+                    hb_tooltip = f"{live_lbl}, updated {age_s}s ago"
                 else:
                     hb_tooltip = "Live, waiting for first update"
 

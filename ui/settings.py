@@ -178,6 +178,34 @@ class SettingsDialog(tk.Toplevel):
             wraplength=420,
         ).pack(fill="x", padx=12, pady=(4, 10))
 
+        # ---- Section 3: Live Price Feed ----
+        sec3 = tk.Frame(self, bg=BG2, highlightthickness=1, highlightbackground="#383838")
+        sec3.pack(fill="x", padx=14, pady=(0, 10))
+        label(sec3, "Live Price Feed", fg=FG, bold=True, bg=BG2).pack(
+            anchor="w", padx=12, pady=(10, 4)
+        )
+        ws_fn = getattr(self.ctrl, "get_ws_streaming_enabled", None)
+        ws_on = bool(ws_fn()) if callable(ws_fn) else True
+        self.v_ws = tk.BooleanVar(value=ws_on)
+        self.cb_ws = tk.Checkbutton(
+            sec3,
+            text="Live 1-second WebSocket streaming (Regular Hours)",
+            variable=self.v_ws,
+            command=self._on_toggle_ws,
+            **cb_kw,
+        )
+        self.cb_ws.pack(fill="x", padx=10, pady=(2, 4))
+        tk.Label(
+            sec3,
+            text="Streams live RH trades on 1 key (up to 50 stocks); falls back to adaptive REST automatically and uses Yahoo/REST for PH & AH.",
+            bg=BG2,
+            fg=MUTED,
+            font=("Segoe UI", 9),
+            anchor="w",
+            justify="left",
+            wraplength=420,
+        ).pack(fill="x", padx=12, pady=(0, 10))
+
         # ---- Footer ----
         foot = tk.Frame(self, bg=BG)
         foot.pack(fill="x", padx=14, pady=(0, 12))
@@ -237,6 +265,12 @@ class SettingsDialog(tk.Toplevel):
             chime=bool(self.v_chime.get()),
             notification=bool(self.v_notif.get()),
         )
+        self.lbl_status.config(text="Saved", fg=GREEN)
+
+    def _on_toggle_ws(self) -> None:
+        fn = getattr(self.ctrl, "set_ws_streaming_enabled", None)
+        if callable(fn):
+            fn(bool(self.v_ws.get()))
         self.lbl_status.config(text="Saved", fg=GREEN)
 
     def _close(self) -> None:

@@ -39,6 +39,7 @@ TOGGLE_W, TOGGLE_H, TOGGLE_GAP = 32, 16, 12      # Mini Tracker switch (far righ
 TOGGLE_OFF = {"track": BG2, "outline": MUTED, "thumb": FG, "thumb_outline": ""}
 TOGGLE_ON = {"track": ACCENT, "outline": ACCENT, "thumb": "#FFFFFF", "thumb_outline": ""}
 IDLE_EDIT_S = 60
+HEARTBEAT_MIN_PULSE_GAP_S = 4.0
 _EDIT_DIALOG_TYPES = (AddStockDialog, AlertDialog, ApiKeysStatusDialog, ChoiceDialog, SettingsDialog)
 MAX_NICKNAME_CHARS = 16
 _STATIC_TOOLTIP_TAGS = (
@@ -413,6 +414,7 @@ class WidgetView:
         self._mini_init_job = None
         self._cleaned_up = False
         self._last_seen_heartbeat = None
+        self._last_pulse_mono: float = 0.0
         self._last_render_sig = None
         self._clock_str = ""
         self._clock_slot_w = 0
@@ -859,10 +861,14 @@ class WidgetView:
 
     def pulse_heartbeat(self):
         """Manually trigger the pulse animation (useful for testing or demo)."""
-        self._trigger_heartbeat_pulse()
+        self._trigger_heartbeat_pulse(force=True)
 
-    def _trigger_heartbeat_pulse(self) -> None:
+    def _trigger_heartbeat_pulse(self, *, force: bool = False) -> None:
         """Trigger an expanding sonar ripple and organic core bloom on fetch."""
+        if not force:
+            now_m = time.monotonic()
+            if self._last_pulse_mono and (now_m - self._last_pulse_mono) < HEARTBEAT_MIN_PULSE_GAP_S:
+                return
         if self._pulse_job is not None:
             try:
                 self.root.after_cancel(self._pulse_job)
@@ -872,6 +878,7 @@ class WidgetView:
 
         if self.editing or self._hb_core_id is None:
             return
+        self._last_pulse_mono = time.monotonic()
 
         cx, cy = self._hb_center
         base_r = self._hb_base_r

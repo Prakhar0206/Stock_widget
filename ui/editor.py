@@ -1569,7 +1569,11 @@ class ApiKeysStatusDialog(tk.Toplevel):
             ext_s = int(cadence.get("ext_seconds", rh_s))
             n_stocks = int(cadence.get("stocks", 0))
             stock_lbl = f"{n_stocks} stock{'s' if n_stocks != 1 else ''}"
-            if cadence.get("adaptive"):
+            if cadence.get("ws_streaming_live"):
+                cad_txt = f"Poll cadence: Live ~1s WebSocket (RH) · {ext_s}s PH/AH · {rh_s}s REST fallback"
+            elif cadence.get("ws_enabled") and cadence.get("ws_available"):
+                cad_txt = f"Poll cadence: Hybrid (~1s WS in RH · ~{rh_s}s RH / {ext_s}s PH/AH REST)"
+            elif cadence.get("adaptive"):
                 cad_txt = f"Poll cadence: Adaptive (~{rh_s}s RH · {ext_s}s PH/AH for {stock_lbl})"
             else:
                 cad_txt = f"Poll cadence: Fixed ({rh_s}s)"

@@ -2,7 +2,7 @@
 
 [![Platform](https://img.shields.io/badge/Platform-Windows%2010%20%7C%2011-0078D6?logo=windows&logoColor=white)](https://microsoft.com/windows)
 [![Python](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)](https://python.org)
-[![Tests](https://img.shields.io/badge/Tests-381%20Passed-brightgreen?logo=pytest&logoColor=white)](https://pytest.org)
+[![Tests](https://img.shields.io/badge/Tests-388%20Passed-brightgreen?logo=pytest&logoColor=white)](https://pytest.org)
 [![License](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Zero Cloud](https://img.shields.io/badge/Privacy-100%25%20Local%20%26%20Redacted-success)](README.md#privacy--security)
 
@@ -67,11 +67,12 @@ An ultra-responsive, privacy-focused desktop Heads-Up Display (HUD) and alert en
 * **Separate Session Columns**: The main desktop HUD and Edit Mode display dedicated Pre-Market (`PH`), Regular Hours (`RH`), and After-Hours (`AH`) columns alongside the latest directional change (`▲`/`▼` `%`). Active session numbers highlight while closed markets switch to a calm, uniform silver/muted off-hours palette.
 * **Yahoo Finance Supplementation**: When `extended_hours` is enabled in `Config` (on by default), Yahoo Finance extended-hours chart metadata and 1-minute extended-session bars supplement Finnhub quotes so `PH`, `RH`, and `AH` display live extended prices and retain the last trading day's session closes across `CLOSED`, `PRE`, `REGULAR`, and `AFTER` (with 15-minute cached backfill during `REGULAR`).
 
-### 🚀 High-Frequency Finnhub Key Pool & Adaptive REST Polling
-* **Adaptive Live Cadence**: Automatically calculates the fastest safe polling interval from your live healthy key count (`keys × 48` calls/min budget) and watchlist size—with a **3-second floor** in Regular Hours (`RH`, e.g., **4 seconds** for 11 stocks on 4 keys) and a **12-second floor** in Extended Hours (`PH`/`AH`) matching Yahoo's 12s extended-hours cache, dynamically adapting when stocks or keys change (opt out via `"adaptive_polling": false` in `config.json`).
+### 🚀 Hybrid 1-Second WebSocket Streaming & Adaptive REST Key Pool
+* **Live ~1-Second WebSocket Streaming (`RH`)**: Uses `websocket-client` on 1 healthy Finnhub key (up to 50 stocks) during Regular Hours with **1-second coalescing**, **SIP condition-code filtering** (ignores Form T, stale/out-of-sequence, VWAP/prior-reference prints, and >5% odd-lot spikes), full-day 30,000-point `moving_*` history buffers, calm **4-second heartbeat breathing**, and a toggle inside **`⚙ Settings`** (**Live 1-second WebSocket streaming (Regular Hours)**).
+* **Zero-Downtime Adaptive REST Fallback & Reconciliation**: While WebSocket streams live in `RH`, background REST relaxes to 60s reconciliation (preserving `prev_close`, `PH`, and `AH`); if the socket drops or is disabled, polling immediately snaps back to Adaptive REST, dynamically computing the fastest safe interval from live healthy keys × watchlist size (**3s floor** in `RH`—e.g. **4s** for 11 stocks on 4 keys—and **12s floor** in `PH`/`AH` matching Yahoo's 12s cache).
 * **Smart Quota & SSD Conservation**: Throttles `/stock/market-status` checks to once every 60s when polling faster than 15s, and batches routine price-only `state.json` disk writes to every 30s while saving alerts, edits, and shutdown state immediately.
-* **Equal Round-Robin Rotation & Partial Failover**: Distributes batches evenly across your Finnhub key pool (`FINNHUB_API_KEY`, `FINNHUB_API_KEYS`, `FINNHUB_API_KEY_1`..`10`, or `config.json` `api_keys`). If a key throttles mid-batch, partial quotes are kept and remaining stocks immediately fail over to the next healthy key.
-* **Per-Key Progressive Backoff & Read-Only Status Modal**: Exponential 429 cooldowns (`60s` $\to$ `120s` $\to$ `240s`), 401/403 rejected key isolation with automatic recovery, and a read-only **API Keys & Status** viewer in Edit Mode showing live adaptive poll cadence, key source, pool health, and per-key call counts.
+* **Equal Round-Robin Rotation & Partial Failover**: Distributes REST batches evenly across your Finnhub key pool (`FINNHUB_API_KEY`, `FINNHUB_API_KEYS`, `FINNHUB_API_KEY_1`..`10`, or `config.json` `api_keys`). If a key throttles mid-batch, partial quotes are kept and remaining stocks immediately fail over to the next healthy key.
+* **Per-Key Progressive Backoff & Read-Only Status Modal**: Exponential 429 cooldowns (`60s` $\to$ `120s` $\to$ `240s`), 401/403 rejected key isolation with automatic recovery, and a read-only **API Keys & Status** viewer in Edit Mode showing live WebSocket/Adaptive cadence, key source, pool health, and per-key call counts.
 
 ### 🖥️ Native Windows Desktop & Status Integration
 * **Wallpaper Layer Pinning & `Win+D` Immunity**: Lives on the Windows desktop layer (`WorkerW`/`Progman`) beneath active windows, scales across high-DPI & multi-monitor setups, and supports optional hover tooltips (`click_through: false` by default).

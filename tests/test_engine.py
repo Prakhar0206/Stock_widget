@@ -271,7 +271,7 @@ def test_m2_history_maxlen_and_offline_intraday_moving_extremes_chronological():
     from models import OHLCBar
 
     eng = AlertEngine(Config())
-    assert eng.runtime("TTWO").history.maxlen == 6000
+    assert eng.runtime("TTWO").history.maxlen == 30000
 
     cal = MarketCalendar()
     # Close < Open bar: probes order is (open=100, high=110, low=95, close=96)
