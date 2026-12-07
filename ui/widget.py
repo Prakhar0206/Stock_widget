@@ -1111,7 +1111,7 @@ class WidgetView:
             self.refresh(force=True)
 
     def _update_tick_flashes(self, rows, active_sess: str) -> None:
-        if active_sess not in ("PRE", "REGULAR", "AFTER"):
+        if active_sess != "REGULAR":
             self._tick_flash.clear()
             self._last_live_prices.clear()
             if self._tick_flash_job is not None:
@@ -1745,15 +1745,9 @@ class WidgetView:
                 else:  # AFTER
                     ph_col, rh_col, ah_col = MUTED, MUTED, FG
                     ph_font, rh_font, ah_font = f, f, fb
-                tf_dir = None if r.symbol in flashing else active_tfs.get(r.symbol)
+                tf_dir = None if (r.symbol in flashing or active_sess != "REGULAR") else active_tfs.get(r.symbol)
                 if tf_dir:
-                    tf_col = TICK_FLASH_UP if tf_dir == "up" else TICK_FLASH_DOWN
-                    if active_sess == "PRE":
-                        ph_col = tf_col
-                    elif active_sess == "REGULAR":
-                        rh_col = tf_col
-                    else:
-                        ah_col = tf_col
+                    rh_col = TICK_FLASH_UP if tf_dir == "up" else TICK_FLASH_DOWN
             tail_txt = r.warning or ""
             if r.warning or is_warn:
                 tail_col = AMBER
@@ -2716,7 +2710,7 @@ class WidgetView:
     def _mini_rows(self) -> list[dict]:
         flashing = self.flashing()
         sess = self.ctrl.session(self.now_fn())
-        active_sess = sess.name in ("PRE", "REGULAR", "AFTER")
+        active_sess = (sess.name == "REGULAR")
         tf_on = self._tick_flash_enabled()
         out = []
         for s in self.ctrl.wl.symbols:

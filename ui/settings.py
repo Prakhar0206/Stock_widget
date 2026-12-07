@@ -690,7 +690,7 @@ class SettingsDialog(tk.Toplevel):
         self.v_tick_flash = tk.BooleanVar(value=tf_on)
         self.cb_tick_flash = tk.Checkbutton(
             sec_b,
-            text="Flash price briefly on live ticks (green / red)",
+            text="Flash price briefly on live ticks (Regular Hours only)",
             variable=self.v_tick_flash,
             command=self._on_toggle_tick_flash,
             **cb_kw,

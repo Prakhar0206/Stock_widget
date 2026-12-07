@@ -288,7 +288,7 @@ def test_live_tick_flash_main_hud_and_mini_tracker(tmp_path):
         root.update()
         assert _item_fill("208.90") != TICK_FLASH_UP
 
-        # Re-enable, then CLOSED session does NOT tick-flash
+        # Re-enable, then CLOSED, PRE, and AFTER sessions do NOT tick-flash
         ctrl.set_tick_flash_enabled(True)
         now_box[0] = T_CLOSED
         ctrl.on_ticks([_tick_range("209.20", "AAPL", T_CLOSED, 200, day_low=205.0, day_high=209.2)], T_CLOSED)
@@ -296,6 +296,41 @@ def test_live_tick_flash_main_hud_and_mini_tracker(tmp_path):
         root.update()
         assert view._active_tick_flashes() == {}
         assert view.mini._tick_flash == {}
+
+        t_pre = datetime(2026, 10, 14, 12, 0, tzinfo=timezone.utc)    # 08:00 ET (PRE)
+        now_box[0] = t_pre
+        ctrl.on_ticks([_tick_range("209.80", "AAPL", t_pre, 200, day_low=205.0, day_high=209.8)], t_pre)
+        view.refresh()
+        ctrl.on_ticks([_tick_range("210.20", "AAPL", t_pre, 200, day_low=205.0, day_high=210.2)], t_pre)
+        view.refresh()
+        root.update()
+        assert view._active_tick_flashes() == {}
+        assert view.mini._tick_flash == {}
+        assert _item_fill("210.20") not in (TICK_FLASH_UP, TICK_FLASH_DOWN)
+
+        t_after = datetime(2026, 10, 14, 21, 0, tzinfo=timezone.utc)  # 17:00 ET (AFTER)
+        now_box[0] = t_after
+        ctrl.on_ticks([_tick_range("210.70", "AAPL", t_after, 200, day_low=205.0, day_high=210.7)], t_after)
+        view.refresh()
+        ctrl.on_ticks([_tick_range("211.10", "AAPL", t_after, 200, day_low=205.0, day_high=211.1)], t_after)
+        view.refresh()
+        root.update()
+        assert view._active_tick_flashes() == {}
+        assert view.mini._tick_flash == {}
+        assert _item_fill("211.10") not in (TICK_FLASH_UP, TICK_FLASH_DOWN)
+
+        # Returning to REGULAR seeds cleanly without false-flashing on the first tick, then flashes on the next change
+        now_box[0] = T_REG
+        ctrl.on_ticks([_tick_range("211.50", "AAPL", T_REG, 200, day_low=205.0, day_high=211.5)], T_REG)
+        view.refresh()
+        assert view._active_tick_flashes() == {}
+        assert view.mini._tick_flash == {}
+
+        ctrl.on_ticks([_tick_range("212.00", "AAPL", T_REG, 200, day_low=205.0, day_high=212.0)], T_REG)
+        view.refresh()
+        root.update()
+        assert _item_fill("212.00") == TICK_FLASH_UP
+        assert view.mini._row_widgets[0]["price_lbl"].cget("fg") == TICK_FLASH_UP
         view.cleanup()
     finally:
         root.destroy()
