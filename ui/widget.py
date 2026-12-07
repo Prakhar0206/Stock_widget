@@ -9,7 +9,7 @@ from tkinter import messagebox
 from typing import Callable
 
 from ui.common import (ACCENT, AMBER, BG, BG2, BTN, DIM, FG, GREEN, GREY,
-                       MUTED, RED, TRANSPARENT_KEY, button, label)
+                       MUTED, RED, TRANSPARENT_KEY, DayRangeTooltip, button, label)
 from ui.editor import AddStockDialog, AlertDialog, ApiKeysStatusDialog, ChoiceDialog, StockEditor
 from ui.inbox import AlertInboxDialog
 from ui.mini_tracker import MiniTrackerWindow, rounded_rect_points
@@ -35,6 +35,9 @@ CLOSED_RED = "#B56A6A"                          # muted off-hours loss color whe
 DIM_DOT_COLORS = {"green": "#1E5631", "amber": "#785116", "red": "#6E1D1D"}
 PULSE_DOT_COLORS = {"green": "#86EFAC", "amber": "#FCD34D", "red": "#FCA5A5"}
 FLASH_BG = "#4B5563"
+TICK_FLASH_MS = 700
+TICK_FLASH_UP = "#4ADE80"
+TICK_FLASH_DOWN = "#F87171"
 ROW_HOVER_BG = "#343438"
 DRAG_CARD_BG = "#253042"
 DRAG_SLOT_BG = "#14161A"
@@ -850,6 +853,13 @@ class WidgetView:
         self._gear_items: dict | None = None
         self._row_hitboxes: list[tuple[float, float, str]] = []
         self._row_menu: tk.Menu | None = None
+        self._row_menu_open: bool = False
+        self._last_live_prices: dict[str, object] = {}
+        self._tick_flash: dict[str, tuple[str, float]] = {}
+        self._tick_flash_job: str | None = None
+        self._row_range_data: dict[str, tuple] = {}
+        self._hover_range_symbol: str | None = None
+        self._day_range_tip = DayRangeTooltip(self.root)
         self._active_tooltip_tag: str | None = None
         self._tip_win: tk.Toplevel | None = None
         self._tip_lbl: tk.Label | None = None
@@ -950,7 +960,7 @@ class WidgetView:
         rm_notifier = getattr(notifier, "remove_listener", None)
         if callable(rm_notifier):
             rm_notifier(self._notifier_listener)
-        for attr in ("_idle_job", "_clock_job", "_pulse_job", "_mini_init_job"):
+        for attr in ("_idle_job", "_clock_job", "_pulse_job", "_mini_init_job", "_tick_flash_job"):
             job = getattr(self, attr, None)
             if job is not None:
                 try:
@@ -965,6 +975,9 @@ class WidgetView:
                 pass
         self._flash_jobs.clear()
         self._destroy_row_menu()
+        self._hover_range_symbol = None
+        if getattr(self, "_day_range_tip", None) is not None:
+            self._day_range_tip.destroy()
         if self._move_bar is not None:
             try:
                 if self._move_bar.winfo_exists():
@@ -1006,6 +1019,7 @@ class WidgetView:
                 self.render()
         else:
             self.hide_tooltip()
+            self._hide_day_range_tooltip()
             if self.hidden and self._pulse_job is not None:
                 try:
                     self.root.after_cancel(self._pulse_job)
@@ -1037,7 +1051,83 @@ class WidgetView:
         self.refresh(force=False)
         self._refresh_mini()
 
-    def _render_signature(self, strip, hv, rows, warns, flashing, unacked_n: int, mini_open: bool) -> tuple:
+    def _tick_flash_enabled(self) -> bool:
+        fn = getattr(self.ctrl, "get_tick_flash_enabled", None)
+        if callable(fn):
+            try:
+                return bool(fn())
+            except Exception:
+                return True
+        return True
+
+    def _active_tick_flashes(self, now_m: float | None = None) -> dict[str, str]:
+        now_val = time.monotonic() if now_m is None else now_m
+        self._tick_flash = {sym: (d, exp) for sym, (d, exp) in self._tick_flash.items() if exp > now_val}
+        return {sym: d for sym, (d, _exp) in self._tick_flash.items()}
+
+    def _schedule_tick_flash_clear(self) -> None:
+        if self._tick_flash_job is not None:
+            try:
+                self.root.after_cancel(self._tick_flash_job)
+            except tk.TclError:
+                pass
+            self._tick_flash_job = None
+        if not self._tick_flash or self._cleaned_up or not self._root_exists():
+            return
+        now_m = time.monotonic()
+        soonest = min(exp for _d, exp in self._tick_flash.values())
+        delay_ms = max(25, int((soonest - now_m) * 1000) + 25)
+        try:
+            self._tick_flash_job = self.root.after(delay_ms, self._on_tick_flash_expire)
+        except tk.TclError:
+            self._tick_flash_job = None
+
+    def _on_tick_flash_expire(self) -> None:
+        self._tick_flash_job = None
+        if self._cleaned_up or not self._root_exists():
+            return
+        self._active_tick_flashes()
+        if self._tick_flash:
+            self._schedule_tick_flash_clear()
+        if not self.editing and not self.moving and (not self.hidden or self.peeking):
+            self.refresh(force=True)
+
+    def _update_tick_flashes(self, rows, active_sess: str) -> None:
+        if active_sess not in ("PRE", "REGULAR", "AFTER"):
+            self._tick_flash.clear()
+            self._last_live_prices.clear()
+            if self._tick_flash_job is not None:
+                try:
+                    self.root.after_cancel(self._tick_flash_job)
+                except tk.TclError:
+                    pass
+                self._tick_flash_job = None
+            return
+        enabled = self._tick_flash_enabled()
+        now_m = time.monotonic()
+        live_syms = set()
+        for r in rows:
+            live_syms.add(r.symbol)
+            p = getattr(r, "live_price", None)
+            if p is not None and p > 0:
+                prev = self._last_live_prices.get(r.symbol)
+                self._last_live_prices[r.symbol] = p
+                if prev is not None and enabled and p != prev and r.color != "amber":
+                    self._tick_flash[r.symbol] = (
+                        "up" if p > prev else "down",
+                        now_m + TICK_FLASH_MS / 1000.0,
+                    )
+        for sym in list(self._last_live_prices):
+            if sym not in live_syms:
+                self._last_live_prices.pop(sym, None)
+                self._tick_flash.pop(sym, None)
+        if not enabled:
+            self._tick_flash.clear()
+        self._schedule_tick_flash_clear()
+
+    def _render_signature(self, strip, hv, rows, warns, flashing, unacked_n: int, mini_open: bool,
+                          tick_flashes: dict[str, str] | None = None) -> tuple:
+        tfs = tick_flashes if tick_flashes is not None else {}
         return (
             strip.session_icon,
             strip.heartbeat_color,
@@ -1065,6 +1155,7 @@ class WidgetView:
             ),
             tuple(warns),
             frozenset(flashing),
+            tuple(sorted(tfs.items())),
             unacked_n,
             mini_open,
             self.transparent,
@@ -1122,7 +1213,9 @@ class WidgetView:
                 flashing = self.flashing()
                 unacked_n = self._unacked_count()
                 mini_open = self.mini_open
-                sig = self._render_signature(strip, hv, rows, warns, flashing, unacked_n, mini_open)
+                sig = self._render_signature(
+                    strip, hv, rows, warns, flashing, unacked_n, mini_open, self._active_tick_flashes()
+                )
                 clock_str = f"{hv.ist}  |  {hv.ny}"
                 if sig == self._last_render_sig:
                     if self._update_clock_in_place(clock_str) or self._pulse_job is not None:
@@ -1175,6 +1268,8 @@ class WidgetView:
         c.bind("<B1-Motion>", self._on_move_drag_move, add="+")
         c.bind("<ButtonRelease-1>", self._on_move_drag_end, add="+")
         c.bind("<Button-3>", self._on_canvas_right_click, add="+")
+        c.bind("<Motion>", self._on_canvas_motion, add="+")
+        c.bind("<Leave>", self._on_canvas_leave, add="+")
 
     def _bind_tooltip(self, tag: str, text: str) -> None:
         if not text:
@@ -1400,6 +1495,7 @@ class WidgetView:
         c.delete("all")
         self.tooltips.clear()
         self._row_hitboxes.clear()
+        self._row_range_data.clear()
         self._inbox_items = None
         self._gear_items = None
         pad, gap = lk["padding"], 10
@@ -1534,6 +1630,8 @@ class WidgetView:
         active_sess = getattr(raw_sess, "name", getattr(raw_sess, "value", raw_sess))
         if active_sess == "OPEN":
             active_sess = "REGULAR"
+        self._update_tick_flashes(rows, active_sess)
+        active_tfs = self._active_tick_flashes()
         hdr_div = None
         hdr_div_y = 0
         if rows:
@@ -1572,6 +1670,11 @@ class WidgetView:
                 break
             drawn_rows += 1
             self._row_hitboxes.append((ry1, ry2, r.symbol))
+            self._row_range_data[r.symbol] = (
+                getattr(r, "live_price", None),
+                getattr(r, "day_low", None),
+                getattr(r, "day_high", None),
+            )
             if r.symbol in flashing:
                 flash_rects.append((
                     c.create_rectangle(card_x1, ry1, card_x1 + max(table_w, 120), ry2,
@@ -1611,6 +1714,15 @@ class WidgetView:
                 else:  # AFTER
                     ph_col, rh_col, ah_col = MUTED, MUTED, FG
                     ph_font, rh_font, ah_font = f, f, fb
+                tf_dir = None if r.symbol in flashing else active_tfs.get(r.symbol)
+                if tf_dir:
+                    tf_col = TICK_FLASH_UP if tf_dir == "up" else TICK_FLASH_DOWN
+                    if active_sess == "PRE":
+                        ph_col = tf_col
+                    elif active_sess == "REGULAR":
+                        rh_col = tf_col
+                    else:
+                        ah_col = tf_col
             tail_txt = r.warning or ""
             if r.warning or is_warn:
                 tail_col = AMBER
@@ -1660,9 +1772,16 @@ class WidgetView:
         c.config(width=total_w, height=total_h)
         bw = 0 if self.transparent else 1
         self.layer.fit(total_w + 2 * bw, total_h + 2 * bw)
-        self._last_render_sig = self._render_signature(strip, hv, rows, warns, flashing, unacked_n, mini_open)
+        self._last_render_sig = self._render_signature(
+            strip, hv, rows, warns, flashing, unacked_n, mini_open, active_tfs
+        )
         self._clock_str = clock_str
         self._clock_slot_w = f.measure(clock_str)
+        if self._hover_range_symbol in self._row_range_data:
+            p, lo, hi = self._row_range_data[self._hover_range_symbol]
+            self._day_range_tip.update_if_visible(self._hover_range_symbol, p, lo, hi)
+        elif self._hover_range_symbol is not None:
+            self._hide_day_range_tooltip()
         if new_fetch:
             self._trigger_heartbeat_pulse()
         if self.moving:
@@ -1746,6 +1865,7 @@ class WidgetView:
         return None
 
     def _destroy_row_menu(self) -> None:
+        self._row_menu_open = False
         if self._row_menu is not None:
             try:
                 if self._row_menu.winfo_exists():
@@ -1767,8 +1887,34 @@ class WidgetView:
         )
         m.add_command(label=f"Open Chart ({symbol}) ↗", command=lambda s=symbol: self.open_chart(s))
         m.add_command(label=f"Edit {symbol}...", command=lambda s=symbol: self.open_stock_editor(s))
+        m.bind("<Unmap>", lambda _e: setattr(self, "_row_menu_open", False))
         self._row_menu = m
         return m
+
+    def _hide_day_range_tooltip(self) -> None:
+        self._hover_range_symbol = None
+        if getattr(self, "_day_range_tip", None) is not None:
+            self._day_range_tip.hide()
+
+    def _on_canvas_motion(self, e) -> None:
+        if self.moving or self.editing or self.hidden or self._row_menu_open:
+            self._hide_day_range_tooltip()
+            return
+        sym = self._symbol_at_canvas_y(float(e.y))
+        if not sym or sym not in self._row_range_data:
+            self._hide_day_range_tooltip()
+            return
+        if sym != self._hover_range_symbol:
+            self.hide_tooltip()
+            self._hover_range_symbol = sym
+            p, lo, hi = self._row_range_data[sym]
+            self._day_range_tip.show(
+                sym, p, lo, hi, int(e.x_root), int(e.y_root),
+                work_area_fn=self._tooltip_work_area,
+            )
+
+    def _on_canvas_leave(self, _e=None) -> None:
+        self._hide_day_range_tooltip()
 
     def _on_canvas_right_click(self, e) -> str | None:
         if self.moving or self.editing or self.hidden:
@@ -1777,12 +1923,15 @@ class WidgetView:
         if not sym:
             return None
         self.hide_tooltip()
+        self._hide_day_range_tooltip()
         m = self._build_row_context_menu(sym)
+        self._row_menu_open = True
         try:
             m.tk_popup(int(e.x_root), int(e.y_root))
         except tk.TclError:
             pass
         finally:
+            self._row_menu_open = False
             try:
                 m.grab_release()
             except tk.TclError:
@@ -2023,6 +2172,7 @@ class WidgetView:
         if self.hidden:
             self.set_hidden(False)
         self.hide_tooltip()
+        self._hide_day_range_tooltip()
         self._destroy_row_menu()
         self.layer.set_interactive(True)
         self.canvas.pack_forget()
@@ -2093,6 +2243,7 @@ class WidgetView:
         if self.hidden:
             self.set_hidden(False)
         self.hide_tooltip()
+        self._hide_day_range_tooltip()
         self._destroy_row_menu()
         was_editing = self.editing
         if was_editing:
@@ -2408,6 +2559,7 @@ class WidgetView:
                     pass
                 self._pulse_job = None
             self.hide_tooltip()
+            self._hide_day_range_tooltip()
             self._destroy_row_menu()
             self.hidden = True
             if self.inbox_dlg is not None:
@@ -2486,6 +2638,9 @@ class WidgetView:
 
     def _mini_rows(self) -> list[dict]:
         flashing = self.flashing()
+        sess = self.ctrl.session(self.now_fn())
+        active_sess = sess.name in ("PRE", "REGULAR", "AFTER")
+        tf_on = self._tick_flash_enabled()
         out = []
         for s in self.ctrl.wl.symbols:
             row = self.ctrl.rows.get(s.symbol)
@@ -2497,6 +2652,9 @@ class WidgetView:
                     pct = float(t.change_pct)
                 elif t.prev_close and t.prev_close > 0:
                     pct = float((t.price - t.prev_close) / t.prev_close * 100)
+            ss = (self.ctrl.engine.state.get("symbols") or {}).get(s.symbol) or {}
+            day_lo = (row.day_low if (row and row.day_low is not None) else None) or (t.day_low if t else None) or ss.get("day_low")
+            day_hi = (row.day_high if (row and row.day_high is not None) else None) or (t.day_high if t else None) or ss.get("day_high")
             alert_badge = "ALERT" if s.symbol in flashing else None
             out.append({
                 "symbol": s.symbol,
@@ -2505,6 +2663,10 @@ class WidgetView:
                 "category": s.category,
                 "alert": alert_badge,
                 "flashing": s.symbol in flashing,
+                "day_low": day_lo,
+                "day_high": day_hi,
+                "session_active": active_sess,
+                "tick_flash_enabled": tf_on,
             })
         return out
 

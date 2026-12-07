@@ -1,6 +1,7 @@
 """Small Tk helpers shared by the widget, editor and pop-up (dark palette, no ttk theming)."""
 from __future__ import annotations
 
+import math
 import tkinter as tk
 from decimal import Decimal
 from typing import Callable, Optional
@@ -72,3 +73,174 @@ class TkTimers:
             self.root.after_cancel(handle)
         except Exception:
             pass
+
+
+def _to_pos_float(raw) -> Optional[float]:
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(val) or val <= 0.0:
+        return None
+    return val
+
+
+def format_day_range_info(price, day_low, day_high) -> Optional[dict]:
+    """Compute normalized Day Range bar metrics; returns None when bounds are unavailable."""
+    lo = _to_pos_float(day_low)
+    hi = _to_pos_float(day_high)
+    if lo is None or hi is None or hi < lo:
+        return None
+    px = _to_pos_float(price)
+    if hi > lo and px is not None:
+        frac = max(0.0, min(1.0, (px - lo) / (hi - lo)))
+        pct: Optional[int] = int(round(frac * 100))
+    else:
+        frac = 0.5
+        pct = None
+    return {"low": lo, "high": hi, "price": px, "frac": frac, "pct": pct}
+
+
+class DayRangeTooltip:
+    """Reusable hover-only Day Range micro-card for Main HUD and Mini Tracker rows."""
+
+    _BAR_W = 186
+    _BAR_H = 14
+    _PAD_X = 6
+
+    def __init__(self, master):
+        self.master = master
+        self.win: Optional[tk.Toplevel] = None
+        self.symbol: Optional[str] = None
+        self._lbl_title: Optional[tk.Label] = None
+        self._lbl_pct: Optional[tk.Label] = None
+        self._bar_canvas: Optional[tk.Canvas] = None
+        self._bounds_row: Optional[tk.Frame] = None
+        self._lbl_low: Optional[tk.Label] = None
+        self._lbl_cur: Optional[tk.Label] = None
+        self._lbl_high: Optional[tk.Label] = None
+
+    def _ensure_win(self) -> None:
+        if self.win is not None and self.win.winfo_exists():
+            return
+        w = self.win = tk.Toplevel(self.master, bg="#383838")
+        w.withdraw()
+        w.overrideredirect(True)
+        try:
+            w.attributes("-topmost", True)
+        except tk.TclError:
+            pass
+        card = tk.Frame(w, bg="#18181B", padx=10, pady=7)
+        card.pack(padx=1, pady=1)
+
+        top = tk.Frame(card, bg="#18181B")
+        top.pack(fill="x")
+        self._lbl_title = tk.Label(top, text="", bg="#18181B", fg=FG, font=("Segoe UI", 9, "bold"), anchor="w")
+        self._lbl_title.pack(side="left")
+        self._lbl_pct = tk.Label(top, text="", bg="#18181B", fg=ACCENT, font=("Segoe UI", 9, "bold"), anchor="e")
+        self._lbl_pct.pack(side="right", padx=(10, 0))
+
+        self._bar_canvas = tk.Canvas(
+            card, width=self._BAR_W, height=self._BAR_H, bg="#18181B", highlightthickness=0, bd=0
+        )
+        self._bar_canvas.pack(fill="x", pady=(4, 2))
+
+        self._bounds_row = tk.Frame(card, bg="#18181B")
+        self._bounds_row.pack(fill="x")
+        self._lbl_low = tk.Label(self._bounds_row, text="", bg="#18181B", fg=MUTED, font=("Consolas", 8), anchor="w")
+        self._lbl_low.pack(side="left")
+        self._lbl_cur = tk.Label(self._bounds_row, text="", bg="#18181B", fg=FG, font=("Consolas", 8, "bold"), anchor="center")
+        self._lbl_cur.pack(side="left", expand=True)
+        self._lbl_high = tk.Label(self._bounds_row, text="", bg="#18181B", fg=MUTED, font=("Consolas", 8), anchor="e")
+        self._lbl_high.pack(side="right")
+
+    def _populate(self, symbol: str, price, day_low, day_high) -> None:
+        self._ensure_win()
+        info = format_day_range_info(price, day_low, day_high)
+        if info is None:
+            self._lbl_title.config(text=f"{symbol} · Day range unavailable", fg=MUTED)
+            self._lbl_pct.config(text="")
+            if self._bar_canvas.winfo_manager():
+                self._bar_canvas.pack_forget()
+            if self._bounds_row.winfo_manager():
+                self._bounds_row.pack_forget()
+            return
+        if not self._bar_canvas.winfo_manager():
+            self._bar_canvas.pack(fill="x", pady=(4, 2))
+        if not self._bounds_row.winfo_manager():
+            self._bounds_row.pack(fill="x")
+        self._lbl_title.config(text=f"{symbol} · Day Range", fg=FG)
+        self._lbl_pct.config(text="Flat" if info["pct"] is None else f"{info['pct']}%")
+        self._lbl_low.config(text=f"L ${info['low']:.2f}")
+        self._lbl_cur.config(text="" if info["price"] is None else f"${info['price']:.2f}")
+        self._lbl_high.config(text=f"H ${info['high']:.2f}")
+
+        c = self._bar_canvas
+        c.delete("all")
+        x1 = self._PAD_X
+        x2 = self._BAR_W - self._PAD_X
+        mid_y = self._BAR_H // 2
+        dot_x = x1 + info["frac"] * (x2 - x1)
+        c.create_rectangle(x1, mid_y - 2, x2, mid_y + 2, fill="#2E3440", outline="")
+        if dot_x > x1:
+            c.create_rectangle(x1, mid_y - 2, dot_x, mid_y + 2, fill=ACCENT, outline="")
+        r = 4
+        c.create_oval(dot_x - r, mid_y - r, dot_x + r, mid_y + r, fill="#F8FAFC", outline=ACCENT, width=1.5)
+
+    def show(self, symbol: str, price, day_low, day_high, x_root: int, y_root: int, *, work_area_fn=None) -> None:
+        try:
+            self.symbol = symbol
+            self._populate(symbol, price, day_low, day_high)
+            self.win.update_idletasks()
+            tw = max(1, self.win.winfo_reqwidth())
+            th = max(1, self.win.winfo_reqheight())
+            l, t, r, b = 0, 0, max(1, self.master.winfo_screenwidth()), max(1, self.master.winfo_screenheight())
+            if callable(work_area_fn):
+                try:
+                    wl, wt, wr, wb = work_area_fn(int(x_root), int(y_root))
+                    if wr > wl and wb > wt:
+                        l, t, r, b = wl, wt, wr, wb
+                except Exception:
+                    pass
+            x = int(x_root) + 12
+            y = int(y_root) + 16
+            if y + th > b:
+                y = int(y_root) - th - 10
+            x = max(l, min(x, r - tw))
+            y = max(t, min(y, b - th))
+            self.win.geometry(f"+{x}+{y}")
+            self.win.deiconify()
+            self.win.lift()
+        except tk.TclError:
+            pass
+
+    def update_if_visible(self, symbol: str, price, day_low, day_high) -> None:
+        if self.symbol != symbol or self.win is None:
+            return
+        try:
+            if not self.win.winfo_exists() or not self.win.winfo_viewable():
+                return
+            self._populate(symbol, price, day_low, day_high)
+        except tk.TclError:
+            pass
+
+    def hide(self) -> None:
+        self.symbol = None
+        if self.win is not None:
+            try:
+                if self.win.winfo_exists():
+                    self.win.withdraw()
+            except tk.TclError:
+                pass
+
+    def destroy(self) -> None:
+        self.symbol = None
+        if self.win is not None:
+            try:
+                if self.win.winfo_exists():
+                    self.win.destroy()
+            except tk.TclError:
+                pass
+            self.win = None

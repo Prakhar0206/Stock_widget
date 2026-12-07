@@ -16,16 +16,20 @@ from charts import (CHART_PROVIDERS, DEFAULT_CHART_PROVIDER, build_chart_url,
                     open_chart_url, validate_custom_chart_url)
 from config import Config, adaptive_poll_seconds
 from data_checks import FeedHealth
-from engine import AlertEngine, Notification, compute_expires_at, merge_events, sort_by_priority
+from engine import (AlertEngine, Notification, compute_expires_at, merge_events,
+                    resolve_alert_targets, session_matches_scope, sort_by_priority)
 from market_clock import ET, IST, MarketCalendar, Session, fmt_ist, is_active_session, resolve_session, utcnow
-from models import (ARMED, COOLDOWN, DISABLED, DISARMED, DONE, EXPIRED, MOVING_OPERATORS, WAIT_CROSS,
-                    Alert, AlertEvent, PriceTick, StockConfig, ValidationError, Watchlist, resolve_notification_spec)
+from models import (ARMED, CHANNEL_OPERATORS, COOLDOWN, DISABLED, DISARMED, DONE, EXPIRED,
+                    MOVING_OPERATORS, OPERATOR_LABELS, WAIT_CROSS, Alert, AlertEvent,
+                    PriceTick, StockConfig, ValidationError, Watchlist, resolve_notification_spec)
 from positions import q2
 from scheduler import CLOSED_POLL_S
 from store import Store
 
 log = logging.getLogger("saw.app")
 DEFAULT_SESSION_ALERTS = {"enabled": False, "scope": "rh", "chime": True, "notification": True}
+DEFAULT_PROXIMITY_ALERTS = {"enabled": False, "threshold_pct": 1, "chime": True, "notification": True}
+VALID_PROXIMITY_THRESHOLDS = (1, 2, 3)
 STATE_SAVE_INTERVAL_S = 30.0
 
 
@@ -67,6 +71,8 @@ class RowState:
     pre_price: Optional[Decimal] = None
     reg_price: Optional[Decimal] = None
     ah_price: Optional[Decimal] = None
+    day_low: Optional[Decimal] = None
+    day_high: Optional[Decimal] = None
 
 
 @dataclass
@@ -84,6 +90,9 @@ class RowView:
     ph_price_text: str = "—"
     rh_price_text: str = "—"
     ah_price_text: str = "—"
+    live_price: Optional[Decimal] = None
+    day_low: Optional[Decimal] = None
+    day_high: Optional[Decimal] = None
 
 
 @dataclass
@@ -176,6 +185,7 @@ class AppController:
         self.ws_stream = None
         self.on_ws_setting_changed: Optional[Callable[[bool], None]] = None
         self.on_symbols_changed: Optional[Callable[[], None]] = None
+        self._proximity_notified: set[tuple[str, str]] = set()
         add_ack = getattr(self.notifier, "add_ack_listener", None)
         if callable(add_ack):
             add_ack(self.acknowledge_live_events)
@@ -290,6 +300,169 @@ class AppController:
         self.engine.state["session_alerts"] = dict(cur)
         self._save_state()
         return cur
+
+    def get_proximity_alert_settings(self) -> dict:
+        raw = self.engine.state.get("proximity_alerts")
+        if not isinstance(raw, dict):
+            raw = {}
+        try:
+            thresh = int(raw.get("threshold_pct", DEFAULT_PROXIMITY_ALERTS["threshold_pct"]))
+        except (TypeError, ValueError):
+            thresh = DEFAULT_PROXIMITY_ALERTS["threshold_pct"]
+        if isinstance(raw.get("threshold_pct"), bool) or thresh not in VALID_PROXIMITY_THRESHOLDS:
+            thresh = DEFAULT_PROXIMITY_ALERTS["threshold_pct"]
+        return {
+            "enabled": bool(raw.get("enabled", DEFAULT_PROXIMITY_ALERTS["enabled"])),
+            "threshold_pct": thresh,
+            "chime": bool(raw.get("chime", DEFAULT_PROXIMITY_ALERTS["chime"])),
+            "notification": bool(raw.get("notification", DEFAULT_PROXIMITY_ALERTS["notification"])),
+        }
+
+    def set_proximity_alert_settings(
+        self,
+        *,
+        enabled: Optional[bool] = None,
+        threshold_pct: Optional[int] = None,
+        chime: Optional[bool] = None,
+        notification: Optional[bool] = None,
+    ) -> dict:
+        cur = self.get_proximity_alert_settings()
+        old_thresh = cur["threshold_pct"]
+        if enabled is not None:
+            cur["enabled"] = bool(enabled)
+        if threshold_pct is not None and not isinstance(threshold_pct, bool):
+            try:
+                t_val = int(threshold_pct)
+            except (TypeError, ValueError):
+                t_val = cur["threshold_pct"]
+            if t_val in VALID_PROXIMITY_THRESHOLDS:
+                cur["threshold_pct"] = t_val
+        if chime is not None:
+            cur["chime"] = bool(chime)
+        if notification is not None:
+            cur["notification"] = bool(notification)
+        if not cur["enabled"] or cur["threshold_pct"] != old_thresh:
+            self._proximity_notified.clear()
+        self.engine.state["proximity_alerts"] = dict(cur)
+        self._save_state()
+        return cur
+
+    def get_tick_flash_enabled(self) -> bool:
+        val = self.engine.state.get("tick_flash")
+        if isinstance(val, bool):
+            return val
+        return True
+
+    def set_tick_flash_enabled(self, enabled: bool) -> bool:
+        on = bool(enabled)
+        self.engine.state["tick_flash"] = on
+        self._save_state()
+        self._notify_quote_listeners()
+        return on
+
+    def _clear_proximity_for(self, symbol: str, alert_id: Optional[str] = None) -> None:
+        if alert_id is None:
+            self._proximity_notified = {k for k in self._proximity_notified if k[0] != symbol}
+        else:
+            self._proximity_notified.discard((symbol, alert_id))
+
+    @staticmethod
+    def _proximity_target_for_alert(
+        stock: StockConfig,
+        alert: Alert,
+        price: Decimal,
+        prev_close: Optional[Decimal],
+    ) -> Optional[tuple[Decimal, Decimal]]:
+        if alert.operator in MOVING_OPERATORS:
+            return None
+        target, bounds, _txt, _base = resolve_alert_targets(stock, alert, prev_close=prev_close)
+        if target is not None and target > 0:
+            if alert.operator in ("crossing_up", "greater_than"):
+                if price >= target:
+                    return None
+            elif alert.operator in ("crossing_down", "less_than"):
+                if price <= target:
+                    return None
+            elif price == target:
+                return None
+            dist_pct = abs(target - price) / target * Decimal(100)
+            return target, dist_pct
+        if bounds is not None and alert.operator in CHANNEL_OPERATORS:
+            lo_p, hi_p = bounds
+            if lo_p <= 0 or hi_p <= 0 or hi_p < lo_p:
+                return None
+            if alert.operator in ("entering_channel", "inside_channel"):
+                if price < lo_p:
+                    tgt = lo_p
+                elif price > hi_p:
+                    tgt = hi_p
+                else:
+                    return None
+            else:  # exiting_channel / outside_channel
+                if not (lo_p < price < hi_p):
+                    return None
+                tgt = lo_p if abs(price - lo_p) <= abs(hi_p - price) else hi_p
+            dist_pct = abs(tgt - price) / tgt * Decimal(100)
+            return tgt, dist_pct
+        return None
+
+    def _check_proximity_alerts(
+        self,
+        stock: StockConfig,
+        tick: PriceTick,
+        session: Session,
+        now: datetime,
+        fired_alert_ids: set[str],
+    ) -> int:
+        for aid in fired_alert_ids:
+            self._proximity_notified.discard((stock.symbol, aid))
+        if session == Session.CLOSED or tick.price is None or tick.price <= 0:
+            return 0
+        prefs = self.get_proximity_alert_settings()
+        if not prefs["enabled"] or (not prefs["chime"] and not prefs["notification"]):
+            return 0
+        notify_fn = getattr(self.notifier, "notify_proximity_alert", None)
+        if not callable(notify_fn):
+            return 0
+        thresh = Decimal(prefs["threshold_pct"])
+        reset_band = thresh * Decimal(2)
+        now_utc = _to_utc(now)
+        extended = getattr(self.cfg, "extended_hours", True)
+        sent = 0
+        for a in stock.alerts:
+            key = (stock.symbol, a.id)
+            if a.id in fired_alert_ids or not a.enabled or a.operator in MOVING_OPERATORS:
+                continue
+            if self.engine.alert_state(stock.symbol, a.id).get("state") != ARMED:
+                continue
+            exp_dt = _parse_iso_utc(a.expires_at)
+            if exp_dt is not None and now_utc >= exp_dt:
+                continue
+            if not session_matches_scope(session, a.session_scope, extended_hours=extended):
+                continue
+            res = self._proximity_target_for_alert(stock, a, tick.price, tick.prev_close)
+            if res is None:
+                continue
+            target_p, dist_pct = res
+            if key in self._proximity_notified:
+                if dist_pct > reset_band:
+                    self._proximity_notified.discard(key)
+                continue
+            if Decimal(0) < dist_pct <= thresh:
+                self._proximity_notified.add(key)
+                op_lbl = OPERATOR_LABELS.get(a.operator, a.operator)
+                name_part = f" ({a.name})" if a.name else ""
+                title = f"{stock.symbol} approaching alert (${q2(target_p):.2f})"
+                body = f"Now ${q2(tick.price):.2f} ({q2(dist_pct):.2f}% away) · {op_lbl} ${q2(target_p):.2f}{name_part}"
+                if notify_fn(
+                    title,
+                    body,
+                    chime=prefs["chime"],
+                    toast=prefs["notification"],
+                    now=now,
+                ):
+                    sent += 1
+        return sent
 
     def get_chart_settings(self) -> dict:
         raw = self.engine.state.get("chart")
@@ -481,7 +654,8 @@ class AppController:
             if t is None:
                 continue
             row = self.rows.setdefault(stock.symbol, RowState())
-            events += self.engine.process_tick(stock, t, now, session)
+            stock_events = self.engine.process_tick(stock, t, now, session)
+            events += stock_events
             row.paused = self.engine.is_paused(stock.symbol)
             if t.price > 0 and not row.paused:
                 row.tick, row.last_ok = t, now
@@ -491,12 +665,32 @@ class AppController:
                 if session != Session.CLOSED:
                     ss.pop("pre_price", None)
                     ss.pop("ah_price", None)
+                    ss.pop("day_low", None)
+                    ss.pop("day_high", None)
                     row.pre_price = None
                     row.ah_price = None
+                    row.day_low = None
+                    row.day_high = None
             if t.price > 0 and not row.paused:
                 t_pre = _safe_dec(getattr(t, "pre_price", None))
                 t_reg = _safe_dec(getattr(t, "reg_price", None))
                 t_ah = _safe_dec(getattr(t, "ah_price", None))
+                t_lo = _safe_dec(getattr(t, "day_low", None))
+                t_hi = _safe_dec(getattr(t, "day_high", None))
+                if t_lo is not None and t_lo > 0:
+                    row.day_low = t_lo
+                    ss["day_low"] = str(t_lo)
+                elif session == Session.CLOSED and row.day_low is None:
+                    prev_lo = _safe_dec(ss.get("day_low"))
+                    if prev_lo is not None and prev_lo > 0:
+                        row.day_low = prev_lo
+                if t_hi is not None and t_hi > 0:
+                    row.day_high = t_hi
+                    ss["day_high"] = str(t_hi)
+                elif session == Session.CLOSED and row.day_high is None:
+                    prev_hi = _safe_dec(ss.get("day_high"))
+                    if prev_hi is not None and prev_hi > 0:
+                        row.day_high = prev_hi
                 if t_pre is not None:
                     row.pre_price = t_pre
                     ss["pre_price"] = str(t_pre)
@@ -529,6 +723,7 @@ class AppController:
                     prev_ah = _safe_dec(ss.get("ah_price"))
                     if prev_ah is not None:
                         row.ah_price = prev_ah
+                self._check_proximity_alerts(stock, t, session, now, {ev.alert_id for ev in stock_events})
             if session == Session.REGULAR and t.price > 0 and not row.paused:
                 self.engine.state.setdefault("last_regular", {})[stock.symbol] = {
                     "price": str(t.price),
@@ -883,6 +1078,7 @@ class AppController:
         tick = (self.rows.get(symbol) or RowState()).tick
         sess = self.session(t_now)
         self.engine.register_alert(committed_stock, committed_alert, tick, t_now, choice="wait_cross", session=sess)
+        self._clear_proximity_for(symbol, alert_id)
         self._save_state()
         self._notify_quote_listeners()
         self._notify_inbox_listeners()
@@ -1152,6 +1348,7 @@ class AppController:
                 continue                              # unchanged: keep its state
             choice = (choices or {}).get(a.id) or "wait_cross"
             events += self.engine.register_alert(stock, a, tick, now, choice, session=sess)
+        self._clear_proximity_for(stock.symbol)
         self.dispatch(events)
         self._save_state()
         self._notify_quote_listeners()
@@ -1190,6 +1387,7 @@ class AppController:
         committed_stock = self.wl.get(symbol)
         committed_alert = next(a for a in committed_stock.alerts if a.id == saved.id)
         events = self.engine.register_alert(committed_stock, committed_alert, tick, now, choice, session=sess)
+        self._clear_proximity_for(symbol, saved.id)
         self.dispatch(events)
         self._save_state()
         self._notify_quote_listeners()
@@ -1204,6 +1402,7 @@ class AppController:
         stock.alerts = [a for a in stock.alerts if a.id != alert_id]
         self._commit(cand)
         self.engine.remove_alert(symbol, alert_id)
+        self._clear_proximity_for(symbol, alert_id)
         self._save_state()
         self._notify_quote_listeners()
         self._notify_inbox_listeners()
@@ -1228,6 +1427,7 @@ class AppController:
         tick = (self.rows.get(symbol) or RowState()).tick
         sess = self.session(now)
         self.engine.register_alert(committed_stock, committed_alert, tick, now, choice="wait_cross", session=sess)
+        self._clear_proximity_for(symbol, alert_id)
         self._save_state()
         self._notify_quote_listeners()
         self._notify_inbox_listeners()
@@ -1253,6 +1453,7 @@ class AppController:
         self.engine.remove_stock(symbol)             # delete its entries in state.json too
         self.engine.state.get("last_regular", {}).pop(symbol, None)
         self.rows.pop(symbol, None)
+        self._clear_proximity_for(symbol)
         self._save_state()
         self._notify_quote_listeners()
         self._notify_inbox_listeners()
@@ -1771,10 +1972,12 @@ class AppController:
                    (_safe_dec(ss.get("reg_price")) or
                     _safe_dec((self.engine.state.get("last_regular", {}).get(s.symbol) or {}).get("price"))))
             ah = row.ah_price if row.ah_price is not None else _safe_dec(ss.get("ah_price"))
+            day_lo = row.day_low if row.day_low is not None else _safe_dec(ss.get("day_low"))
+            day_hi = row.day_high if row.day_high is not None else _safe_dec(ss.get("day_high"))
             ph_txt, rh_txt, ah_txt = _fmt_session_price(pre), _fmt_session_price(reg), _fmt_session_price(ah)
             if t is None:
                 out.append(RowView(s.symbol, s.nickname, "…", "", "", s.category, active, "neutral", None, "",
-                                   ph_txt, rh_txt, ah_txt))
+                                   ph_txt, rh_txt, ah_txt, None, day_lo, day_hi))
                 continue
             chg, pct = t.change, t.change_pct
             if chg is not None and not chg.is_finite():
@@ -1809,6 +2012,11 @@ class AppController:
                 color = "neutral"
             else:
                 color = "up" if chg > 0 else "down"
+            live_p = t.price if t.price > 0 else None
+            if day_lo is None and t.day_low is not None and t.day_low > 0:
+                day_lo = t.day_low
+            if day_hi is None and t.day_high is not None and t.day_high > 0:
+                day_hi = t.day_high
             out.append(RowView(s.symbol, s.nickname, f"{t.price:.2f}", ctext, arrow, s.category,
-                               active, color, age, warn, ph_txt, rh_txt, ah_txt))
+                               active, color, age, warn, ph_txt, rh_txt, ah_txt, live_p, day_lo, day_hi))
         return out

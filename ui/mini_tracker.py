@@ -13,6 +13,7 @@ Always interactive and draggable; scrolls on long watchlists.
 """
 from __future__ import annotations
 
+import time
 import tkinter as tk
 import tkinter.font as tkfont
 
@@ -23,9 +24,9 @@ except ImportError:
     work_area_for_point = None
 
 try:
-    from ui.common import ACCENT, AMBER, BG, BG2, BTN, FG, GREEN, GREY, MUTED, RED
+    from ui.common import ACCENT, AMBER, BG, BG2, BTN, FG, GREEN, GREY, MUTED, RED, DayRangeTooltip
 except ImportError:
-    from .common import ACCENT, AMBER, BG, BG2, BTN, FG, GREEN, GREY, MUTED, RED
+    from .common import ACCENT, AMBER, BG, BG2, BTN, FG, GREEN, GREY, MUTED, RED, DayRangeTooltip
 
 MARGIN = 24
 HEADER_H = 30
@@ -37,6 +38,9 @@ INDICATOR_W = 14
 ALPHA = 0.92
 BORDER = "#444444"
 FLASH_BG = "#4B5563"
+TICK_FLASH_MS = 700
+TICK_FLASH_UP = "#4ADE80"
+TICK_FLASH_DOWN = "#F87171"
 UP, DOWN, FLAT = GREEN, RED, GREY
 CATEGORIES = ["ALL", "SELL", "HOLD", "BUY", "WATCH"]
 DEFAULTS = {"enabled": False, "pos_x": None, "pos_y": None,
@@ -212,6 +216,14 @@ class MiniTrackerWindow(tk.Toplevel):
         self._get_unacked_count = get_unacked_count
         self._on_open_chart = on_open_chart
         self._row_menu: tk.Menu | None = None
+        self._row_menu_open: bool = False
+        self._last_prices: dict[str, float] = {}
+        self._tick_flash: dict[str, tuple[str, float]] = {}
+        self._tick_flash_job: str | None = None
+        self._row_range_data: dict[str, tuple] = {}
+        self._hover_range_symbol: str | None = None
+        self._hover_leave_job: str | None = None
+        self._day_range_tip = DayRangeTooltip(self)
         self._drag = None
         self._dragging = False
         self._pending_refresh = False
@@ -322,6 +334,7 @@ class MiniTrackerWindow(tk.Toplevel):
             self._drag = None
             self._dragging = False
             return
+        self._hide_day_range_tooltip()
         self._dragging = True
         self._drag = (e.x_root - self.winfo_x(), e.y_root - self.winfo_y())
 
@@ -436,6 +449,110 @@ class MiniTrackerWindow(tk.Toplevel):
         f.pack_propagate(False)
         return f
 
+    def _update_tick_flashes(self, rows: list[dict]) -> dict[str, str]:
+        now_m = time.monotonic()
+        live_syms = set()
+        any_inactive = False
+        any_disabled = False
+        for r in rows:
+            sym = r.get("symbol")
+            if not sym:
+                continue
+            live_syms.add(sym)
+            if not r.get("session_active", True):
+                any_inactive = True
+                continue
+            if not r.get("tick_flash_enabled", True):
+                any_disabled = True
+                continue
+            p = r.get("price")
+            if p is not None and p > 0:
+                prev = self._last_prices.get(sym)
+                self._last_prices[sym] = p
+                if prev is not None and p != prev and not r.get("flashing"):
+                    self._tick_flash[sym] = ("up" if p > prev else "down", now_m + TICK_FLASH_MS / 1000.0)
+        if any_inactive:
+            self._tick_flash.clear()
+            self._last_prices.clear()
+        elif any_disabled:
+            self._tick_flash.clear()
+        else:
+            for sym in list(self._last_prices):
+                if sym not in live_syms:
+                    self._last_prices.pop(sym, None)
+                    self._tick_flash.pop(sym, None)
+            self._tick_flash = {s: (d, exp) for s, (d, exp) in self._tick_flash.items() if exp > now_m}
+        self._schedule_tick_flash_clear()
+        return {s: d for s, (d, _exp) in self._tick_flash.items()}
+
+    def _schedule_tick_flash_clear(self) -> None:
+        if self._tick_flash_job is not None:
+            try:
+                self.after_cancel(self._tick_flash_job)
+            except Exception:
+                pass
+            self._tick_flash_job = None
+        if not self._tick_flash or self._privacy_hidden or not self.winfo_exists():
+            return
+        now_m = time.monotonic()
+        soonest = min(exp for _d, exp in self._tick_flash.values())
+        delay_ms = max(25, int((soonest - now_m) * 1000) + 25)
+        try:
+            self._tick_flash_job = self.after(delay_ms, self._on_tick_flash_expire)
+        except tk.TclError:
+            self._tick_flash_job = None
+
+    def _on_tick_flash_expire(self) -> None:
+        self._tick_flash_job = None
+        if self._privacy_hidden or not self.winfo_exists():
+            return
+        now_m = time.monotonic()
+        self._tick_flash = {s: (d, exp) for s, (d, exp) in self._tick_flash.items() if exp > now_m}
+        if self._tick_flash:
+            self._schedule_tick_flash_clear()
+        self.refresh()
+
+    def _hide_day_range_tooltip(self) -> None:
+        if self._hover_leave_job is not None:
+            try:
+                self.after_cancel(self._hover_leave_job)
+            except Exception:
+                pass
+            self._hover_leave_job = None
+        self._hover_range_symbol = None
+        if getattr(self, "_day_range_tip", None) is not None:
+            self._day_range_tip.hide()
+
+    def _on_row_hover_enter(self, e, symbol: str) -> None:
+        if self._hover_leave_job is not None:
+            try:
+                self.after_cancel(self._hover_leave_job)
+            except Exception:
+                pass
+            self._hover_leave_job = None
+        if self._dragging or self._privacy_hidden or self._row_menu_open:
+            return
+        if symbol == self._hover_range_symbol:
+            return
+        self._hover_range_symbol = symbol
+        p, lo, hi = self._row_range_data.get(symbol, (None, None, None))
+        self._day_range_tip.show(
+            symbol, p, lo, hi, int(e.x_root), int(e.y_root),
+            work_area_fn=lambda px, py: _work_area_for_rect(px, py, 1, 1),
+        )
+
+    def _on_row_hover_leave(self, _symbol: str) -> None:
+        if self._hover_leave_job is not None:
+            try:
+                self.after_cancel(self._hover_leave_job)
+            except Exception:
+                pass
+        if self.winfo_exists():
+            try:
+                self._hover_leave_job = self.after(50, self._hide_day_range_tooltip)
+            except tk.TclError:
+                self._hover_leave_job = None
+
     def refresh(self):
         """Call on every quote update (15s cadence)."""
         if self._privacy_hidden:
@@ -448,6 +565,12 @@ class MiniTrackerWindow(tk.Toplevel):
             self._settings.sync_rows(rows)
         y0 = self.body.yview()[0]
         self._visible = self._filtered_rows(rows)
+        active_tfs = self._update_tick_flashes(self._visible)
+        self._row_range_data = {
+            r["symbol"]: (r.get("price"), r.get("day_low"), r.get("day_high"))
+            for r in self._visible
+            if r.get("symbol")
+        }
         sig = tuple((r.get("symbol"), bool(r.get("alert"))) for r in self._visible) if self._visible else None
         can_reuse = (
             bool(self._visible)
@@ -460,11 +583,13 @@ class MiniTrackerWindow(tk.Toplevel):
             for w, r in zip(self._row_widgets, self._visible):
                 arrow, color, pct = _fmt_row(r.get("price"), r.get("change_pct"))
                 row_bg = FLASH_BG if r.get("flashing") else BG2
+                tf_dir = None if r.get("flashing") else active_tfs.get(r["symbol"])
+                price_fg = TICK_FLASH_UP if tf_dir == "up" else (TICK_FLASH_DOWN if tf_dir == "down" else FG)
                 price = f"{r['price']:.2f}" if r.get("price") is not None else "--"
                 w["symbol"] = r["symbol"]
                 w["frame"].config(bg=row_bg)
                 w["sym_lbl"].config(text=f"{r['symbol']:<6}", bg=row_bg, fg=FG)
-                w["price_lbl"].config(text=f"{price:>8}", bg=row_bg, fg=FG)
+                w["price_lbl"].config(text=f"{price:>8}", bg=row_bg, fg=price_fg)
                 w["pct_lbl"].config(text=f" {arrow} {pct}", bg=row_bg, fg=color)
                 if w["badge_lbl"] is not None:
                     w["badge_lbl"].config(text=f"[{r['alert']}]", bg=row_bg, fg=AMBER)
@@ -484,6 +609,8 @@ class MiniTrackerWindow(tk.Toplevel):
             for i, r in enumerate(self._visible):
                 arrow, color, pct = _fmt_row(r.get("price"), r.get("change_pct"))
                 row_bg = FLASH_BG if r.get("flashing") else BG2
+                tf_dir = None if r.get("flashing") else active_tfs.get(r["symbol"])
+                price_fg = TICK_FLASH_UP if tf_dir == "up" else (TICK_FLASH_DOWN if tf_dir == "down" else FG)
                 row = self._chip(bg=row_bg)
                 row.pack(fill="x", pady=(ROW_GAP if i else 0, 0))
                 badge_lbl = None
@@ -498,7 +625,7 @@ class MiniTrackerWindow(tk.Toplevel):
                                    fg=FG, width=6, anchor="w")
                 sym_lbl.pack(side="left", padx=(8, 0))
                 price_lbl = tk.Label(row, text=f"{price:>8}", font=FONT_ROW, bg=row_bg,
-                                     fg=FG, anchor="e")
+                                     fg=price_fg, anchor="e")
                 price_lbl.pack(side="left")
                 pct_lbl = tk.Label(row, text=f" {arrow} {pct}", font=FONT_ROW, bg=row_bg,
                                    fg=color)
@@ -536,9 +663,16 @@ class MiniTrackerWindow(tk.Toplevel):
                     _bind_drag(it, self._drag_start, self._drag_move, self._drag_end)
                     it.bind("<Double-Button-1>", _on_dbl, add="+")
                     it.bind("<Button-3>", lambda e, ent=entry: self._on_row_right_click(e, ent["symbol"]), add="+")
+                    it.bind("<Enter>", lambda e, ent=entry: self._on_row_hover_enter(e, ent["symbol"]), add="+")
+                    it.bind("<Leave>", lambda _e, ent=entry: self._on_row_hover_leave(ent["symbol"]), add="+")
             for ch in self.rows_frame.winfo_children():
                 _bind_wheel(ch, self._on_wheel)
             self._rendered_sig = sig if self._visible else None
+        if self._hover_range_symbol in self._row_range_data:
+            p, lo, hi = self._row_range_data[self._hover_range_symbol]
+            self._day_range_tip.update_if_visible(self._hover_range_symbol, p, lo, hi)
+        elif self._hover_range_symbol is not None:
+            self._hide_day_range_tooltip()
         self._update_alert_pill()
         self._autosize()
         self.body.yview_moveto(y0 if self._overflow else 0)
@@ -546,6 +680,7 @@ class MiniTrackerWindow(tk.Toplevel):
         self._sync_flash_timer()
 
     def _destroy_row_menu(self) -> None:
+        self._row_menu_open = False
         if self._row_menu is not None:
             try:
                 if self._row_menu.winfo_exists():
@@ -580,18 +715,22 @@ class MiniTrackerWindow(tk.Toplevel):
             m.add_command(label="Alerts Inbox", command=self._open_inbox)
         m.add_command(label="Filter...", command=self.open_settings)
         m.add_command(label="Close Mini Tracker", command=self._close)
+        m.bind("<Unmap>", lambda _e: setattr(self, "_row_menu_open", False))
         self._row_menu = m
         return m
 
     def _on_row_right_click(self, e, symbol: str) -> str:
         self._drag = None
         self._dragging = False
+        self._hide_day_range_tooltip()
         m = self._build_row_context_menu(symbol)
+        self._row_menu_open = True
         try:
             m.tk_popup(int(e.x_root), int(e.y_root))
         except tk.TclError:
             pass
         finally:
+            self._row_menu_open = False
             try:
                 m.grab_release()
             except tk.TclError:
@@ -627,6 +766,7 @@ class MiniTrackerWindow(tk.Toplevel):
             self._hide_alert_tooltip()
 
     def _show_alert_tooltip(self, _e=None):
+        self._hide_day_range_tooltip()
         if not self._alerting or not self._get_alert_tooltip:
             self._hide_alert_tooltip()
             return
@@ -719,6 +859,7 @@ class MiniTrackerWindow(tk.Toplevel):
         if hidden:
             self._drag = None
             self._dragging = False
+            self._hide_day_range_tooltip()
             self._destroy_row_menu()
             self._hide_alert_tooltip()
             self._sync_flash_timer()
@@ -774,20 +915,26 @@ class MiniTrackerWindow(tk.Toplevel):
             self._on_closed()
 
     def hide(self):
+        self._hide_day_range_tooltip()
         self._destroy_row_menu()
         self._hide_alert_tooltip()
         self._save(enabled=False)
         self.destroy()
 
     def destroy(self):
+        self._hide_day_range_tooltip()
+        if getattr(self, "_day_range_tip", None) is not None:
+            self._day_range_tip.destroy()
+        for attr in ("_flash_job", "_tick_flash_job", "_hover_leave_job"):
+            job = getattr(self, attr, None)
+            if job is not None:
+                try:
+                    self.after_cancel(job)
+                except Exception:
+                    pass
+                setattr(self, attr, None)
         self._destroy_row_menu()
         self._hide_alert_tooltip()
-        if self._flash_job:
-            try:
-                self.after_cancel(self._flash_job)
-            except Exception:
-                pass
-            self._flash_job = None
         if self._settings and self._settings.winfo_exists():
             try:
                 self._settings.destroy()

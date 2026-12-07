@@ -179,6 +179,83 @@ class SettingsDialog(tk.Toplevel):
             wraplength=420,
         ).pack(fill="x", padx=12, pady=(4, 10))
 
+        # ---- Section 2b: Approaching Alert Notifications ----
+        sec2b = tk.Frame(self, bg=BG2, highlightthickness=1, highlightbackground="#383838")
+        sec2b.pack(fill="x", padx=14, pady=(0, 10))
+        label(sec2b, "Approaching Alert Notifications", fg=FG, bold=True, bg=BG2).pack(
+            anchor="w", padx=12, pady=(10, 4)
+        )
+
+        get_prox_fn = getattr(self.ctrl, "get_proximity_alert_settings", None)
+        prox_prefs = get_prox_fn() if callable(get_prox_fn) else {
+            "enabled": False, "threshold_pct": 1, "chime": True, "notification": True,
+        }
+        self.v_prox_enabled = tk.BooleanVar(value=bool(prox_prefs.get("enabled", False)))
+        try:
+            init_thresh = int(prox_prefs.get("threshold_pct", 1))
+        except (TypeError, ValueError):
+            init_thresh = 1
+        if init_thresh not in (1, 2, 3):
+            init_thresh = 1
+        self.v_prox_thresh = tk.IntVar(value=init_thresh)
+        self.v_prox_chime = tk.BooleanVar(value=bool(prox_prefs.get("chime", True)))
+        self.v_prox_notif = tk.BooleanVar(value=bool(prox_prefs.get("notification", True)))
+
+        self.cb_prox_enabled = tk.Checkbutton(
+            sec2b,
+            text="Notify when price approaches an armed alert",
+            variable=self.v_prox_enabled,
+            command=self._on_proximity_pref_changed,
+            **cb_kw,
+        )
+        self.cb_prox_enabled.pack(fill="x", padx=10, pady=(2, 4))
+
+        prox_sub = tk.Frame(sec2b, bg=BG2)
+        prox_sub.pack(fill="x", padx=(24, 12), pady=(0, 4))
+
+        thresh_row = tk.Frame(prox_sub, bg=BG2)
+        thresh_row.pack(fill="x", pady=(0, 3))
+        label(thresh_row, "Threshold:", fg=MUTED, bg=BG2).pack(side="left", padx=(0, 8))
+        self.rb_prox_1 = tk.Radiobutton(
+            thresh_row, text="1%", variable=self.v_prox_thresh, value=1,
+            command=self._on_proximity_pref_changed, **rb_kw,
+        )
+        self.rb_prox_2 = tk.Radiobutton(
+            thresh_row, text="2%", variable=self.v_prox_thresh, value=2,
+            command=self._on_proximity_pref_changed, **rb_kw,
+        )
+        self.rb_prox_3 = tk.Radiobutton(
+            thresh_row, text="3%", variable=self.v_prox_thresh, value=3,
+            command=self._on_proximity_pref_changed, **rb_kw,
+        )
+        self.rb_prox_1.pack(side="left", padx=(0, 8))
+        self.rb_prox_2.pack(side="left", padx=(0, 8))
+        self.rb_prox_3.pack(side="left")
+
+        deliv_row = tk.Frame(prox_sub, bg=BG2)
+        deliv_row.pack(fill="x")
+        self.cb_prox_chime = tk.Checkbutton(
+            deliv_row, text="Play chime", variable=self.v_prox_chime,
+            command=self._on_proximity_pref_changed, **cb_kw,
+        )
+        self.cb_prox_notif = tk.Checkbutton(
+            deliv_row, text="Show Windows notification", variable=self.v_prox_notif,
+            command=self._on_proximity_pref_changed, **cb_kw,
+        )
+        self.cb_prox_chime.pack(side="left", padx=(0, 12))
+        self.cb_prox_notif.pack(side="left")
+
+        tk.Label(
+            sec2b,
+            text="Fires once per approach (resets past 2x band) — respects Mute & Quiet Hours, never clogs Inbox.",
+            bg=BG2,
+            fg=MUTED,
+            font=("Segoe UI", 9),
+            anchor="w",
+            justify="left",
+            wraplength=420,
+        ).pack(fill="x", padx=12, pady=(2, 10))
+
         # ---- Section 3: Live Price Feed ----
         sec3 = tk.Frame(self, bg=BG2, highlightthickness=1, highlightbackground="#383838")
         sec3.pack(fill="x", padx=14, pady=(0, 10))
@@ -195,7 +272,19 @@ class SettingsDialog(tk.Toplevel):
             command=self._on_toggle_ws,
             **cb_kw,
         )
-        self.cb_ws.pack(fill="x", padx=10, pady=(2, 4))
+        self.cb_ws.pack(fill="x", padx=10, pady=(2, 2))
+
+        tf_fn = getattr(self.ctrl, "get_tick_flash_enabled", None)
+        tf_on = bool(tf_fn()) if callable(tf_fn) else True
+        self.v_tick_flash = tk.BooleanVar(value=tf_on)
+        self.cb_tick_flash = tk.Checkbutton(
+            sec3,
+            text="Flash price briefly on live ticks (green / red)",
+            variable=self.v_tick_flash,
+            command=self._on_toggle_tick_flash,
+            **cb_kw,
+        )
+        self.cb_tick_flash.pack(fill="x", padx=10, pady=(0, 4))
         tk.Label(
             sec3,
             text="Streams live RH trades on 1 key (up to 50 stocks); falls back to adaptive REST automatically and uses Yahoo/REST for PH & AH.",
@@ -270,6 +359,7 @@ class SettingsDialog(tk.Toplevel):
         self.btn_close.pack(side="right")
 
         self._sync_session_controls()
+        self._sync_proximity_controls()
         self._sync_chart_controls()
         place_near_widget(self, place_anchor or parent)
         try:
@@ -281,6 +371,23 @@ class SettingsDialog(tk.Toplevel):
         st = "normal" if self.v_sess_enabled.get() else "disabled"
         for w in (self.rb_rh, self.rb_all, self.cb_chime, self.cb_notif):
             w.config(state=st)
+
+    def _sync_proximity_controls(self) -> None:
+        st = "normal" if self.v_prox_enabled.get() else "disabled"
+        for w in (self.rb_prox_1, self.rb_prox_2, self.rb_prox_3, self.cb_prox_chime, self.cb_prox_notif):
+            w.config(state=st)
+
+    def _on_proximity_pref_changed(self) -> None:
+        self._sync_proximity_controls()
+        fn = getattr(self.ctrl, "set_proximity_alert_settings", None)
+        if callable(fn):
+            fn(
+                enabled=bool(self.v_prox_enabled.get()),
+                threshold_pct=int(self.v_prox_thresh.get()),
+                chime=bool(self.v_prox_chime.get()),
+                notification=bool(self.v_prox_notif.get()),
+            )
+        self.lbl_status.config(text="Saved", fg=GREEN)
 
     def _on_toggle_startup(self) -> None:
         want = bool(self.v_startup.get())
@@ -327,6 +434,12 @@ class SettingsDialog(tk.Toplevel):
         fn = getattr(self.ctrl, "set_ws_streaming_enabled", None)
         if callable(fn):
             fn(bool(self.v_ws.get()))
+        self.lbl_status.config(text="Saved", fg=GREEN)
+
+    def _on_toggle_tick_flash(self) -> None:
+        fn = getattr(self.ctrl, "set_tick_flash_enabled", None)
+        if callable(fn):
+            fn(bool(self.v_tick_flash.get()))
         self.lbl_status.config(text="Saved", fg=GREEN)
 
     def _sync_chart_controls(self) -> None:
