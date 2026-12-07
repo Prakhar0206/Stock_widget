@@ -345,50 +345,40 @@ def test_day_range_hover_only_hud_mini_and_card_polys_invariant(tmp_path):
         ]
         assert len(card_polys) == 3
 
-        # Hover over AAPL row -> shows Day Range only tooltip with 75% (207.50 in [200, 210])
+        # Right-click over AAPL row -> shows Popover Day Range card with 75% (207.50 in [200, 210])
         ry1, ry2, sym = view._row_hitboxes[0]
         assert sym == "AAPL"
-        view._on_canvas_motion(type("E", (), {"y": (ry1 + ry2) / 2, "x_root": 100, "y_root": 100})())
-        tip = view._day_range_tip
-        assert tip.win is not None and tip.win.winfo_viewable()
-        assert tip._lbl_title.cget("text") == "AAPL · Apple"
-        assert tip._lbl_pct.cget("text") == "75%"
-        assert tip._lbl_low.cget("text") == "L $200.00"
-        assert tip._lbl_high.cget("text") == "H $210.00"
-        assert tip._lbl_cur.cget("text") == "$207.50"
+        view._on_canvas_right_click(type("E", (), {"y": (ry1 + ry2) / 2, "x_root": 100, "y_root": 100})())
+        pop = view._row_popover
+        assert pop.is_open
+        assert pop._lbl_title.cget("text") == "AAPL · Apple"
+        assert pop._lbl_pct.cget("text") == "75%"
+        assert pop._lbl_low.cget("text") == "L $200.00"
+        assert pop._lbl_high.cget("text") == "H $210.00"
+        assert pop._lbl_cur.cget("text") == "$207.50"
 
-        # Live tick while hovering updates the Day Range card in-place without hiding it
+        # Live tick while popover is open updates Day Range bar in-place without closing actions
         ctrl.on_ticks([_tick_range("209.00", "AAPL", T_REG, 200, day_low=200.0, day_high=210.0)], T_REG)
         view.refresh()
         root.update()
-        assert tip._lbl_pct.cget("text") == "90%"
-        assert tip._lbl_cur.cget("text") == "$209.00"
+        assert pop.is_open
+        assert pop._lbl_pct.cget("text") == "90%"
+        assert pop._lbl_cur.cget("text") == "$209.00"
 
-        # Leaving canvas hides the Day Range tooltip cleanly
-        view._on_canvas_leave()
-        assert not tip.win.winfo_viewable()
+        # Left press on canvas dismisses the popover cleanly
+        view._on_canvas_left_press()
+        assert not pop.is_open
 
-        # Mini Tracker row hover shows its DayRangeTooltip too & hides on drag start
-        view.mini._on_row_hover_enter(type("E", (), {"x_root": 120, "y_root": 120})(), "TTWO")
-        mtip = view.mini._day_range_tip
-        assert mtip.win is not None and mtip.win.winfo_viewable()
-        assert mtip._lbl_title.cget("text") == "TTWO · Take-Two"
-        assert mtip._lbl_low.cget("text") == "L $200.00"
-        assert mtip._lbl_high.cget("text") == "H $205.00"
+        # Mini Tracker row right-click shows its Popover Day Range card too & drag hides it
+        view.mini._on_row_right_click(type("E", (), {"x_root": 120, "y_root": 120})(), "TTWO")
+        mpop = view.mini._row_popover
+        assert mpop.is_open
+        assert mpop._lbl_title.cget("text") == "TTWO · Take-Two"
+        assert mpop._lbl_low.cget("text") == "L $200.00"
+        assert mpop._lbl_high.cget("text") == "H $205.00"
 
         view.mini._drag_start(type("E", (), {"widget": None, "x_root": 120, "y_root": 120})())
-        assert not mtip.win.winfo_viewable()
-
-        # Regression: an instantiated closed right-click context menu must NOT block subsequent DayRange hovers
-        view._build_row_context_menu("AAPL")
-        view.mini._build_row_context_menu("TTWO")
-        view._on_canvas_motion(type("E", (), {"y": (ry1 + ry2) / 2, "x_root": 100, "y_root": 100})())
-        assert tip.win.winfo_viewable() and tip._lbl_title.cget("text") == "AAPL · Apple"
-        view._on_canvas_leave()
-        view.mini._drag = None
-        view.mini._dragging = False
-        view.mini._on_row_hover_enter(type("E", (), {"x_root": 120, "y_root": 120})(), "TTWO")
-        assert mtip.win.winfo_viewable() and mtip._lbl_title.cget("text") == "TTWO · Take-Two"
+        assert not mpop.is_open
         view.cleanup()
     finally:
         root.destroy()

@@ -24,9 +24,9 @@ except ImportError:
     work_area_for_point = None
 
 try:
-    from ui.common import ACCENT, AMBER, BG, BG2, BTN, FG, GREEN, GREY, MUTED, RED, DayRangeTooltip
+    from ui.common import ACCENT, AMBER, BG, BG2, BTN, FG, GREEN, GREY, MUTED, RED, StockRowPopover
 except ImportError:
-    from .common import ACCENT, AMBER, BG, BG2, BTN, FG, GREEN, GREY, MUTED, RED, DayRangeTooltip
+    from .common import ACCENT, AMBER, BG, BG2, BTN, FG, GREEN, GREY, MUTED, RED, StockRowPopover
 
 MARGIN = 24
 HEADER_H = 30
@@ -217,15 +217,11 @@ class MiniTrackerWindow(tk.Toplevel):
         self._get_unacked_count = get_unacked_count
         self._on_open_chart = on_open_chart
         self._alpha = max(0.5, min(1.0, float(alpha)))
-        self._row_menu: tk.Menu | None = None
-        self._row_menu_open: bool = False
         self._last_prices: dict[str, float] = {}
         self._tick_flash: dict[str, tuple[str, float]] = {}
         self._tick_flash_job: str | None = None
         self._row_range_data: dict[str, tuple] = {}
-        self._hover_range_symbol: str | None = None
-        self._hover_leave_job: str | None = None
-        self._day_range_tip = DayRangeTooltip(self)
+        self._row_popover = StockRowPopover(self)
         self._drag = None
         self._dragging = False
         self._pending_refresh = False
@@ -323,7 +319,6 @@ class MiniTrackerWindow(tk.Toplevel):
         # Bind drag before _center_click so an alerting click checks _alerting before refresh() clears it.
         for w in (self.header, self.center):
             _bind_drag(w, self._drag_start, self._drag_move, self._drag_end)
-            w.bind("<Button-3>", lambda _e: self._open_inbox(), add="+")
         self.center.bind("<Button-1>", self._center_click, add="+")
         self.center.bind("<Enter>", self._show_alert_tooltip, add="+")
         self.center.bind("<Leave>", self._hide_alert_tooltip, add="+")
@@ -337,12 +332,17 @@ class MiniTrackerWindow(tk.Toplevel):
         return b
 
     # -- dragging
+    def _hide_row_popover(self) -> None:
+        pop = getattr(self, "_row_popover", None)
+        if pop is not None:
+            pop.hide()
+
     def _drag_start(self, e):
+        self._hide_row_popover()
         if getattr(e, "widget", None) is self.center and self._alerting:
             self._drag = None
             self._dragging = False
             return
-        self._hide_day_range_tooltip()
         self._dragging = True
         self._drag = (e.x_root - self.winfo_x(), e.y_root - self.winfo_y())
 
@@ -550,48 +550,6 @@ class MiniTrackerWindow(tk.Toplevel):
             self._schedule_tick_flash_clear()
         self.refresh()
 
-    def _hide_day_range_tooltip(self) -> None:
-        if self._hover_leave_job is not None:
-            try:
-                self.after_cancel(self._hover_leave_job)
-            except Exception:
-                pass
-            self._hover_leave_job = None
-        self._hover_range_symbol = None
-        if getattr(self, "_day_range_tip", None) is not None:
-            self._day_range_tip.hide()
-
-    def _on_row_hover_enter(self, e, symbol: str) -> None:
-        if self._hover_leave_job is not None:
-            try:
-                self.after_cancel(self._hover_leave_job)
-            except Exception:
-                pass
-            self._hover_leave_job = None
-        if self._dragging or self._privacy_hidden or self._row_menu_open:
-            return
-        if symbol == self._hover_range_symbol:
-            return
-        self._hover_range_symbol = symbol
-        p, lo, hi, cname = self._row_range_data.get(symbol, (None, None, None, ""))
-        self._day_range_tip.show(
-            symbol, p, lo, hi, int(e.x_root), int(e.y_root),
-            work_area_fn=lambda px, py: _work_area_for_rect(px, py, 1, 1),
-            company_name=cname,
-        )
-
-    def _on_row_hover_leave(self, _symbol: str) -> None:
-        if self._hover_leave_job is not None:
-            try:
-                self.after_cancel(self._hover_leave_job)
-            except Exception:
-                pass
-        if self.winfo_exists():
-            try:
-                self._hover_leave_job = self.after(50, self._hide_day_range_tooltip)
-            except tk.TclError:
-                self._hover_leave_job = None
-
     def refresh(self):
         """Call on every quote update (15s cadence)."""
         if self._privacy_hidden:
@@ -687,6 +645,7 @@ class MiniTrackerWindow(tk.Toplevel):
                 self._row_widgets.append(entry)
 
                 def _on_dbl(_e, ent=entry):
+                    self._hide_row_popover()
                     had_drag = self._drag is not None
                     self._drag = None
                     self._dragging = False
@@ -709,83 +668,51 @@ class MiniTrackerWindow(tk.Toplevel):
                     _bind_drag(it, self._drag_start, self._drag_move, self._drag_end)
                     it.bind("<Double-Button-1>", _on_dbl, add="+")
                     it.bind("<Button-3>", lambda e, ent=entry: self._on_row_right_click(e, ent["symbol"]), add="+")
-                    it.bind("<Enter>", lambda e, ent=entry: self._on_row_hover_enter(e, ent["symbol"]), add="+")
-                    it.bind("<Leave>", lambda _e, ent=entry: self._on_row_hover_leave(ent["symbol"]), add="+")
             for ch in self.rows_frame.winfo_children():
                 _bind_wheel(ch, self._on_wheel)
             self._rendered_sig = sig if self._visible else None
-        if self._hover_range_symbol in self._row_range_data:
-            p, lo, hi, cname = self._row_range_data[self._hover_range_symbol]
-            self._day_range_tip.update_if_visible(
-                self._hover_range_symbol, p, lo, hi, company_name=cname
-            )
-        elif self._hover_range_symbol is not None:
-            self._hide_day_range_tooltip()
+        if self._row_popover.is_open:
+            psym = self._row_popover.symbol
+            if psym in self._row_range_data:
+                p, lo, hi, cname = self._row_range_data[psym]
+                self._row_popover.update_if_visible(psym, p, lo, hi, company_name=cname)
+            else:
+                self._hide_row_popover()
         self._update_alert_pill()
         self._autosize()
         self.body.yview_moveto(y0 if self._overflow else 0)
         self._update_overflow_indicators()
         self._sync_flash_timer()
 
-    def _destroy_row_menu(self) -> None:
-        self._row_menu_open = False
-        if self._row_menu is not None:
-            try:
-                if self._row_menu.winfo_exists():
-                    self._row_menu.destroy()
-            except tk.TclError:
-                pass
-            self._row_menu = None
-
-    def _build_row_context_menu(self, symbol: str) -> tk.Menu:
-        self._destroy_row_menu()
-        m = tk.Menu(
-            self,
-            tearoff=0,
-            bg=BG2,
-            fg=FG,
-            activebackground=ACCENT,
-            activeforeground="#FFFFFF",
-            bd=0,
-        )
+    def _row_popover_actions(self, symbol: str) -> list:
+        actions: list = []
         if callable(self._on_open_chart):
-            m.add_command(
-                label=f"Open Chart ({symbol}) ↗",
-                command=lambda s=symbol: self._on_open_chart(s),
-            )
+            actions.append((f"Open Chart ({symbol}) ↗", lambda s=symbol: self._on_open_chart(s)))
         if callable(self._on_row_double_click):
-            m.add_command(
-                label=f"Edit {symbol}...",
-                command=lambda s=symbol: self._on_row_double_click(s),
-            )
-        m.add_separator()
+            actions.append((f"Edit {symbol}...", lambda s=symbol: self._on_row_double_click(s)))
+        if actions:
+            actions.append(None)
         if callable(self._on_open_inbox):
-            m.add_command(label="Alerts Inbox", command=self._open_inbox)
-        m.add_command(label="Filter...", command=self.open_settings)
-        m.add_command(label="Close Mini Tracker", command=self._close)
-        m.bind("<Unmap>", lambda _e: setattr(self, "_row_menu_open", False))
-        self._row_menu = m
-        return m
+            actions.append(("Alerts Inbox", self._open_inbox))
+        actions.append(("Filter...", self.open_settings))
+        actions.append(("Close Mini Tracker", self._close))
+        return actions
 
     def _on_row_right_click(self, e, symbol: str) -> str:
         self._drag = None
         self._dragging = False
-        self._hide_day_range_tooltip()
-        m = self._build_row_context_menu(symbol)
-        self._row_menu_open = True
-        try:
-            m.tk_popup(int(e.x_root), int(e.y_root))
-        except tk.TclError:
-            pass
-        finally:
-            self._row_menu_open = False
-            try:
-                m.grab_release()
-            except tk.TclError:
-                pass
+        self._hide_alert_tooltip()
+        p, lo, hi, cname = self._row_range_data.get(symbol, (None, None, None, ""))
+        self._row_popover.show(
+            symbol, p, lo, hi, int(e.x_root), int(e.y_root),
+            actions=self._row_popover_actions(symbol),
+            work_area_fn=lambda px, py: _work_area_for_rect(px, py, 1, 1),
+            company_name=cname,
+        )
         return "break"
 
     def _open_inbox(self):
+        self._hide_row_popover()
         if callable(self._on_open_inbox):
             self._on_open_inbox()
 
@@ -814,7 +741,7 @@ class MiniTrackerWindow(tk.Toplevel):
             self._hide_alert_tooltip()
 
     def _show_alert_tooltip(self, _e=None):
-        self._hide_day_range_tooltip()
+        self._hide_row_popover()
         if not self._alerting or not self._get_alert_tooltip:
             self._hide_alert_tooltip()
             return
@@ -907,8 +834,7 @@ class MiniTrackerWindow(tk.Toplevel):
         if hidden:
             self._drag = None
             self._dragging = False
-            self._hide_day_range_tooltip()
-            self._destroy_row_menu()
+            self._hide_row_popover()
             self._hide_alert_tooltip()
             self._sync_flash_timer()
             if self._settings and self._settings.winfo_exists():
@@ -944,6 +870,7 @@ class MiniTrackerWindow(tk.Toplevel):
 
     # -- settings / close
     def open_settings(self):
+        self._hide_row_popover()
         if self._settings and self._settings.winfo_exists():
             self._settings.lift()
             return
@@ -968,17 +895,16 @@ class MiniTrackerWindow(tk.Toplevel):
             self._on_closed()
 
     def hide(self):
-        self._hide_day_range_tooltip()
-        self._destroy_row_menu()
+        self._hide_row_popover()
         self._hide_alert_tooltip()
         self._save(enabled=False)
         self.destroy()
 
     def destroy(self):
-        self._hide_day_range_tooltip()
-        if getattr(self, "_day_range_tip", None) is not None:
-            self._day_range_tip.destroy()
-        for attr in ("_flash_job", "_tick_flash_job", "_hover_leave_job"):
+        self._hide_row_popover()
+        if getattr(self, "_row_popover", None) is not None:
+            self._row_popover.destroy()
+        for attr in ("_flash_job", "_tick_flash_job"):
             job = getattr(self, attr, None)
             if job is not None:
                 try:
@@ -986,7 +912,6 @@ class MiniTrackerWindow(tk.Toplevel):
                 except Exception:
                     pass
                 setattr(self, attr, None)
-        self._destroy_row_menu()
         self._hide_alert_tooltip()
         if self._settings and self._settings.winfo_exists():
             try:

@@ -26,7 +26,9 @@ from config import (BudgetError, Config, check_budget, combine_api_keys, data_di
 from market_clock import ET, Session
 
 log = logging.getLogger("saw.main")
-HK_EDIT, HK_ACK, HK_MUTE, HK_HIDE = 1, 2, 3, 4   # Alt+Shift+W, Alt+A, Alt+M, Alt+Shift+H
+HK_EDIT, HK_ACK, HK_MUTE, HK_HIDE, HK_RESTART, HK_MINI = (
+    1, 2, 3, 4, 5, 6
+)   # Alt+Shift+W, Alt+A, Alt+M, Alt+Shift+H, Ctrl+Alt+Shift+R, Alt+Shift+T
 PUMP_MS, DRAIN_MS, HOUSEKEEP_MS = 40, 250, 5000
 WAKE_GAP_S = 30                                # a timer that fires 30 s late means the PC slept
 DEMO_POLL_S = 15                               # demo prices move quickly; 15 s keeps the call budget valid
@@ -573,12 +575,16 @@ def run(argv=None) -> None:
                 HK_ACK: (dl.MOD_ALT, "A"),
                 HK_MUTE: (dl.MOD_ALT, "M"),
                 HK_HIDE: (dl.MOD_ALT | dl.MOD_SHIFT, "H"),
+                HK_RESTART: (dl.MOD_CONTROL | dl.MOD_ALT | dl.MOD_SHIFT, "R"),
+                HK_MINI: (dl.MOD_ALT | dl.MOD_SHIFT, "T"),
             })
             names = {
                 HK_EDIT: "Alt+Shift+W",
                 HK_ACK: "Alt+A",
                 HK_MUTE: "Alt+M",
                 HK_HIDE: "Alt+Shift+H",
+                HK_RESTART: "Ctrl+Alt+Shift+R",
+                HK_MINI: "Alt+Shift+T",
             }
             for hid in failed:
                 ctrl.warnings.append(f"Hotkey {names[hid]} is used by another program and was not registered.")
@@ -612,6 +618,12 @@ def run(argv=None) -> None:
                         view.refresh()
                     elif hid == HK_HIDE:
                         view.toggle_hidden()
+                    elif hid == HK_RESTART:
+                        view._on_restart_click()
+                        if res["done"]:
+                            return
+                    elif hid == HK_MINI:
+                        view.toggle_mini()
                 if layer.quit_requested:
                     quit_app()
                     return

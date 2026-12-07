@@ -209,12 +209,14 @@ def test_ticker_only_hud_and_hover_company_name(tmp_path):
         assert "Apple" not in texts
         assert "Take-Two" not in texts
 
-        # Hover shows auto-fetched name on AAPL and falls back cleanly if none exists
+        # No row hover popup binding on HUD canvas; right-click opens dark popover card with company name
+        assert not view.canvas.bind("<Motion>")
         ry1, ry2, sym = view._row_hitboxes[0]
         assert sym == "AAPL"
-        view._on_canvas_motion(type("E", (), {"y": (ry1 + ry2) / 2, "x_root": 100, "y_root": 100})())
-        assert view._day_range_tip._lbl_title.cget("text") == "AAPL · Apple"
-        view._on_canvas_leave()
+        view._on_canvas_right_click(type("E", (), {"y": (ry1 + ry2) / 2, "x_root": 100, "y_root": 100})())
+        assert view._row_popover.is_open
+        assert view._row_popover._lbl_title.cget("text") == "AAPL · Apple"
+        view._hide_row_popover()
         view.cleanup()
     finally:
         root.destroy()
@@ -270,6 +272,144 @@ def test_mini_tracker_dynamic_compact_width_and_alert_expansion():
         win.refresh()
         win.update()
         assert win._current_width == idle_w
+        # Mini Tracker header right-click removed & rows have no hover popup binding
+        assert not win.header.bind("<Button-3>")
+        assert not win.center.bind("<Button-3>")
+        assert not win._row_widgets[0]["frame"].bind("<Enter>")
         win.destroy()
     finally:
         root.destroy()
+
+
+@_NEED_DISPLAY
+def test_main_hud_row_double_click_opens_edit_and_hotkeys_dispatch(tmp_path, monkeypatch):
+    root = _new_tk_root()
+    try:
+        st = Store(tmp_path)
+        write(st.watchlist_path, EXAMPLE)
+        notifier = Notifier(Config(), NullBackends(), TkTimers(root), lambda: T0)
+        ctrl = AppController(Config(), st, MockProvider({}), notifier, now_fn=lambda: T0)
+        view = WidgetView(root, ctrl, _FakeLayer(), {}, now_fn=lambda: T0)
+        view.render()
+        ry1, ry2, sym = view._row_hitboxes[1]
+        assert sym == "TTWO"
+
+        # Double-clicking header area y=0 ignores edit mode; double-clicking TTWO row opens Edit Mode on TTWO
+        assert view._on_canvas_double_click(type("E", (), {"y": 0.0})()) is None
+        assert view.editing is False
+        assert view._on_canvas_double_click(type("E", (), {"y": (ry1 + ry2) / 2})()) == "break"
+        root.update()
+        assert view.editing is True and view.panel.open_symbol == "TTWO"
+        view.exit_edit()
+        view.cleanup()
+    finally:
+        root.destroy()
+
+    # Global hotkeys include Alt+Shift+R (Restart) and Alt+Shift+T (Toggle Mini Tracker) and pump dispatches them
+    import desktop_layer as dl
+    import main as main_mod
+    import scheduler as sched_mod
+    import store as store_mod
+    import ui.widget as widget_mod
+
+    registered_specs = {}
+    events = []
+    mini_toggles = []
+
+    class _FakeLayerHK:
+        def __init__(self, _r, _l):
+            self.on_peek_change = None
+            self.quit_requested = False
+            self.wake_pending = False
+            self._queued = [main_mod.HK_MINI, main_mod.HK_RESTART]
+
+        def attach(self, w, h, hook=True):
+            pass
+
+        def register_hotkeys(self, spec):
+            registered_specs.update(spec)
+            return []
+
+        def poll(self):
+            pass
+
+        def pop_hotkeys(self):
+            out, self._queued = self._queued, []
+            return out
+
+        def fit(self, w, h):
+            pass
+
+        def quit(self):
+            pass
+
+    class _DummyMutex:
+        def close(self):
+            pass
+
+    class _FakeSched:
+        def __init__(self, *a, **kw):
+            self.provider_session = None
+
+        def start(self):
+            pass
+
+        def run_call(self, fn, cb):
+            pass
+
+        def request_now(self):
+            pass
+
+        def stop(self):
+            pass
+
+        def join(self, timeout=None):
+            pass
+
+        def close(self):
+            pass
+
+        def is_alive(self):
+            return False
+
+    class _HKRoot(tk.Tk):
+        def __init__(self, *a, **kw):
+            for i in range(5):
+                try:
+                    super().__init__(*a, **kw)
+                    return
+                except tk.TclError:
+                    if i == 4:
+                        raise
+                    import time
+                    time.sleep(0.05)
+
+        def mainloop(self, n=0):
+            self.update()
+
+    orig_view_cls = widget_mod.WidgetView
+
+    class _SpyView(orig_view_cls):
+        def toggle_mini(self):
+            mini_toggles.append(True)
+
+        def _on_restart_click(self):
+            events.append("restart")
+            self.request_restart()
+
+    monkeypatch.setattr(dl, "set_dpi_aware", lambda: None)
+    monkeypatch.setattr(dl, "single_instance", lambda _n: _DummyMutex())
+    monkeypatch.setattr(dl, "DesktopLayer", _FakeLayerHK)
+    monkeypatch.setattr(dl, "make_popup_window", lambda *a: 1)
+    monkeypatch.setattr(store_mod, "setup_logging", lambda _f: None)
+    monkeypatch.setattr(tk, "Tk", _HKRoot)
+    monkeypatch.setattr(sched_mod, "Scheduler", _FakeSched)
+    monkeypatch.setattr(widget_mod, "WidgetView", _SpyView)
+    monkeypatch.setattr(main_mod, "relaunch_self", lambda: events.append("relaunch"))
+    monkeypatch.setattr(main_mod, "_bootstrap_windows_shortcuts", lambda *a: None)
+
+    main_mod.run(["--mock", "--data-dir", str(tmp_path / "hk")])
+    assert registered_specs[main_mod.HK_RESTART] == (dl.MOD_CONTROL | dl.MOD_ALT | dl.MOD_SHIFT, "R")
+    assert registered_specs[main_mod.HK_MINI] == (dl.MOD_ALT | dl.MOD_SHIFT, "T")
+    assert mini_toggles == [True]
+    assert events == ["restart", "relaunch"]

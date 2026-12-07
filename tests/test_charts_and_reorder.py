@@ -309,32 +309,34 @@ def test_hud_and_mini_tracker_right_click_context_menus(tmp_path, monkeypatch):
         ]
         assert len(card_polys) == 3
 
-        # Hitbox resolves second row (TTWO) and builds context menu without auto-opening
+        # Hitbox resolves second row (TTWO) and opens right-click popover with actions
         ry1, ry2, sym = view._row_hitboxes[1]
         assert sym == "TTWO"
         assert view._symbol_at_canvas_y((ry1 + ry2) / 2) == "TTWO"
         assert view._symbol_at_canvas_y(0.0) is None
 
-        menu_hud = view._build_row_context_menu("TTWO")
-        assert menu_hud.entrycget(0, "label") == "Open Chart (TTWO) ↗"
-        assert menu_hud.entrycget(1, "label") == "Edit TTWO..."
-        menu_hud.invoke(0)
+        ev_hud = type("E", (), {"y": (ry1 + ry2) / 2, "x_root": 140, "y_root": 180})()
+        assert view._on_canvas_right_click(ev_hud) == "break"
+        assert view._row_popover.is_open
+        assert view._row_popover.action_labels() == ["Open Chart (TTWO) ↗", "Edit TTWO..."]
+        view._row_popover.invoke(0)
+        assert not view._row_popover.is_open
         assert opened[-1] == "https://www.tradingview.com/chart/?symbol=TTWO"
-        menu_hud.invoke(1)
+
+        assert view._on_canvas_right_click(ev_hud) == "break"
+        view._row_popover.invoke(1)
         root.update()
         assert view.editing and view.panel.open_symbol == "TTWO"
         view.exit_edit()
 
-        # Mini Tracker row context menu opens chart & header right-click remains Inbox
+        # Mini Tracker row right-click opens popover with chart, edit, inbox, filter, and close
         view.toggle_mini()
         root.update()
         assert isinstance(view.mini, MiniTrackerWindow)
-        menu_mini = view.mini._build_row_context_menu("AAPL")
-        labels = [
-            menu_mini.entrycget(i, "label") if menu_mini.type(i) == "command" else "---"
-            for i in range(menu_mini.index("end") + 1)
-        ]
-        assert labels == [
+        ev_mini = type("E", (), {"x_root": 180, "y_root": 220})()
+        assert view.mini._on_row_right_click(ev_mini, "AAPL") == "break"
+        assert view.mini._row_popover.is_open
+        assert view.mini._row_popover.action_labels() == [
             "Open Chart (AAPL) ↗",
             "Edit AAPL...",
             "---",
@@ -342,7 +344,8 @@ def test_hud_and_mini_tracker_right_click_context_menus(tmp_path, monkeypatch):
             "Filter...",
             "Close Mini Tracker",
         ]
-        menu_mini.invoke(0)
+        view.mini._row_popover.invoke(0)
+        assert not view.mini._row_popover.is_open
         assert opened[-1] == "https://www.tradingview.com/chart/?symbol=AAPL"
         view.cleanup()
     finally:

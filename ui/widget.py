@@ -9,7 +9,7 @@ from tkinter import messagebox
 from typing import Callable
 
 from ui.common import (ACCENT, AMBER, BG, BG2, BTN, DIM, FG, GREEN, GREY,
-                       MUTED, RED, TRANSPARENT_KEY, DayRangeTooltip, button, label)
+                       MUTED, RED, TRANSPARENT_KEY, StockRowPopover, button, label)
 from ui.editor import AddStockDialog, AlertDialog, ApiKeysStatusDialog, ChoiceDialog, StockEditor
 from ui.inbox import AlertInboxDialog
 from ui.mini_tracker import MiniTrackerWindow, rounded_rect_points
@@ -866,14 +866,11 @@ class WidgetView:
         self._inbox_items: dict | None = None
         self._gear_items: dict | None = None
         self._row_hitboxes: list[tuple[float, float, str]] = []
-        self._row_menu: tk.Menu | None = None
-        self._row_menu_open: bool = False
         self._last_live_prices: dict[str, object] = {}
         self._tick_flash: dict[str, tuple[str, float]] = {}
         self._tick_flash_job: str | None = None
         self._row_range_data: dict[str, tuple] = {}
-        self._hover_range_symbol: str | None = None
-        self._day_range_tip = DayRangeTooltip(self.root)
+        self._row_popover = StockRowPopover(self.root)
         self._active_tooltip_tag: str | None = None
         self._tip_win: tk.Toplevel | None = None
         self._tip_lbl: tk.Label | None = None
@@ -989,10 +986,9 @@ class WidgetView:
             except tk.TclError:
                 pass
         self._flash_jobs.clear()
-        self._destroy_row_menu()
-        self._hover_range_symbol = None
-        if getattr(self, "_day_range_tip", None) is not None:
-            self._day_range_tip.destroy()
+        self._hide_row_popover()
+        if getattr(self, "_row_popover", None) is not None:
+            self._row_popover.destroy()
         if getattr(self, "_onboarding_dlg", None) is not None:
             try:
                 if self._onboarding_dlg.winfo_exists():
@@ -1041,7 +1037,7 @@ class WidgetView:
                 self.render()
         else:
             self.hide_tooltip()
-            self._hide_day_range_tooltip()
+            self._hide_row_popover()
             if self.hidden and self._pulse_job is not None:
                 try:
                     self.root.after_cancel(self._pulse_job)
@@ -1246,6 +1242,13 @@ class WidgetView:
                             getattr(r, "day_high", None),
                             getattr(r, "company_name", "") or r.nickname,
                         )
+                    if self._row_popover.is_open:
+                        psym = self._row_popover.symbol
+                        if psym in self._row_range_data:
+                            p, lo, hi, cname = self._row_range_data[psym]
+                            self._row_popover.update_if_visible(psym, p, lo, hi, company_name=cname)
+                        else:
+                            self._hide_row_popover()
                     if self._update_clock_in_place(clock_str) or self._pulse_job is not None:
                         self._sync_tooltips(strip, hv, unacked_n, mini_open)
                         if not self.hidden:
@@ -1292,12 +1295,12 @@ class WidgetView:
         c.tag_bind("status_settings_gear", "<ButtonRelease-1>", self._on_gear_release)
         self._bound_tooltip_tags.add("status_settings_gear")
 
+        c.bind("<ButtonPress-1>", self._on_canvas_left_press, add="+")
         c.bind("<ButtonPress-1>", self._on_move_drag_start, add="+")
         c.bind("<B1-Motion>", self._on_move_drag_move, add="+")
         c.bind("<ButtonRelease-1>", self._on_move_drag_end, add="+")
+        c.bind("<Double-Button-1>", self._on_canvas_double_click, add="+")
         c.bind("<Button-3>", self._on_canvas_right_click, add="+")
-        c.bind("<Motion>", self._on_canvas_motion, add="+")
-        c.bind("<Leave>", self._on_canvas_leave, add="+")
 
     def _bind_tooltip(self, tag: str, text: str) -> None:
         if not text:
@@ -1804,13 +1807,13 @@ class WidgetView:
         )
         self._clock_str = clock_str
         self._clock_slot_w = f.measure(clock_str)
-        if self._hover_range_symbol in self._row_range_data:
-            p, lo, hi, cname = self._row_range_data[self._hover_range_symbol]
-            self._day_range_tip.update_if_visible(
-                self._hover_range_symbol, p, lo, hi, company_name=cname
-            )
-        elif self._hover_range_symbol is not None:
-            self._hide_day_range_tooltip()
+        if self._row_popover.is_open:
+            psym = self._row_popover.symbol
+            if psym in self._row_range_data:
+                p, lo, hi, cname = self._row_range_data[psym]
+                self._row_popover.update_if_visible(psym, p, lo, hi, company_name=cname)
+            else:
+                self._hide_row_popover()
         if new_fetch:
             self._trigger_heartbeat_pulse()
         if self.moving:
@@ -1893,79 +1896,47 @@ class WidgetView:
                 return sym
         return None
 
-    def _destroy_row_menu(self) -> None:
-        self._row_menu_open = False
-        if self._row_menu is not None:
-            try:
-                if self._row_menu.winfo_exists():
-                    self._row_menu.destroy()
-            except tk.TclError:
-                pass
-            self._row_menu = None
+    def _hide_row_popover(self) -> None:
+        pop = getattr(self, "_row_popover", None)
+        if pop is not None:
+            pop.hide()
 
-    def _build_row_context_menu(self, symbol: str) -> tk.Menu:
-        self._destroy_row_menu()
-        m = tk.Menu(
-            self.root,
-            tearoff=0,
-            bg=BG2,
-            fg=FG,
-            activebackground=ACCENT,
-            activeforeground="#FFFFFF",
-            bd=0,
-        )
-        m.add_command(label=f"Open Chart ({symbol}) ↗", command=lambda s=symbol: self.open_chart(s))
-        m.add_command(label=f"Edit {symbol}...", command=lambda s=symbol: self.open_stock_editor(s))
-        m.bind("<Unmap>", lambda _e: setattr(self, "_row_menu_open", False))
-        self._row_menu = m
-        return m
+    def _row_popover_actions(self, symbol: str) -> list:
+        return [
+            (f"Open Chart ({symbol}) ↗", lambda s=symbol: self.open_chart(s)),
+            (f"Edit {symbol}...", lambda s=symbol: self.open_stock_editor(s)),
+        ]
 
-    def _hide_day_range_tooltip(self) -> None:
-        self._hover_range_symbol = None
-        if getattr(self, "_day_range_tip", None) is not None:
-            self._day_range_tip.hide()
+    def _on_canvas_left_press(self, _e=None) -> None:
+        if not self.moving:
+            self._hide_row_popover()
 
-    def _on_canvas_motion(self, e) -> None:
-        if self.moving or self.editing or self.hidden or self._row_menu_open:
-            self._hide_day_range_tooltip()
-            return
-        sym = self._symbol_at_canvas_y(float(e.y))
-        if not sym or sym not in self._row_range_data:
-            self._hide_day_range_tooltip()
-            return
-        if sym != self._hover_range_symbol:
-            self.hide_tooltip()
-            self._hover_range_symbol = sym
-            p, lo, hi, cname = self._row_range_data[sym]
-            self._day_range_tip.show(
-                sym, p, lo, hi, int(e.x_root), int(e.y_root),
-                work_area_fn=self._tooltip_work_area,
-                company_name=cname,
-            )
-
-    def _on_canvas_leave(self, _e=None) -> None:
-        self._hide_day_range_tooltip()
-
-    def _on_canvas_right_click(self, e) -> str | None:
+    def _on_canvas_double_click(self, e) -> str | None:
         if self.moving or self.editing or self.hidden:
             return None
         sym = self._symbol_at_canvas_y(float(e.y))
         if not sym:
             return None
         self.hide_tooltip()
-        self._hide_day_range_tooltip()
-        m = self._build_row_context_menu(sym)
-        self._row_menu_open = True
-        try:
-            m.tk_popup(int(e.x_root), int(e.y_root))
-        except tk.TclError:
-            pass
-        finally:
-            self._row_menu_open = False
-            try:
-                m.grab_release()
-            except tk.TclError:
-                pass
+        self._hide_row_popover()
+        self.open_stock_editor(sym)
+        return "break"
+
+    def _on_canvas_right_click(self, e) -> str | None:
+        if self.moving or self.editing or self.hidden:
+            return None
+        sym = self._symbol_at_canvas_y(float(e.y))
+        if not sym:
+            self._hide_row_popover()
+            return None
+        self.hide_tooltip()
+        p, lo, hi, cname = self._row_range_data.get(sym, (None, None, None, ""))
+        self._row_popover.show(
+            sym, p, lo, hi, int(e.x_root), int(e.y_root),
+            actions=self._row_popover_actions(sym),
+            work_area_fn=self._tooltip_work_area,
+            company_name=cname,
+        )
         return "break"
 
     def apply_look(self, patch: dict | None = None) -> None:
@@ -2091,6 +2062,7 @@ class WidgetView:
     def _on_inbox_press(self, _e):
         if self.moving:
             return None
+        self._hide_row_popover()
         return "break"
 
     def _on_inbox_release(self, e) -> None:
@@ -2181,6 +2153,7 @@ class WidgetView:
         if self.moving:
             return
         self.hide_tooltip()
+        self._hide_row_popover()
         self.toggle_mini()
 
     def _on_gear_enter(self, e) -> None:
@@ -2216,6 +2189,7 @@ class WidgetView:
     def _on_gear_press(self, _e):
         if self.moving:
             return None
+        self._hide_row_popover()
         return "break"
 
     def _on_gear_release(self, e) -> None:
@@ -2277,8 +2251,7 @@ class WidgetView:
         if self.hidden:
             self.set_hidden(False)
         self.hide_tooltip()
-        self._hide_day_range_tooltip()
-        self._destroy_row_menu()
+        self._hide_row_popover()
         self.layer.set_interactive(True)
         self.canvas.pack_forget()
         self.root.configure(bg=BG)
@@ -2348,8 +2321,7 @@ class WidgetView:
         if self.hidden:
             self.set_hidden(False)
         self.hide_tooltip()
-        self._hide_day_range_tooltip()
-        self._destroy_row_menu()
+        self._hide_row_popover()
         was_editing = self.editing
         if was_editing:
             self._destroy_edit_panel()
@@ -2664,8 +2636,7 @@ class WidgetView:
                     pass
                 self._pulse_job = None
             self.hide_tooltip()
-            self._hide_day_range_tooltip()
-            self._destroy_row_menu()
+            self._hide_row_popover()
             self.hidden = True
             if self.inbox_dlg is not None:
                 try:

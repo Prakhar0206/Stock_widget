@@ -262,3 +262,283 @@ class DayRangeTooltip:
             except tk.TclError:
                 pass
             self.win = None
+
+
+class StockRowPopover:
+    """Right-click dark popover card showing Company Name + Day Range bar + row actions."""
+
+    _BAR_W = 204
+    _BAR_H = 14
+    _PAD_X = 6
+
+    def __init__(self, master):
+        self.master = master
+        self.win: Optional[tk.Toplevel] = None
+        self.symbol: Optional[str] = None
+        self._visible: bool = False
+        self._focus_job: Optional[str] = None
+        self._lbl_title: Optional[tk.Label] = None
+        self._lbl_pct: Optional[tk.Label] = None
+        self._bar_canvas: Optional[tk.Canvas] = None
+        self._bounds_row: Optional[tk.Frame] = None
+        self._lbl_low: Optional[tk.Label] = None
+        self._lbl_cur: Optional[tk.Label] = None
+        self._lbl_high: Optional[tk.Label] = None
+        self._actions_sep: Optional[tk.Frame] = None
+        self._actions_frame: Optional[tk.Frame] = None
+        self._action_entries: list[tuple[str, Optional[Callable], tk.Misc]] = []
+
+    @property
+    def is_open(self) -> bool:
+        if not self._visible or self.win is None:
+            return False
+        try:
+            return bool(self.win.winfo_exists())
+        except tk.TclError:
+            return False
+
+    def action_labels(self) -> list[str]:
+        return [entry[0] for entry in self._action_entries]
+
+    def invoke(self, index: int) -> None:
+        text, cb, _w = self._action_entries[index]
+        if cb is None:
+            raise IndexError(f"Action at index {index} ({text!r}) is a separator")
+        self.hide()
+        cb()
+
+    def _cancel_focus_job(self) -> None:
+        if self._focus_job is not None and self.win is not None:
+            try:
+                self.win.after_cancel(self._focus_job)
+            except Exception:
+                pass
+        self._focus_job = None
+
+    def _on_focus_out(self, _e=None) -> None:
+        if not self.is_open or self.win is None:
+            return
+        self._cancel_focus_job()
+        try:
+            self._focus_job = self.win.after(20, self._check_focus_out)
+        except tk.TclError:
+            self._focus_job = None
+
+    def _check_focus_out(self) -> None:
+        self._focus_job = None
+        if not self.is_open or self.win is None:
+            return
+        try:
+            foc = self.win.focus_displayof()
+            if foc is None or foc.winfo_toplevel() is not self.win:
+                self.hide()
+        except Exception:
+            self.hide()
+
+    def _ensure_win(self) -> None:
+        if self.win is not None and self.win.winfo_exists():
+            return
+        w = self.win = tk.Toplevel(self.master, bg="#3F3F46")
+        w.withdraw()
+        w.overrideredirect(True)
+        try:
+            w.attributes("-topmost", True)
+        except tk.TclError:
+            pass
+        w.bind("<Escape>", lambda _e: self.hide())
+        w.bind("<FocusOut>", self._on_focus_out)
+
+        card = tk.Frame(w, bg="#18181B", padx=10, pady=8)
+        card.pack(padx=1, pady=1)
+
+        top = tk.Frame(card, bg="#18181B")
+        top.pack(fill="x")
+        self._lbl_title = tk.Label(top, text="", bg="#18181B", fg=FG, font=("Segoe UI", 9, "bold"), anchor="w")
+        self._lbl_title.pack(side="left")
+        self._lbl_pct = tk.Label(top, text="", bg="#18181B", fg=ACCENT, font=("Segoe UI", 9, "bold"), anchor="e")
+        self._lbl_pct.pack(side="right", padx=(10, 0))
+
+        self._bar_canvas = tk.Canvas(
+            card, width=self._BAR_W, height=self._BAR_H, bg="#18181B", highlightthickness=0, bd=0
+        )
+        self._bar_canvas.pack(fill="x", pady=(4, 2))
+
+        self._bounds_row = tk.Frame(card, bg="#18181B")
+        self._bounds_row.pack(fill="x")
+        self._lbl_low = tk.Label(self._bounds_row, text="", bg="#18181B", fg=MUTED, font=("Consolas", 8), anchor="w")
+        self._lbl_low.pack(side="left")
+        self._lbl_cur = tk.Label(self._bounds_row, text="", bg="#18181B", fg=FG, font=("Consolas", 8, "bold"), anchor="center")
+        self._lbl_cur.pack(side="left", expand=True)
+        self._lbl_high = tk.Label(self._bounds_row, text="", bg="#18181B", fg=MUTED, font=("Consolas", 8), anchor="e")
+        self._lbl_high.pack(side="right")
+
+        self._actions_sep = tk.Frame(card, bg="#2E2E36", height=1)
+        self._actions_sep.pack(fill="x", pady=(7, 5))
+
+        self._actions_frame = tk.Frame(card, bg="#18181B")
+        self._actions_frame.pack(fill="x")
+
+    def _populate_header(self, symbol: str, price, day_low, day_high, company_name: str = "") -> None:
+        self._ensure_win()
+        cname = " ".join(str(company_name or "").split())
+        if cname.upper() == str(symbol or "").strip().upper():
+            cname = ""
+        title_base = f"{symbol} · {_cap_title_name(cname)}" if cname else ""
+        info = format_day_range_info(price, day_low, day_high)
+        if info is None:
+            if title_base:
+                self._lbl_title.config(text=title_base, fg=FG)
+                self._lbl_pct.config(text="No day range", fg=MUTED)
+            else:
+                self._lbl_title.config(text=f"{symbol} · Day range unavailable", fg=MUTED)
+                self._lbl_pct.config(text="", fg=ACCENT)
+            if self._bar_canvas.winfo_manager():
+                self._bar_canvas.pack_forget()
+            if self._bounds_row.winfo_manager():
+                self._bounds_row.pack_forget()
+            return
+        before_kw = {"before": self._actions_sep} if self._actions_sep.winfo_manager() else {}
+        if not self._bar_canvas.winfo_manager():
+            self._bar_canvas.pack(fill="x", pady=(4, 2), **before_kw)
+        if not self._bounds_row.winfo_manager():
+            self._bounds_row.pack(fill="x", **before_kw)
+        self._lbl_title.config(text=title_base or f"{symbol} · Day Range", fg=FG)
+        self._lbl_pct.config(text="Flat" if info["pct"] is None else f"{info['pct']}%", fg=ACCENT)
+        self._lbl_low.config(text=f"L ${info['low']:.2f}")
+        self._lbl_cur.config(text="" if info["price"] is None else f"${info['price']:.2f}")
+        self._lbl_high.config(text=f"H ${info['high']:.2f}")
+
+        c = self._bar_canvas
+        c.delete("all")
+        x1 = self._PAD_X
+        x2 = self._BAR_W - self._PAD_X
+        mid_y = self._BAR_H // 2
+        dot_x = x1 + info["frac"] * (x2 - x1)
+        c.create_rectangle(x1, mid_y - 2, x2, mid_y + 2, fill="#2E3440", outline="")
+        if dot_x > x1:
+            c.create_rectangle(x1, mid_y - 2, dot_x, mid_y + 2, fill=ACCENT, outline="")
+        r = 4
+        c.create_oval(dot_x - r, mid_y - r, dot_x + r, mid_y + r, fill="#F8FAFC", outline=ACCENT, width=1.5)
+
+    def _populate_actions(self, actions) -> None:
+        for ch in list(self._actions_frame.winfo_children()):
+            ch.destroy()
+        self._action_entries = []
+        items = list(actions or ())
+        if not items:
+            if self._actions_sep.winfo_manager():
+                self._actions_sep.pack_forget()
+            if self._actions_frame.winfo_manager():
+                self._actions_frame.pack_forget()
+            return
+        if not self._actions_sep.winfo_manager():
+            self._actions_sep.pack(fill="x", pady=(7, 5))
+        if not self._actions_frame.winfo_manager():
+            self._actions_frame.pack(fill="x")
+        for item in items:
+            if item is None:
+                sep = tk.Frame(self._actions_frame, bg="#2E2E36", height=1)
+                sep.pack(fill="x", pady=4)
+                self._action_entries.append(("---", None, sep))
+                continue
+            text, cb = item
+            lbl = tk.Label(
+                self._actions_frame,
+                text=text,
+                bg="#18181B",
+                fg=FG,
+                font=("Segoe UI", 9),
+                anchor="w",
+                padx=8,
+                pady=5,
+                cursor="hand2",
+            )
+            lbl.pack(fill="x")
+            lbl.bind("<Enter>", lambda _e, w=lbl: w.config(bg="#2A2A32", fg="#FFFFFF"))
+            lbl.bind("<Leave>", lambda _e, w=lbl: w.config(bg="#18181B", fg=FG))
+
+            def _on_click(_e, fn=cb):
+                self.hide()
+                if callable(fn):
+                    fn()
+                return "break"
+
+            lbl.bind("<Button-1>", _on_click)
+            self._action_entries.append((text, cb, lbl))
+
+    def show(
+        self,
+        symbol: str,
+        price,
+        day_low,
+        day_high,
+        x_root: int,
+        y_root: int,
+        *,
+        actions=(),
+        work_area_fn=None,
+        company_name: str = "",
+    ) -> None:
+        try:
+            self._cancel_focus_job()
+            self.symbol = symbol
+            self._populate_header(symbol, price, day_low, day_high, company_name=company_name)
+            self._populate_actions(actions)
+            self.win.update_idletasks()
+            tw = max(1, self.win.winfo_reqwidth())
+            th = max(1, self.win.winfo_reqheight())
+            l, t, r, b = 0, 0, max(1, self.master.winfo_screenwidth()), max(1, self.master.winfo_screenheight())
+            if callable(work_area_fn):
+                try:
+                    wl, wt, wr, wb = work_area_fn(int(x_root), int(y_root))
+                    if wr > wl and wb > wt:
+                        l, t, r, b = wl, wt, wr, wb
+                except Exception:
+                    pass
+            x = int(x_root) + 4
+            y = int(y_root) + 4
+            if x + tw > r:
+                x = int(x_root) - tw - 4
+            if y + th > b:
+                y = int(y_root) - th - 4
+            x = max(l, min(x, r - tw))
+            y = max(t, min(y, b - th))
+            self.win.geometry(f"+{x}+{y}")
+            self._visible = True
+            self.win.deiconify()
+            self.win.lift()
+            self.win.focus_force()
+        except tk.TclError:
+            pass
+
+    def update_if_visible(self, symbol: str, price, day_low, day_high, company_name: str = "") -> None:
+        if not self.is_open or self.symbol != symbol:
+            return
+        try:
+            self._populate_header(symbol, price, day_low, day_high, company_name=company_name)
+        except tk.TclError:
+            pass
+
+    def hide(self) -> None:
+        self._cancel_focus_job()
+        self.symbol = None
+        self._visible = False
+        if self.win is not None:
+            try:
+                if self.win.winfo_exists():
+                    self.win.withdraw()
+            except tk.TclError:
+                pass
+
+    def destroy(self) -> None:
+        self._cancel_focus_job()
+        self.symbol = None
+        self._visible = False
+        self._action_entries = []
+        if self.win is not None:
+            try:
+                if self.win.winfo_exists():
+                    self.win.destroy()
+            except tk.TclError:
+                pass
+            self.win = None
