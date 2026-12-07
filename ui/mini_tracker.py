@@ -205,7 +205,7 @@ class MiniTrackerWindow(tk.Toplevel):
                  acknowledge, on_closed=None, get_alert_tooltip=None,
                  on_row_double_click=None, hidden: bool = False,
                  on_open_inbox=None, get_unacked_count=None,
-                 on_open_chart=None):
+                 on_open_chart=None, alpha: float = ALPHA):
         super().__init__(master, bg=BG)
         self._get_state, self._set_state = get_state, set_state
         self._get_rows, self._get_alerts = get_rows, get_alerts
@@ -215,6 +215,7 @@ class MiniTrackerWindow(tk.Toplevel):
         self._on_open_inbox = on_open_inbox
         self._get_unacked_count = get_unacked_count
         self._on_open_chart = on_open_chart
+        self._alpha = max(0.5, min(1.0, float(alpha)))
         self._row_menu: tk.Menu | None = None
         self._row_menu_open: bool = False
         self._last_prices: dict[str, float] = {}
@@ -249,7 +250,7 @@ class MiniTrackerWindow(tk.Toplevel):
             self.attributes("-topmost", True)
         except tk.TclError:
             pass
-        apply_panel_style(self, ALPHA)
+        apply_panel_style(self, self._alpha)
         if self._privacy_hidden:
             try:
                 self.withdraw()
@@ -874,7 +875,7 @@ class MiniTrackerWindow(tk.Toplevel):
             except tk.TclError:
                 pass
         else:
-            apply_panel_style(self, ALPHA)
+            apply_panel_style(self, self._alpha)
             try:
                 self.attributes("-topmost", True)
             except tk.TclError:
@@ -908,6 +909,11 @@ class MiniTrackerWindow(tk.Toplevel):
         self._settings = MiniTrackerSettingsDialog(
             self, self._state(), self._get_rows,
             on_apply=_apply)
+
+    def set_opacity(self, alpha: float) -> None:
+        self._alpha = max(0.5, min(1.0, float(alpha)))
+        if not self._privacy_hidden and self.winfo_exists():
+            apply_panel_style(self, self._alpha)
 
     def _close(self):
         self.hide()

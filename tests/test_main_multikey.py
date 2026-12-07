@@ -32,13 +32,14 @@ def test_no_keys_means_mock_provider_and_no_polling(tmp_path):
     assert isinstance(r.provider, MockProvider) and not r.polling and r.num_keys == 0
 
 
-def test_config_json_keys_are_the_fallback_and_env_wins(tmp_path):
+def test_config_json_and_env_keys_combine_deduped(tmp_path):
     cfg = {"poll_seconds": 15, "api_keys": ["c1", "c2", "c3", "c4"]}
     r = rt(tmp_path, {}, config=cfg)
-    assert r.provider.key_count == 4 and r.polling and r.cfg.poll_seconds == 15
+    assert r.provider.key_count == 4 and r.provider.key_source == "config.json" and r.polling and r.cfg.poll_seconds == 15
     r2 = main.build_runtime(main.parse_args(["--data-dir", str(tmp_path)]),
-                            environ={"FINNHUB_API_KEYS": "e1,e2,e3,e4,e5"})
-    assert r2.provider.key_count == 5
+                            environ={"FINNHUB_API_KEYS": "e1,e2,e3,e4,c1"})
+    # 5 env keys + 4 config keys with "c1" deduped -> 8 distinct keys in pool
+    assert r2.provider.key_count == 8 and r2.provider.key_source == "both"
 
 
 def test_fast_poll_without_enough_keys_falls_back_to_defaults_with_warning(tmp_path):

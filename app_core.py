@@ -6,15 +6,17 @@ import copy
 import inspect
 import logging
 import math
-from dataclasses import dataclass, field
-from datetime import datetime, timedelta, timezone
+from dataclasses import dataclass, field, replace
+from datetime import datetime, time as dtime, timedelta, timezone
 from decimal import Decimal
 from typing import Callable, Optional
 from uuid import uuid4
 
 from charts import (CHART_PROVIDERS, DEFAULT_CHART_PROVIDER, build_chart_url,
                     open_chart_url, validate_custom_chart_url)
-from config import Config, adaptive_poll_seconds
+from config import (Config, adaptive_poll_seconds, calls_per_minute, combine_api_keys,
+                    dump_config, mask_api_key, max_calls_per_minute, min_poll_seconds,
+                    parse_config, save_config)
 from data_checks import FeedHealth
 from engine import (AlertEngine, Notification, compute_expires_at, merge_events,
                     resolve_alert_targets, session_matches_scope, sort_by_priority)
@@ -183,6 +185,12 @@ class AppController:
         self._last_state_saved_at: Optional[datetime] = None
         self._state_dirty: bool = False
         self.ws_stream = None
+        self.config_path = store.dir / "config.json"
+        self.env_keys: list[str] = []
+        self.is_demo: bool = False
+        self.on_config_changed: Optional[Callable[[Config], None]] = None
+        self.on_keys_updated: Optional[Callable[[list[str]], None]] = None
+        self.on_look_changed: Optional[Callable[[dict], None]] = None
         self.on_ws_setting_changed: Optional[Callable[[bool], None]] = None
         self.on_symbols_changed: Optional[Callable[[], None]] = None
         self._proximity_notified: set[tuple[str, str]] = set()
@@ -1651,7 +1659,16 @@ class AppController:
         keys = list(pool_fn()) if callable(pool_fn) else []
         source = getattr(self.provider, "key_source", None)
         if not source or source == "unknown":
-            source = "config.json" if self.cfg.api_keys else ("environment" if keys else "none")
+            if self.env_keys and self.cfg.api_keys:
+                source = "both"
+            elif self.env_keys:
+                source = "environment"
+            elif self.cfg.api_keys:
+                source = "config.json"
+            elif keys:
+                source = "environment"
+            else:
+                source = "none"
         return {
             "source": source,
             "total": len(keys),
@@ -1662,6 +1679,178 @@ class AppController:
             "reject_code": getattr(self.provider, "_last_reject_code", 401),
             "poll_cadence": self.poll_cadence_info(),
         }
+
+    def update_config(self, **patch) -> Config:
+        """Validate, persist atomically to config.json, and hot-reload runtime Config."""
+        from store import register_keys_for_redaction
+
+        raw = dump_config(self.cfg)
+        for k, v in patch.items():
+            if k == "quiet_hours_ist":
+                if v in (None, "none"):
+                    raw["quiet_hours_ist"] = None
+                elif isinstance(v, (tuple, list)) and len(v) == 2:
+                    s_v, e_v = v
+                    if isinstance(s_v, dtime) and isinstance(e_v, dtime):
+                        raw["quiet_hours_ist"] = {"start": s_v.strftime("%H:%M"), "end": e_v.strftime("%H:%M")}
+                    else:
+                        s_t = datetime.strptime(str(s_v).strip(), "%H:%M").time()
+                        e_t = datetime.strptime(str(e_v).strip(), "%H:%M").time()
+                        raw["quiet_hours_ist"] = {"start": s_t.strftime("%H:%M"), "end": e_t.strftime("%H:%M")}
+                elif isinstance(v, dict):
+                    s_t = datetime.strptime(str(v.get("start", "")).strip(), "%H:%M").time()
+                    e_t = datetime.strptime(str(v.get("end", "")).strip(), "%H:%M").time()
+                    raw["quiet_hours_ist"] = {"start": s_t.strftime("%H:%M"), "end": e_t.strftime("%H:%M")}
+                else:
+                    raise ValueError("Invalid Quiet Hours format. Use HH:MM.")
+            elif k == "look":
+                if not isinstance(v, dict):
+                    raise ValueError("look must be an object")
+                lk = dict(raw.get("look") or {})
+                for lk_k, lk_v in v.items():
+                    if lk_k == "opacity":
+                        op = float(lk_v)
+                        if not (0.5 <= op <= 1.0):
+                            raise ValueError("Opacity must be between 50% and 100%.")
+                        lk["opacity"] = round(op, 2)
+                    elif lk_k == "background_mode":
+                        if lk_v not in ("panel", "transparent"):
+                            raise ValueError("Background mode must be panel or transparent.")
+                        lk["background_mode"] = lk_v
+                    elif lk_k == "size":
+                        sz = int(lk_v)
+                        if sz not in (9, 11, 13):
+                            raise ValueError("Text size must be Compact (9), Standard (11), or Large (13).")
+                        lk["size"] = sz
+                    else:
+                        lk[lk_k] = lk_v
+                raw["look"] = lk
+            elif k == "api_keys":
+                from providers.finnhub import normalize_keys
+                raw["api_keys"] = normalize_keys(v if isinstance(v, (list, str)) else list(v))
+            else:
+                raw[k] = v
+
+        combined = combine_api_keys(self.env_keys, list(raw.get("api_keys") or []))
+        n_keys = max(1, len(combined))
+        max_sym = int(raw.get("max_symbols", 30))
+        poll_s = int(raw.get("poll_seconds", 60))
+        if calls_per_minute(max_sym, poll_s) > max_calls_per_minute(n_keys):
+            raw["poll_seconds"] = max(60, min_poll_seconds(max_sym, n_keys))
+        elif "api_keys" in patch and poll_s == 60 and n_keys >= 4:
+            if calls_per_minute(max_sym, 15) <= max_calls_per_minute(n_keys):
+                raw["poll_seconds"] = 15
+
+        new_cfg = parse_config(raw, num_env_keys=len(self.env_keys), env_keys=self.env_keys)
+        save_config(self.config_path, new_cfg, env_keys=self.env_keys)
+        self.cfg = new_cfg
+        self.engine.cfg = new_cfg
+        self.notifier.cfg = new_cfg
+        if callable(self.on_config_changed):
+            try:
+                self.on_config_changed(new_cfg)
+            except Exception:
+                log.exception("on_config_changed failed")
+        if "look" in patch and callable(self.on_look_changed):
+            try:
+                self.on_look_changed(dict(new_cfg.look))
+            except Exception:
+                log.exception("on_look_changed failed")
+        if "api_keys" in patch:
+            if combined:
+                register_keys_for_redaction(combined)
+            if callable(self.on_keys_updated):
+                try:
+                    self.on_keys_updated(combined)
+                except Exception:
+                    log.exception("on_keys_updated failed")
+        self._notify_quote_listeners()
+        return new_cfg
+
+    def managed_api_keys_info(self) -> list[dict]:
+        """Return masked API keys combining env vars and config.json with health & removability."""
+        env_set = set(combine_api_keys(self.env_keys, []))
+        cfg_list = list(self.cfg.api_keys or [])
+        cfg_index_map: dict[str, int] = {}
+        for idx, k in enumerate(cfg_list):
+            if k not in cfg_index_map:
+                cfg_index_map[k] = idx
+        combined = combine_api_keys(self.env_keys, cfg_list)
+        pool_fn = getattr(self.provider, "pool_status", None)
+        pool_items = list(pool_fn()) if callable(pool_fn) else []
+        by_num = {int(item.get("num", i + 1)): item for i, item in enumerate(pool_items)}
+
+        out = []
+        for idx, key in enumerate(combined, start=1):
+            in_env = key in env_set
+            cfg_idx = cfg_index_map.get(key)
+            in_cfg = cfg_idx is not None
+            if in_env and in_cfg:
+                source = "both"
+            elif in_env:
+                source = "environment"
+            else:
+                source = "config.json"
+            stat = by_num.get(idx, {})
+            out.append({
+                "num": idx,
+                "masked": mask_api_key(key),
+                "source": source,
+                "removable": in_cfg,
+                "config_index": cfg_idx,
+                "state": stat.get("state", "ok"),
+                "retry_in_s": float(stat.get("retry_in_s", 0.0) or 0.0),
+                "calls": int(stat.get("calls", 0) or 0),
+            })
+        return out
+
+    def validate_candidate_api_keys(
+        self,
+        raw_text: str,
+        existing_keys: Optional[list[str]] = None,
+        *,
+        validator=None,
+    ) -> tuple[list[str], int]:
+        """Thread-safe key validation helper returning (valid_fresh_keys, skipped_duplicate_count)."""
+        from providers.finnhub import normalize_keys, validate_api_key
+
+        parsed = normalize_keys(raw_text)
+        if not parsed:
+            raise ValueError("Enter at least one Finnhub API key.")
+        if existing_keys is None:
+            existing = set(combine_api_keys(self.env_keys, list(self.cfg.api_keys or [])))
+        else:
+            existing = set(existing_keys)
+        fresh = [k for k in parsed if k not in existing]
+        dups = len(parsed) - len(fresh)
+        val_fn = validator or validate_api_key
+        for k in fresh:
+            ok, msg = val_fn(k)
+            if not ok:
+                raise ValueError(f"Key {mask_api_key(k)}: {msg}")
+        return fresh, dups
+
+    def test_and_add_api_keys(self, raw_text: str, *, validator=None) -> dict:
+        """Validate one or more Finnhub API keys live and save new ones into config.json."""
+        existing = combine_api_keys(self.env_keys, list(self.cfg.api_keys or []))
+        fresh, dups = self.validate_candidate_api_keys(raw_text, existing, validator=validator)
+        if not fresh:
+            return {"added": 0, "skipped_duplicates": dups, "total": len(existing)}
+
+        new_cfg_keys = list(self.cfg.api_keys or []) + fresh
+        self.update_config(api_keys=new_cfg_keys)
+        total = len(combine_api_keys(self.env_keys, new_cfg_keys))
+        return {"added": len(fresh), "skipped_duplicates": dups, "total": total}
+
+    def remove_saved_api_key(self, config_index: int) -> dict:
+        """Remove an app-saved key from config.json by its index and reload the key pool."""
+        cur = list(self.cfg.api_keys or [])
+        idx = int(config_index)
+        if idx < 0 or idx >= len(cur):
+            raise ValueError("Saved API key not found.")
+        remaining = [k for i, k in enumerate(cur) if i != idx]
+        self.update_config(api_keys=remaining)
+        return {"total": len(combine_api_keys(self.env_keys, remaining))}
 
     def send_test_alert(self, now: Optional[datetime] = None) -> None:
         """Send a synthetic HIGH test alert (audio, toast & popup) without logging or mutating state."""
@@ -1952,7 +2141,7 @@ class AppController:
     def all_warnings(self) -> list:
         w = list(self.warnings)
         if not self.polling_enabled:
-            w.append("FINNHUB_API_KEY is not set, so prices are not polled. Set it and restart.")
+            w.append("No Finnhub API key configured (FINNHUB_API_KEY), so prices are not polled. Add a key in Settings -> Live Feed & Keys.")
         return w
 
     def row_views(self, now: datetime) -> list:

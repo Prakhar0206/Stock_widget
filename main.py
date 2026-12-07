@@ -16,12 +16,12 @@ import subprocess
 import sys
 import time
 import traceback
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import timedelta
 from pathlib import Path
 from typing import Optional
 
-from config import (BudgetError, Config, check_budget, data_dir,
+from config import (BudgetError, Config, check_budget, combine_api_keys, data_dir,
                     get_api_keys, load_config, min_poll_seconds)
 from market_clock import ET, Session
 
@@ -82,6 +82,7 @@ class Runtime:
     mutex_name: str
     demo: bool
     num_keys: int = 0                             # size of the Finnhub key pool (0 = none / demo)
+    env_keys: list = field(default_factory=list, repr=False)
 
 
 def watchlist_size(folder: Path) -> Optional[int]:
@@ -163,19 +164,18 @@ def build_runtime(args, environ=os.environ) -> Runtime:
     folder = resolve_data_dir(args, environ)
     mutex_name = resolve_mutex_name(args)
     env_keys = [] if args.mock else get_api_keys(environ)    # environment only; never logged or written
-    cfg, warnings = load_config(folder / "config.json", num_env_keys=len(env_keys))
+    cfg, warnings = load_config(folder / "config.json", env_keys=env_keys)
     if args.mock:
         if not (folder / "watchlist.json").exists():
             atomic_write_json(folder / "watchlist.json", DEMO_WATCHLIST)
         provider = DemoProvider()
         provider.key_source = "demo"
         return Runtime(replace(cfg, poll_seconds=DEMO_POLL_S, num_keys=4, adaptive_polling=False), folder, provider, True, Session.REGULAR,
-                       [DEMO_BANNER] + warnings, mutex_name, True, num_keys=4)
-    keys = env_keys or list(cfg.api_keys)                    # env wins; config.json "api_keys" is the fallback
-    redact_keys = list(dict.fromkeys(env_keys + list(cfg.api_keys)))
-    if redact_keys:
+                       [DEMO_BANNER] + warnings, mutex_name, True, num_keys=4, env_keys=[])
+    keys = combine_api_keys(env_keys, list(cfg.api_keys))
+    if keys:
         from store import register_keys_for_redaction
-        register_keys_for_redaction(redact_keys)
+        register_keys_for_redaction(keys)
     if keys:
         cfg = replace(cfg, num_keys=max(1, len(keys)))
         if len(keys) >= 4 and cfg.poll_seconds == 60:
@@ -187,9 +187,16 @@ def build_runtime(args, environ=os.environ) -> Runtime:
                 cfg = replace(cfg, poll_seconds=15)
         cfg, warnings = enforce_budget(cfg, folder, len(keys), warnings)
     provider = FinnhubProvider(keys) if keys else MockProvider({})
-    provider.key_source = "environment" if env_keys else ("config.json" if cfg.api_keys else "none")
+    if env_keys and cfg.api_keys:
+        provider.key_source = "both"
+    elif env_keys:
+        provider.key_source = "environment"
+    elif cfg.api_keys:
+        provider.key_source = "config.json"
+    else:
+        provider.key_source = "none"
     return Runtime(cfg, folder, provider, bool(keys), None, warnings, mutex_name, False,
-                   len(keys))
+                   len(keys), env_keys=env_keys)
 
 
 class MutexGuard:
@@ -421,18 +428,29 @@ def run(argv=None) -> None:
         res["q"] = q
         ctrl = AppController(cfg, store, rt.provider, notifier, warnings=rt.warnings, polling_enabled=rt.polling,
                              session_override=rt.session_override)
+        ctrl.config_path = rt.folder / "config.json"
+        ctrl.env_keys = list(rt.env_keys)
+        ctrl.is_demo = bool(rt.demo)
         holder["ctrl"] = ctrl
         res["ctrl"] = ctrl
         sched = Scheduler(rt.provider, ctrl.symbols, q, cfg)
         res["sched"] = sched
         sched.provider_session = rt.session_override
         ctrl.run_call, ctrl.poll_now = sched.run_call, sched.request_now
-        if not rt.demo and rt.polling and hasattr(rt.provider, "_keys") and rt.num_keys > 0:
+
+        from providers.finnhub import FinnhubProvider as _FP
+
+        def _start_ws_stream(start_now: bool = False):
+            if res["ws"] is not None or rt.demo:
+                return
+            prov = ctrl.provider
+            if not isinstance(prov, _FP) or prov.key_count <= 0:
+                return
             from providers.finnhub_ws import FinnhubWebSocketStream
 
             def _ws_keys():
-                all_keys = list(getattr(rt.provider, "_keys", []) or [])
-                pool_fn = getattr(rt.provider, "pool_status", None)
+                all_keys = list(getattr(ctrl.provider, "_keys", []) or [])
+                pool_fn = getattr(ctrl.provider, "pool_status", None)
                 if callable(pool_fn):
                     bad = {k["num"] for k in pool_fn() if k.get("state") == "rejected"}
                     healthy = [key for idx, key in enumerate(all_keys, start=1) if idx not in bad]
@@ -457,6 +475,84 @@ def run(argv=None) -> None:
             sched.ws_live_fn = ws_stream.is_streaming_live
             ctrl.on_ws_setting_changed = lambda on: (ws_stream.set_enabled(on), sched.request_now())
             ctrl.on_symbols_changed = ws_stream.sync_symbols
+            if start_now:
+                ws_stream.start()
+
+        def _on_config_changed(new_cfg: Config):
+            sched.cfg = new_cfg
+            if sched.is_alive() and not getattr(sched, "paused", False):
+                sched.request_now()
+            v = holder.get("view")
+            if v is not None:
+                v.refresh(force=False)
+
+        def _on_keys_updated(combined_keys: list[str]):
+            from store import register_keys_for_redaction
+            if combined_keys:
+                register_keys_for_redaction(combined_keys)
+            if rt.demo:
+                return
+            src = (
+                "both" if (ctrl.env_keys and ctrl.cfg.api_keys)
+                else ("environment" if ctrl.env_keys else ("config.json" if ctrl.cfg.api_keys else "none"))
+            )
+            if combined_keys:
+                if isinstance(ctrl.provider, _FP):
+                    ctrl.provider.set_keys(combined_keys)
+                    ctrl.provider.key_source = src
+                else:
+                    old_prov = ctrl.provider
+                    fp = _FP(combined_keys)
+                    fp.key_source = src
+                    res["provider"] = ctrl.provider = sched.provider = fp
+                    closer = getattr(old_prov, "close", None)
+                    if callable(closer):
+                        try:
+                            closer()
+                        except Exception:
+                            pass
+                ctrl.server_down = False
+                ctrl._notified_invalid_keys.clear()
+                ctrl.polling_enabled = True
+                ctrl.feed_kind = "ok"
+                sched.set_paused(False)
+                if not sched.is_alive():
+                    sched.start()
+                else:
+                    sched.request_now()
+                if res["ws"] is None:
+                    _start_ws_stream(start_now=True)
+                else:
+                    try:
+                        res["ws"].reconnect()
+                    except Exception:
+                        pass
+            else:
+                if isinstance(ctrl.provider, _FP):
+                    ctrl.provider.set_keys([])
+                    ctrl.provider.key_source = "none"
+                ctrl.polling_enabled = False
+                ctrl.feed_kind = "nokey"
+                sched.set_paused(True)
+                ws = res["ws"]
+                if ws is not None:
+                    try:
+                        ws.close()
+                    except Exception:
+                        pass
+                    res["ws"] = None
+                    ctrl.ws_stream = None
+                    sched.ws_live_fn = None
+                    ctrl.on_ws_setting_changed = None
+                    ctrl.on_symbols_changed = None
+            v = holder.get("view")
+            if v is not None:
+                v.refresh(force=False)
+
+        ctrl.on_config_changed = _on_config_changed
+        ctrl.on_keys_updated = _on_keys_updated
+        if not rt.demo and rt.polling and isinstance(rt.provider, _FP) and rt.num_keys > 0:
+            _start_ws_stream(start_now=False)
 
         def quit_app():
             shutdown()
@@ -466,6 +562,7 @@ def run(argv=None) -> None:
             shutdown()
 
         view = WidgetView(root, ctrl, layer, cfg.look, request_quit=quit_app, request_restart=restart_app)
+        ctrl.on_look_changed = view.apply_look
         holder["view"] = view
         res["view"] = view
         w, h = view.render()
@@ -493,6 +590,8 @@ def run(argv=None) -> None:
             sched.start()
             if res["ws"] is not None:
                 res["ws"].start()
+        elif not rt.demo and not rt.num_keys:
+            root.after(450, view.open_api_key_onboarding)
 
         last_beat = [time.monotonic()]
 
@@ -549,7 +648,7 @@ def run(argv=None) -> None:
                         res["ws"].on_wake()
                 last_beat[0] = now
                 ctrl.housekeeping(utcnow())
-                forward_pool_notices(rt.provider, ctrl.warnings)
+                forward_pool_notices(ctrl.provider, ctrl.warnings)
                 view.refresh(force=False)
             except Exception:
                 log.exception("housekeeping failure")

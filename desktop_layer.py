@@ -506,6 +506,22 @@ class DesktopLayer:
         except (TypeError, ValueError):
             return 0.92
 
+    def apply_look(self, look: dict) -> None:
+        """Apply updated look/opacity live onto the desktop window."""
+        if isinstance(look, dict):
+            self.look.update(look)
+        alpha = self._opacity()
+        try:
+            self.root.attributes("-alpha", alpha)
+        except Exception:
+            pass
+        if (self.hwnd and not self.interactive and self.click_through
+                and alpha >= 1.0 and self.look.get("background_mode") != "transparent"):
+            try:
+                self._apply_window_styles()
+            except Exception:
+                pass
+
     # ---------- start / stop ------------------------------------------------
     def attach(self, width: int, height: int, hook: bool = True) -> None:
         root = self.root

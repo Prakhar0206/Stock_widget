@@ -1270,13 +1270,13 @@ def test_main_widget_dark_card_theme_headers_dividers_and_edit_buttons(tmp_path,
         assert len(rects) == 1
         assert view.canvas.itemcget(rects[0], "fill").upper() == FLASH_BG.upper()
 
-        # EditPanel top bar buttons & "Exit edit mode" ordering
+        # EditPanel top bar buttons & "Exit edit mode" ordering (API Keys & Test Alert live inside Settings)
         view.enter_edit()
         top = view.panel.winfo_children()[0]
         top_children = top.winfo_children()
         btn_texts = [w.cget("text") for w in top_children]
-        assert "API Keys" in btn_texts
-        assert "Test Alert" in btn_texts
+        assert "API Keys" not in btn_texts
+        assert "Test Alert" not in btn_texts
         assert top_children[-1].cget("text") == "Exit edit mode"
     finally:
         if view.editing:
@@ -1775,13 +1775,13 @@ def test_audit_5_4_build_runtime_key_pool_info_and_status_dialog(tmp_path, tk_ro
     view = WidgetView(tk_root, ctrl, _FakeLayer(), {}, now_fn=lambda: T0)
     try:
         view.enter_edit()
-        api_btn = [w for w in view.panel.winfo_children()[0].winfo_children() if w.cget("text") == "API Keys"][0]
-        api_btn.invoke()
-        first_dlg = view.panel._keys_dlg
+        view.panel._open_settings(initial_tab="feed")
+        first_dlg = view.panel._settings_dlg
         assert first_dlg is not None and first_dlg.winfo_exists()
+        assert first_dlg._active_tab == "feed"
         assert view._has_open_edit_dialog() is True
-        api_btn.invoke()
-        assert view.panel._keys_dlg is first_dlg
+        view.panel.btn_settings.invoke()
+        assert view.panel._settings_dlg is first_dlg
     finally:
         if view.editing:
             view.exit_edit()
@@ -1806,7 +1806,7 @@ def test_item_6_2_send_test_alert_and_edit_panel_button(tmp_path, tk_root):
     assert not st.alert_log_path.exists()
     assert st.read_alert_log() == []
 
-    # EditPanel "Test Alert" button invokes EditPanel._test_alert() -> send_test_alert()
+    # SettingsDialog "Test Alert" button invokes EditPanel._test_alert() -> send_test_alert()
     ctrl.notifier.acknowledge_latest()
     backends.popups.clear()
     backends.toasts.clear()
@@ -1816,8 +1816,9 @@ def test_item_6_2_send_test_alert_and_edit_panel_button(tmp_path, tk_root):
     view = WidgetView(tk_root, ctrl, _FakeLayer(), {}, now_fn=lambda: T0)
     try:
         view.enter_edit()
-        test_btn = [w for w in view.panel.winfo_children()[0].winfo_children() if w.cget("text") == "Test Alert"][0]
-        test_btn.invoke()
+        view.panel.btn_settings.invoke()
+        view.panel._settings_dlg.select_tab("alerts")
+        view.panel._settings_dlg.btn_test_alert.invoke()
         assert len(backends.popups) == 1
         assert backends.popups[0][1] == "HIGH" and "test" in backends.popups[0][0].lower()
         assert len(backends.toasts) == 1 and "test" in backends.toasts[0][0].lower()

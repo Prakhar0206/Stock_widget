@@ -1534,8 +1534,9 @@ class AddStockDialog(tk.Toplevel):
 
 
 _KEY_SOURCE_LABELS = {
+    "both": "Environment + Saved in app",
     "environment": "Environment variables",
-    "config.json": "config.json",
+    "config.json": "Saved in app (config.json)",
     "demo": "Demo mode",
     "none": "Not configured",
 }

@@ -13,7 +13,7 @@ from ui.common import (ACCENT, AMBER, BG, BG2, BTN, DIM, FG, GREEN, GREY,
 from ui.editor import AddStockDialog, AlertDialog, ApiKeysStatusDialog, ChoiceDialog, StockEditor
 from ui.inbox import AlertInboxDialog
 from ui.mini_tracker import MiniTrackerWindow, rounded_rect_points
-from ui.settings import SettingsDialog
+from ui.settings import FirstRunKeyDialog, SettingsDialog
 from market_clock import utcnow
 
 try:
@@ -53,7 +53,14 @@ TOGGLE_OFF = {"track": BG2, "outline": MUTED, "thumb": FG, "thumb_outline": ""}
 TOGGLE_ON = {"track": ACCENT, "outline": ACCENT, "thumb": "#FFFFFF", "thumb_outline": ""}
 IDLE_EDIT_S = 60
 HEARTBEAT_MIN_PULSE_GAP_S = 4.0
-_EDIT_DIALOG_TYPES = (AddStockDialog, AlertDialog, ApiKeysStatusDialog, ChoiceDialog, SettingsDialog)
+_EDIT_DIALOG_TYPES = (
+    AddStockDialog,
+    AlertDialog,
+    ApiKeysStatusDialog,
+    ChoiceDialog,
+    FirstRunKeyDialog,
+    SettingsDialog,
+)
 MAX_NICKNAME_CHARS = 16
 _STATIC_TOOLTIP_TAGS = (
     "status_sun_moon",
@@ -145,8 +152,6 @@ class EditPanel(tk.Frame):
         self.btn_mute.pack(side="left", padx=6)
         self.btn_mini = button(top, "Mini Tracker", view.toggle_mini, bg=ACCENT if view.mini_open else BTN)
         self.btn_mini.pack(side="left", padx=6)
-        button(top, "API Keys", self._open_keys_status).pack(side="left", padx=6)
-        button(top, "Test Alert", self._test_alert).pack(side="left", padx=6)
         self.btn_hide = button(top, "Hide", view.toggle_hidden)
         self.btn_hide.pack(side="left", padx=6)
         self.btn_alerts = button(top, "Alerts", view.open_alert_inbox)
@@ -710,16 +715,24 @@ class EditPanel(tk.Frame):
         if dlg.winfo_exists():
             self._keys_dlg = dlg
 
-    def _open_settings(self):
+    def _open_settings(self, initial_tab: str = "general"):
         if self._settings_dlg is not None:
             try:
                 if self._settings_dlg.winfo_exists():
+                    if hasattr(self._settings_dlg, "select_tab"):
+                        self._settings_dlg.select_tab(initial_tab)
                     self._settings_dlg.lift()
                     self._settings_dlg.focus_force()
                     return
             except tk.TclError:
                 pass
-        dlg = SettingsDialog(self.view.root, self.ctrl, place_anchor=self.view.root)
+        dlg = SettingsDialog(
+            self.view.root,
+            self.ctrl,
+            place_anchor=self.view.root,
+            initial_tab=initial_tab,
+            on_test_alert=self._test_alert,
+        )
         if dlg.winfo_exists():
             self._settings_dlg = dlg
 
@@ -865,6 +878,7 @@ class WidgetView:
         self._tip_lbl: tk.Label | None = None
         self.mini: MiniTrackerWindow | None = None
         self.inbox_dlg: AlertInboxDialog | None = None
+        self._onboarding_dlg: FirstRunKeyDialog | None = None
         self.hidden: bool = False
         self.moving: bool = False
         self._move_bar: tk.Toplevel | None = None
@@ -978,6 +992,13 @@ class WidgetView:
         self._hover_range_symbol = None
         if getattr(self, "_day_range_tip", None) is not None:
             self._day_range_tip.destroy()
+        if getattr(self, "_onboarding_dlg", None) is not None:
+            try:
+                if self._onboarding_dlg.winfo_exists():
+                    self._onboarding_dlg.destroy()
+            except tk.TclError:
+                pass
+            self._onboarding_dlg = None
         if self._move_bar is not None:
             try:
                 if self._move_bar.winfo_exists():
@@ -1938,6 +1959,81 @@ class WidgetView:
                 pass
         return "break"
 
+    def apply_look(self, patch: dict | None = None) -> None:
+        """Apply updated appearance settings (opacity, background mode, font size) live."""
+        if self._cleaned_up or not self._root_exists():
+            return
+        prev_px, prev_py = self.look.get("pos_x"), self.look.get("pos_y")
+        if isinstance(patch, dict):
+            self.look = merged_look({**self.look, **patch})
+            if patch.get("pos_x") is None and prev_px is not None:
+                self.look["pos_x"] = prev_px
+            if patch.get("pos_y") is None and prev_py is not None:
+                self.look["pos_y"] = prev_py
+        lk = self.look
+        self.transparent = lk["background_mode"] == "transparent"
+        self.bg = TRANSPARENT_KEY if self.transparent else lk["panel_color"]
+        sz = int(lk.get("size", 11))
+        for font_obj, new_sz in (
+            (self.f, sz),
+            (self.fb, sz),
+            (self.fs, max(8, sz - 2)),
+            (self.fbadge, max(7, sz - 3)),
+        ):
+            try:
+                font_obj.config(size=new_sz)
+            except tk.TclError:
+                pass
+        try:
+            self.root.attributes("-transparentcolor", TRANSPARENT_KEY if self.transparent else "")
+        except tk.TclError:
+            pass
+        if self.editing:
+            self.root.configure(bg=BG)
+        elif self.moving:
+            move_bg = BG if self.transparent else self.bg
+            self.root.configure(bg=move_bg)
+        else:
+            self.root.configure(bg=self.bg)
+        if not self.moving:
+            if self.transparent:
+                self.canvas.config(bg=self.bg, highlightthickness=0)
+            else:
+                self.canvas.config(bg=self.bg, highlightthickness=1,
+                                   highlightbackground="#444444", highlightcolor="#444444")
+        apply_fn = getattr(self.layer, "apply_look", None)
+        if callable(apply_fn):
+            apply_fn(self.look)
+        else:
+            layer_lk = getattr(self.layer, "look", None)
+            if isinstance(layer_lk, dict):
+                layer_lk.update(self.look)
+            try:
+                self.root.attributes("-alpha", float(lk.get("opacity", 0.92)))
+            except tk.TclError:
+                pass
+        if self.mini_open and callable(getattr(self.mini, "set_opacity", None)):
+            self.mini.set_opacity(float(lk.get("opacity", 0.92)))
+        self._last_render_sig = None
+        if not self.editing and (not self.hidden or self.peeking):
+            self.render()
+
+    def open_api_key_onboarding(self) -> None:
+        if self._cleaned_up or not self._root_exists():
+            return
+        if self._onboarding_dlg is not None:
+            try:
+                if self._onboarding_dlg.winfo_exists():
+                    self._onboarding_dlg.lift()
+                    self._onboarding_dlg.focus_force()
+                    return
+            except tk.TclError:
+                pass
+            self._onboarding_dlg = None
+        dlg = FirstRunKeyDialog(self.root, self.ctrl, place_anchor=self.root)
+        if dlg.winfo_exists():
+            self._onboarding_dlg = dlg
+
     def open_alert_editor(self, symbol: str, alert_id: str = "") -> None:
         if self.inbox_dlg is not None:
             try:
@@ -2623,6 +2719,7 @@ class WidgetView:
                 on_open_inbox=self.open_alert_inbox,
                 get_unacked_count=self._unacked_count,
                 on_open_chart=self.open_chart,
+                alpha=float(self.look.get("opacity", 0.92)),
             )
         self.refresh()
 

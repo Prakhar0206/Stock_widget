@@ -254,6 +254,16 @@ class FinnhubWebSocketStream:
             self._safe_close_ws(ws_to_close)
         self._wake_evt.set()
 
+    def reconnect(self) -> None:
+        """Reset key index and backoff, close any active socket, and reconnect with updated keys."""
+        with self._lock:
+            self._backoff_step = 0
+            self._key_idx = 0
+            ws_to_close = self._ws
+        if ws_to_close is not None:
+            self._safe_close_ws(ws_to_close)
+        self._wake_evt.set()
+
     def start(self) -> None:
         with self._lock:
             self._stop_evt.clear()

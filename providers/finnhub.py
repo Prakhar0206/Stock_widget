@@ -99,6 +99,52 @@ def normalize_keys(api_key) -> list:
     return keys
 
 
+def validate_api_key(api_key: str, *, session=None, timeout: float = 8.0) -> tuple[bool, str]:
+    """Validate a Finnhub API key against /quote without logging or exposing the raw key."""
+    keys = normalize_keys(api_key)
+    if not keys:
+        return False, "API key cannot be empty."
+    key = keys[0]
+    own_sess = session is None
+    sess = session
+    if own_sess:
+        import requests
+        sess = requests.Session()
+    try:
+        resp = sess.get(
+            f"{BASE}/quote",
+            params={"symbol": "AAPL"},
+            headers={TOKEN_HEADER: key, "Accept": "application/json"},
+            timeout=timeout,
+        )
+        code = int(getattr(resp, "status_code", 0) or 0)
+        if code in (401, 403):
+            return False, f"Invalid API key (HTTP {code})."
+        if code == 429:
+            return True, "Key valid (currently rate-limited, HTTP 429)."
+        if code >= 500:
+            return False, f"Finnhub server error (HTTP {code})."
+        if code != 200:
+            return False, f"Unexpected status from Finnhub (HTTP {code})."
+        data = resp.json()
+        if not isinstance(data, dict):
+            return False, "Unexpected response from Finnhub."
+        err = data.get("error")
+        if isinstance(err, str) and err.strip():
+            return False, "Finnhub rejected this key."
+        if "c" in data or "pc" in data:
+            return True, "Key valid"
+        return False, "Unexpected response from Finnhub."
+    except Exception:
+        return False, "Could not reach Finnhub — check internet connection."
+    finally:
+        if own_sess:
+            try:
+                sess.close()
+            except Exception:
+                pass
+
+
 class FinnhubProvider(QuoteProvider):
     name = "finnhub"
 
@@ -225,6 +271,33 @@ class FinnhubProvider(QuoteProvider):
     @property
     def key_count(self) -> int:
         return len(self._keys)
+
+    def set_keys(self, api_key: str | list[str]) -> int:
+        """Hot-swap the Finnhub API key pool while preserving retained key call counts."""
+        new_keys = normalize_keys(api_key)
+        with self._pool_lock:
+            old_calls = {k: self._calls[i] for i, k in enumerate(self._keys) if i < len(self._calls)}
+            new_calls = [old_calls.get(k, 0) for k in new_keys] if new_keys else [0]
+            new_set = set(new_keys)
+            added = new_set - set(self._keys)
+            self._keys = new_keys
+            self._slots = new_keys or [None]
+            self._multi = len(new_keys) > 1
+            self._calls = new_calls
+            for d in (self.quarantined_until, self.rejected_until, self._rate_limit_strikes):
+                for k in list(d):
+                    if k not in new_set or k in added:
+                        d.pop(k, None)
+            self._rate_limited_active = {k for k in self._rate_limited_active if k in new_set and k not in added}
+            self._rejected_active = {k for k in self._rejected_active if k in new_set and k not in added}
+            self._notified_invalid_keys.clear()
+            self._next = 0
+            self._status_next = 0
+        if new_keys:
+            self._s.headers[TOKEN_HEADER] = new_keys[0]
+        else:
+            self._s.headers.pop(TOKEN_HEADER, None)
+        return len(new_keys)
 
     def _usable(self, key, now: float) -> bool:           # caller holds _pool_lock
         return (self.quarantined_until.get(key, 0.0) <= now

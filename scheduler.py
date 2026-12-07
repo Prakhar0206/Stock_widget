@@ -55,6 +55,7 @@ class Scheduler(threading.Thread):
         self.backoff = Backoff()
         self._wake = threading.Event()
         self._stop_evt = threading.Event()   # NOT `_stop`: that name is Thread's own internal method
+        self._paused = threading.Event()
         self.provider_session = None            # set by the controller when the provider says otherwise
         self._last_status_at: Optional[datetime] = None
         self._last_session: Optional[Session] = None
@@ -85,6 +86,17 @@ class Scheduler(threading.Thread):
             keys = max(1, int(getattr(self.provider, "key_count", 1) or 1))
         return adaptive_poll_seconds(symbol_count, keys, session=session.name)
 
+    @property
+    def paused(self) -> bool:
+        return self._paused.is_set()
+
+    def set_paused(self, paused: bool) -> None:
+        if paused:
+            self._paused.set()
+        else:
+            self._paused.clear()
+        self._wake.set()
+
     def request_now(self):
         """Wake, unlock, stock added: poll immediately."""
         self._wake.set()
@@ -106,6 +118,10 @@ class Scheduler(threading.Thread):
     def run(self):
         while not self._stop_evt.is_set():
             self._wake.clear()
+            if self._paused.is_set():
+                if not self._stop_evt.is_set():
+                    self._wake.wait(timeout=5.0)
+                continue
             try:
                 delay = self.poll_once()
             except Exception:                   # e.g. get_symbols() or the calendar failed: keep polling

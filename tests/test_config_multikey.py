@@ -90,11 +90,13 @@ def test_parse_config_budget_counts_json_keys():
         parse_config({"poll_seconds": 15})
 
 
-def test_parse_config_env_keys_win_for_budget():
+def test_parse_config_combines_env_and_config_keys_deduped_for_budget():
     assert parse_config({"poll_seconds": 15}, num_env_keys=4).poll_seconds == 15
-    # env supplies 1 key, config lists 4: env wins, so 15 s is still refused
+    # Combined env (1) + distinct config keys (3) = 4 keys -> allows 15 s
+    assert parse_config({"poll_seconds": 15, "api_keys": list("bcd")}, env_keys=["a"]).poll_seconds == 15
+    # Deduplicated overlap: env=["a"] + config=["a", "b"] = 2 keys -> refuses 15 s
     with pytest.raises(BudgetError):
-        parse_config({"poll_seconds": 15, "api_keys": list("abcd")}, num_env_keys=1)
+        parse_config({"poll_seconds": 15, "api_keys": ["a", "b"]}, env_keys=["a"])
 
 
 def test_load_config_roundtrip_and_invalid_message_has_no_key(tmp_path):

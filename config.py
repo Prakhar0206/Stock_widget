@@ -171,7 +171,7 @@ def _parse_api_keys(v) -> list:
     raise ValueError("api_keys must be a list of strings")
 
 
-def parse_config(d: dict, num_env_keys: int = 0) -> Config:
+def parse_config(d: dict, num_env_keys: int = 0, *, env_keys: Optional[list[str]] = None) -> Config:
     """Raises ValueError with a readable message when anything is wrong.
     Legacy keys (`fees`, `zone_band`, `zone_defaults`, `level_alert_mode`, `cooldown_min`)
     are silently ignored so existing config.json files continue to load cleanly."""
@@ -184,7 +184,10 @@ def parse_config(d: dict, num_env_keys: int = 0) -> Config:
     if prio not in PRIORITIES:
         raise ValueError("default_priority must be LOW, MEDIUM, HIGH or CUSTOM")
     api_keys = _parse_api_keys(d.get("api_keys"))
-    num_keys = max(1, num_env_keys if num_env_keys > 0 else max(1, len(api_keys)))
+    if env_keys is not None:
+        num_keys = max(1, len(combine_api_keys(env_keys, api_keys)))
+    else:
+        num_keys = max(1, int(num_env_keys) + len(api_keys))
     max_symbols = _int(d, "max_symbols", 30)
     fits_15s = (num_keys >= 4 and calls_per_minute(max_symbols, 15) <= max_calls_per_minute(num_keys))
     default_poll = 15 if fits_15s else 60
@@ -217,7 +220,7 @@ def parse_config(d: dict, num_env_keys: int = 0) -> Config:
     return cfg
 
 
-def _recover_config(data: dict, num_env_keys: int = 0) -> Config:
+def _recover_config(data: dict, num_env_keys: int = 0, *, env_keys: Optional[list[str]] = None) -> Config:
     """Recover valid config fields (especially api_keys and look) when another field is invalid."""
     clean: dict = {}
     try:
@@ -231,7 +234,10 @@ def _recover_config(data: dict, num_env_keys: int = 0) -> Config:
     except Exception:
         look = {}
 
-    num_keys = max(1, num_env_keys if num_env_keys > 0 else max(1, len(api_keys)))
+    if env_keys is not None:
+        num_keys = max(1, len(combine_api_keys(env_keys, api_keys)))
+    else:
+        num_keys = max(1, int(num_env_keys) + len(api_keys))
     for key in (
         "level_rearm_band_pct",
         "default_priority",
@@ -252,31 +258,31 @@ def _recover_config(data: dict, num_env_keys: int = 0) -> Config:
         candidate = dict(clean)
         candidate[key] = data[key]
         try:
-            parse_config(candidate, num_env_keys=num_env_keys)
+            parse_config(candidate, num_env_keys=num_env_keys, env_keys=env_keys)
             clean[key] = data[key]
         except Exception:
             pass
 
     try:
-        return parse_config(clean, num_env_keys=num_env_keys)
+        return parse_config(clean, num_env_keys=num_env_keys, env_keys=env_keys)
     except Exception:
         clean.pop("poll_seconds", None)
         try:
-            return parse_config(clean, num_env_keys=num_env_keys)
+            return parse_config(clean, num_env_keys=num_env_keys, env_keys=env_keys)
         except Exception:
             clean.pop("max_symbols", None)
             try:
-                return parse_config(clean, num_env_keys=num_env_keys)
+                return parse_config(clean, num_env_keys=num_env_keys, env_keys=env_keys)
             except Exception:
                 default_poll = 15 if num_keys >= 4 else 60
                 return Config(poll_seconds=default_poll, num_keys=num_keys, adaptive_polling=True,
                               api_keys=api_keys, look=look)
 
 
-def load_config(path: Path, num_env_keys: int = 0):
+def load_config(path: Path, num_env_keys: int = 0, *, env_keys: Optional[list[str]] = None):
     """Returns (Config, warnings). Missing file -> defaults, no warning. Invalid -> defaults + warning."""
     path = Path(path)
-    num_keys = max(1, int(num_env_keys))
+    num_keys = max(1, len(combine_api_keys(env_keys, [])) if env_keys is not None else int(num_env_keys))
     default_poll = 15 if num_keys >= 4 else 60
     if not path.exists():
         return Config(poll_seconds=default_poll, num_keys=num_keys, adaptive_polling=True), []
@@ -287,14 +293,52 @@ def load_config(path: Path, num_env_keys: int = 0):
             f"config.json is invalid ({exc}); using built-in defaults."
         ]
     try:
-        return parse_config(data, num_env_keys=num_env_keys), []
+        return parse_config(data, num_env_keys=num_env_keys, env_keys=env_keys), []
     except Exception as exc:
         if isinstance(data, dict):
-            recovered = _recover_config(data, num_env_keys=num_env_keys)
+            recovered = _recover_config(data, num_env_keys=num_env_keys, env_keys=env_keys)
             return recovered, [f"config.json is invalid ({exc}); using built-in defaults for invalid fields."]
         return Config(poll_seconds=default_poll, num_keys=num_keys, adaptive_polling=True), [
             f"config.json is invalid ({exc}); using built-in defaults."
         ]
+
+
+def dump_config(cfg: Config) -> dict:
+    """Serialize Config into a JSON-safe config.json dictionary."""
+    qh = None
+    if cfg.quiet_hours_ist is not None:
+        s, e = cfg.quiet_hours_ist
+        qh = {"start": s.strftime("%H:%M"), "end": e.strftime("%H:%M")}
+    clean_look = {
+        k: (float(v) if isinstance(v, Decimal) else v)
+        for k, v in (cfg.look or {}).items()
+    }
+    return {
+        "poll_seconds": int(cfg.poll_seconds),
+        "stale_after_seconds": int(cfg.stale_after_seconds),
+        "max_symbols": int(cfg.max_symbols),
+        "level_rearm_band_pct": str(cfg.level_rearm_band_pct),
+        "default_priority": str(cfg.default_priority),
+        "pop_seconds": int(cfg.pop_seconds),
+        "escalation_seconds": int(cfg.escalation_seconds),
+        "sound": bool(cfg.sound),
+        "toast": bool(cfg.toast),
+        "quiet_hours_ist": qh,
+        "hotkeys_enabled": bool(cfg.hotkeys_enabled),
+        "extended_hours": bool(cfg.extended_hours),
+        "adaptive_polling": bool(cfg.adaptive_polling),
+        "look": clean_look,
+        "api_keys": list(cfg.api_keys or []),
+    }
+
+
+def save_config(path: Path, cfg: Config, *, env_keys: Optional[list[str]] = None) -> None:
+    """Validate and atomically write Config to `path`."""
+    from store import atomic_write_json
+
+    data = dump_config(cfg)
+    parse_config(data, num_env_keys=len(env_keys or []), env_keys=env_keys)
+    atomic_write_json(Path(path), data)
 
 
 def in_quiet_hours(cfg: Config, now_utc: datetime) -> bool:
@@ -337,3 +381,22 @@ def get_api_keys(environ: Optional[dict[str, str]] = None) -> list[str]:
             if key not in keys:
                 keys.append(key)
     return keys
+
+
+def combine_api_keys(env_keys: list[str], config_keys: list[str]) -> list[str]:
+    """Combine environment and config.json API keys, preserving order and deduplicating."""
+    out: list[str] = []
+    for src in (env_keys or (), config_keys or ()):
+        for raw in src:
+            key = clean_api_key(raw)
+            if key and key not in out:
+                out.append(key)
+    return out
+
+
+def mask_api_key(key: str) -> str:
+    """Return a masked display string showing only the last 4 characters when long enough."""
+    cleaned = clean_api_key(key) or ""
+    if len(cleaned) >= 6:
+        return f"••••{cleaned[-4:]}"
+    return "••••"
