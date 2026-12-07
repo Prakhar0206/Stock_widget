@@ -200,7 +200,8 @@ class MiniTrackerWindow(tk.Toplevel):
     def __init__(self, master, get_state, set_state, get_rows, get_alerts,
                  acknowledge, on_closed=None, get_alert_tooltip=None,
                  on_row_double_click=None, hidden: bool = False,
-                 on_open_inbox=None, get_unacked_count=None):
+                 on_open_inbox=None, get_unacked_count=None,
+                 on_open_chart=None):
         super().__init__(master, bg=BG)
         self._get_state, self._set_state = get_state, set_state
         self._get_rows, self._get_alerts = get_rows, get_alerts
@@ -209,6 +210,8 @@ class MiniTrackerWindow(tk.Toplevel):
         self._on_row_double_click = on_row_double_click
         self._on_open_inbox = on_open_inbox
         self._get_unacked_count = get_unacked_count
+        self._on_open_chart = on_open_chart
+        self._row_menu: tk.Menu | None = None
         self._drag = None
         self._dragging = False
         self._pending_refresh = False
@@ -532,6 +535,7 @@ class MiniTrackerWindow(tk.Toplevel):
                 for it in (row, *row.winfo_children()):
                     _bind_drag(it, self._drag_start, self._drag_move, self._drag_end)
                     it.bind("<Double-Button-1>", _on_dbl, add="+")
+                    it.bind("<Button-3>", lambda e, ent=entry: self._on_row_right_click(e, ent["symbol"]), add="+")
             for ch in self.rows_frame.winfo_children():
                 _bind_wheel(ch, self._on_wheel)
             self._rendered_sig = sig if self._visible else None
@@ -540,6 +544,59 @@ class MiniTrackerWindow(tk.Toplevel):
         self.body.yview_moveto(y0 if self._overflow else 0)
         self._update_overflow_indicators()
         self._sync_flash_timer()
+
+    def _destroy_row_menu(self) -> None:
+        if self._row_menu is not None:
+            try:
+                if self._row_menu.winfo_exists():
+                    self._row_menu.destroy()
+            except tk.TclError:
+                pass
+            self._row_menu = None
+
+    def _build_row_context_menu(self, symbol: str) -> tk.Menu:
+        self._destroy_row_menu()
+        m = tk.Menu(
+            self,
+            tearoff=0,
+            bg=BG2,
+            fg=FG,
+            activebackground=ACCENT,
+            activeforeground="#FFFFFF",
+            bd=0,
+        )
+        if callable(self._on_open_chart):
+            m.add_command(
+                label=f"Open Chart ({symbol}) ↗",
+                command=lambda s=symbol: self._on_open_chart(s),
+            )
+        if callable(self._on_row_double_click):
+            m.add_command(
+                label=f"Edit {symbol}...",
+                command=lambda s=symbol: self._on_row_double_click(s),
+            )
+        m.add_separator()
+        if callable(self._on_open_inbox):
+            m.add_command(label="Alerts Inbox", command=self._open_inbox)
+        m.add_command(label="Filter...", command=self.open_settings)
+        m.add_command(label="Close Mini Tracker", command=self._close)
+        self._row_menu = m
+        return m
+
+    def _on_row_right_click(self, e, symbol: str) -> str:
+        self._drag = None
+        self._dragging = False
+        m = self._build_row_context_menu(symbol)
+        try:
+            m.tk_popup(int(e.x_root), int(e.y_root))
+        except tk.TclError:
+            pass
+        finally:
+            try:
+                m.grab_release()
+            except tk.TclError:
+                pass
+        return "break"
 
     def _open_inbox(self):
         if callable(self._on_open_inbox):
@@ -662,6 +719,7 @@ class MiniTrackerWindow(tk.Toplevel):
         if hidden:
             self._drag = None
             self._dragging = False
+            self._destroy_row_menu()
             self._hide_alert_tooltip()
             self._sync_flash_timer()
             if self._settings and self._settings.winfo_exists():
@@ -716,11 +774,13 @@ class MiniTrackerWindow(tk.Toplevel):
             self._on_closed()
 
     def hide(self):
+        self._destroy_row_menu()
         self._hide_alert_tooltip()
         self._save(enabled=False)
         self.destroy()
 
     def destroy(self):
+        self._destroy_row_menu()
         self._hide_alert_tooltip()
         if self._flash_job:
             try:

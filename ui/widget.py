@@ -35,6 +35,16 @@ CLOSED_RED = "#B56A6A"                          # muted off-hours loss color whe
 DIM_DOT_COLORS = {"green": "#1E5631", "amber": "#785116", "red": "#6E1D1D"}
 PULSE_DOT_COLORS = {"green": "#86EFAC", "amber": "#FCD34D", "red": "#FCA5A5"}
 FLASH_BG = "#4B5563"
+ROW_HOVER_BG = "#343438"
+DRAG_CARD_BG = "#253042"
+DRAG_SLOT_BG = "#14161A"
+DRAG_SLOT_BORDER = "#334155"
+DRAG_SHADOW_BG = "#090B10"
+GRIP_DOT_IDLE = "#6B7280"
+GRIP_DOT_HOVER = "#D1D5DB"
+GRIP_DOT_ACTIVE = "#60A5FA"
+DRAG_THRESHOLD_GRIP_PX = 3
+DRAG_THRESHOLD_ROW_PX = 6
 TOGGLE_W, TOGGLE_H, TOGGLE_GAP = 32, 16, 12      # Mini Tracker switch (far right of the header)
 TOGGLE_OFF = {"track": BG2, "outline": MUTED, "thumb": FG, "thumb_outline": ""}
 TOGGLE_ON = {"track": ACCENT, "outline": ACCENT, "thumb": "#FFFFFF", "thumb_outline": ""}
@@ -71,6 +81,23 @@ def _cap_nickname(nick: str, max_len: int = MAX_NICKNAME_CHARS) -> str:
     return s[: max(1, max_len - 1)] + "…"
 
 
+def _create_grip_canvas(parent, bg: str, dot_color: str) -> tk.Canvas:
+    """Create a crisp 2x3 pixel-aligned drag handle canvas."""
+    c = tk.Canvas(parent, width=18, height=22, bg=bg, highlightthickness=0, bd=0, cursor="fleur")
+    for x in (6, 11):
+        for y in (6, 10, 14):
+            c.create_rectangle(x, y, x + 2, y + 2, fill=dot_color, outline="", tags=("dot",))
+    return c
+
+
+def _style_grip_canvas(grip: tk.Canvas, bg: str, dot_color: str) -> None:
+    try:
+        grip.config(bg=bg)
+        grip.itemconfig("dot", fill=dot_color)
+    except tk.TclError:
+        pass
+
+
 class EditPanel(tk.Frame):
     """Header buttons, the stock list (one row open at a time) and the expanded section."""
 
@@ -83,6 +110,30 @@ class EditPanel(tk.Frame):
         self._keys_dlg = None
         self._settings_dlg = None
         self._rows: dict = {}
+        self._row_bars: dict[str, tuple[tk.Frame, tk.Canvas]] = {}
+        self._row_order: list[str] = []
+        self._hover_symbol: str | None = None
+        self._press_symbol: str | None = None
+        self._press_y_root: float = 0.0
+        self._press_from_grip: bool = False
+        self._reordering: bool = False
+        self._pending_refresh: bool = False
+        self._drag_symbol: str | None = None
+        self._drag_start_idx: int = -1
+        self._drag_target_idx: int = -1
+        self._live_order: list[str] = []
+        self._drag_row_h: int = 28
+        self._drag_step: int = 30
+        self._drag_inner_w: int = 660
+        self._drag_total_h: int = 0
+        self._drag_grab_offset_y: float = 14.0
+        self._drag_last_y_root: float = 0.0
+        self._row_cur_y: dict[str, float] = {}
+        self._row_target_y: dict[str, float] = {}
+        self._drag_slot: tk.Frame | None = None
+        self._drag_shadow: tk.Frame | None = None
+        self._drag_ghost: tk.Frame | None = None
+        self._anim_job: str | None = None
         self._resize_job = None
         top = tk.Frame(self, bg=BG)
         top.pack(fill="x", padx=10, pady=(10, 4))
@@ -124,7 +175,7 @@ class EditPanel(tk.Frame):
         self.sb = tk.Scrollbar(wrap, orient="vertical", command=self.canvas.yview)
         self.canvas.configure(yscrollcommand=self.sb.set)
         self.inner = tk.Frame(self.canvas, bg=BG)
-        self.canvas.create_window((0, 0), window=self.inner, anchor="nw")
+        self._inner_win_id = self.canvas.create_window((0, 0), window=self.inner, anchor="nw")
         self.canvas.pack(side="left", fill="both", expand=True)
         self.sb.pack(side="right", fill="y")
         self.inner.bind("<Configure>", lambda e: self.canvas.configure(scrollregion=self.canvas.bbox("all")))
@@ -132,6 +183,7 @@ class EditPanel(tk.Frame):
         self.rebuild()
 
     def destroy(self):
+        self._cleanup_reorder(restore_pack=False)
         if getattr(self, "_resize_job", None) is not None:
             try:
                 self.after_cancel(self._resize_job)
@@ -206,18 +258,382 @@ class EditPanel(tk.Frame):
         except (tk.TclError, AttributeError, KeyError):
             pass
 
-    # ---- structure -------------------------------------------------------------------------------
+    # ---- structure & smooth drag-to-reorder -------------------------------------------------------
+    def _on_row_hover(self, symbol: str, enter: bool) -> None:
+        if self._reordering:
+            return
+        flashing = self.view.flashing()
+        if enter:
+            old = self._hover_symbol
+            if old == symbol:
+                return
+            self._hover_symbol = symbol
+            if old is not None:
+                self._style_row(old, flashing)
+            self._style_row(symbol, flashing)
+        elif self._hover_symbol == symbol:
+            self._hover_symbol = None
+            self._style_row(symbol, flashing)
+
+    def _style_row(self, symbol: str, flashing: set | None = None) -> None:
+        if symbol not in self._rows or symbol not in self._row_bars:
+            return
+        if flashing and symbol in flashing:
+            row_bg, dot_col = FLASH_BG, FG
+        elif symbol == self._hover_symbol and not self._reordering:
+            row_bg, dot_col = ROW_HOVER_BG, GRIP_DOT_HOVER
+        else:
+            row_bg, dot_col = BG2, GRIP_DOT_IDLE
+        _, head = self._rows[symbol]
+        row_hdr, grip = self._row_bars[symbol]
+        try:
+            row_hdr.config(bg=row_bg)
+            head.config(bg=row_bg)
+            _style_grip_canvas(grip, row_bg, dot_col)
+        except tk.TclError:
+            pass
+
+    def _on_row_press(self, symbol: str, event, *, from_grip: bool) -> str:
+        self._press_symbol = symbol
+        self._press_y_root = float(getattr(event, "y_root", 0.0))
+        self._press_from_grip = bool(from_grip)
+        self.view._touch()
+        return "break"
+
+    def _on_row_motion(self, event) -> str:
+        if self._press_symbol is None and not self._reordering:
+            return "break"
+        y_root = float(getattr(event, "y_root", self._press_y_root))
+        if not self._reordering:
+            thresh = DRAG_THRESHOLD_GRIP_PX if self._press_from_grip else DRAG_THRESHOLD_ROW_PX
+            if abs(y_root - self._press_y_root) < thresh:
+                return "break"
+            if len(self._row_order) <= 1 or self._press_symbol not in self._row_order:
+                return "break"
+            if not self._begin_reorder_drag(self._press_symbol, self._press_y_root, y_root):
+                self._press_symbol = None
+                return "break"
+        self._update_reorder_drag(y_root)
+        return "break"
+
+    def _on_row_release(self, _event=None) -> str:
+        if self._reordering:
+            self._commit_reorder_drag()
+            self._press_symbol = None
+            return "break"
+        sym = self._press_symbol
+        from_grip = self._press_from_grip
+        self._press_symbol = None
+        if sym and not from_grip and sym in self._rows:
+            self.toggle(sym)
+        return "break"
+
+    def _begin_reorder_drag(self, symbol: str, press_y_root: float, cur_y_root: float) -> bool:
+        if len(self._row_order) <= 1 or symbol not in self._row_order:
+            return False
+        collapsed_open = self.open_symbol is not None
+        if collapsed_open:
+            if not self.view._confirm_discard_unsaved():
+                self.view._touch()
+                return False
+            self._close()
+            self.update_idletasks()
+        self.update_idletasks()
+        inner_w = max(self.inner.winfo_width(), self.inner.winfo_reqwidth(), 660)
+        box0, _ = self._rows[self._row_order[0]]
+        row_h = max(24, int(box0.winfo_height() or box0.winfo_reqheight() or 28))
+        step = row_h + 2
+        total_h = len(self._row_order) * step
+
+        drag_idx = self._row_order.index(symbol)
+        drag_box, drag_head = self._rows[symbol]
+        if collapsed_open:
+            grab_offset = row_h / 2.0
+        else:
+            raw_off = press_y_root - float(drag_box.winfo_rooty())
+            grab_offset = max(2.0, min(float(row_h - 2), raw_off))
+
+        self._reordering = True
+        self._hover_symbol = None
+        self._drag_symbol = symbol
+        self._drag_start_idx = drag_idx
+        self._drag_target_idx = drag_idx
+        self._live_order = list(self._row_order)
+        self._drag_row_h = row_h
+        self._drag_step = step
+        self._drag_inner_w = inner_w
+        self._drag_total_h = total_h
+        self._drag_grab_offset_y = grab_offset
+        self._drag_last_y_root = cur_y_root
+        self._row_cur_y = {}
+        self._row_target_y = {}
+
+        self.inner.pack_propagate(False)
+        self.inner.config(width=inner_w, height=total_h)
+        self.canvas.configure(scrollregion=(0, 0, inner_w, total_h))
+
+        flashing = self.view.flashing()
+        for idx, sym in enumerate(self._row_order):
+            b, _ = self._rows[sym]
+            y = float(idx * step + 1)
+            self._row_cur_y[sym] = y
+            self._row_target_y[sym] = y
+            b.pack_forget()
+            if sym != symbol:
+                self._style_row(sym, flashing)
+                b.place(x=0, y=round(y), width=inner_w, height=row_h)
+
+        self._drag_slot = tk.Frame(
+            self.inner,
+            bg=DRAG_SLOT_BG,
+            highlightthickness=1,
+            highlightbackground=DRAG_SLOT_BORDER,
+            highlightcolor=DRAG_SLOT_BORDER,
+        )
+        self._drag_slot.place(x=2, y=drag_idx * step + 1, width=max(10, inner_w - 4), height=row_h)
+        self._drag_slot.lower()
+
+        self._drag_shadow = tk.Frame(self.inner, bg=DRAG_SHADOW_BG)
+        ghost = tk.Frame(
+            self.inner,
+            bg=DRAG_CARD_BG,
+            highlightthickness=1,
+            highlightbackground=ACCENT,
+            highlightcolor=ACCENT,
+        )
+        ghost_grip = _create_grip_canvas(ghost, DRAG_CARD_BG, GRIP_DOT_ACTIVE)
+        ghost_grip.pack(side="left", padx=(4, 2))
+        tk.Label(
+            ghost,
+            text=drag_head.cget("text"),
+            bg=DRAG_CARD_BG,
+            fg=drag_head.cget("fg"),
+            anchor="w",
+            font=("Consolas", 10),
+            padx=4,
+            pady=4,
+            cursor="fleur",
+        ).pack(side="left", fill="x", expand=True)
+        self._drag_ghost = ghost
+
+        self._update_reorder_drag(cur_y_root)
+        return True
+
+    def _update_reorder_drag(self, y_root: float, *, schedule_anim: bool = True) -> None:
+        if not self._reordering or self._drag_symbol is None:
+            return
+        self._drag_last_y_root = y_root
+        try:
+            inner_root_y = float(self.inner.winfo_rooty())
+        except tk.TclError:
+            return
+        rel_y = float(y_root) - inner_root_y - self._drag_grab_offset_y
+        max_y = max(1.0, float(self._drag_total_h - self._drag_row_h - 1))
+        ghost_y = max(1.0, min(max_y, rel_y))
+
+        if self._drag_shadow is not None and self._drag_shadow.winfo_exists():
+            self._drag_shadow.place(
+                x=3,
+                y=round(ghost_y) + 3,
+                width=max(10, self._drag_inner_w - 6),
+                height=self._drag_row_h,
+            )
+            self._drag_shadow.lift()
+        if self._drag_ghost is not None and self._drag_ghost.winfo_exists():
+            self._drag_ghost.place(
+                x=0,
+                y=round(ghost_y),
+                width=self._drag_inner_w,
+                height=self._drag_row_h,
+            )
+            self._drag_ghost.lift()
+
+        center_y = ghost_y + self._drag_row_h / 2.0
+        new_idx = int(center_y // self._drag_step)
+        new_idx = max(0, min(len(self._row_order) - 1, new_idx))
+        if new_idx != self._drag_target_idx:
+            self._drag_target_idx = new_idx
+            live = [s for s in self._row_order if s != self._drag_symbol]
+            live.insert(new_idx, self._drag_symbol)
+            self._live_order = live
+            for idx, sym in enumerate(live):
+                self._row_target_y[sym] = float(idx * self._drag_step + 1)
+            if self._drag_slot is not None and self._drag_slot.winfo_exists():
+                self._drag_slot.place(
+                    x=2,
+                    y=new_idx * self._drag_step + 1,
+                    width=max(10, self._drag_inner_w - 4),
+                    height=self._drag_row_h,
+                )
+                self._drag_slot.lower()
+
+        if schedule_anim:
+            self._ensure_anim_tick()
+        self.view._touch()
+
+    def _ensure_anim_tick(self) -> None:
+        if self._anim_job is None and self._reordering and self.winfo_exists():
+            self._anim_job = self.after(16, self._reorder_tick)
+
+    def _reorder_tick(self) -> None:
+        self._anim_job = None
+        if not self._reordering or self._drag_symbol is None or not self.winfo_exists():
+            return
+        need_more = False
+        try:
+            y0, y1 = self.canvas.yview()
+            ch = float(self.canvas.winfo_height())
+            if (y0 > 0.0 or y1 < 1.0) and ch > 48 and self._drag_total_h > 0:
+                cy = self._drag_last_y_root - float(self.canvas.winfo_rooty())
+                zone = 24.0
+                delta_px = 0.0
+                if cy < zone and y0 > 0.0:
+                    delta_px = -max(1.5, (zone - max(0.0, cy)) / zone * 8.0)
+                elif cy > ch - zone and y1 < 1.0:
+                    delta_px = max(1.5, (min(ch, cy) - (ch - zone)) / zone * 8.0)
+                if delta_px != 0.0:
+                    new_y0 = max(0.0, min(1.0, y0 + delta_px / float(self._drag_total_h)))
+                    self.canvas.yview_moveto(new_y0)
+                    self._update_reorder_drag(self._drag_last_y_root, schedule_anim=False)
+                    need_more = True
+        except tk.TclError:
+            pass
+
+        for sym in self._live_order:
+            if sym == self._drag_symbol or sym not in self._rows:
+                continue
+            cur = self._row_cur_y.get(sym, 0.0)
+            tgt = self._row_target_y.get(sym, cur)
+            diff = tgt - cur
+            if abs(diff) <= 0.5:
+                if cur != tgt:
+                    self._row_cur_y[sym] = tgt
+                    try:
+                        self._rows[sym][0].place_configure(y=round(tgt))
+                    except tk.TclError:
+                        pass
+            else:
+                nxt = cur + diff * 0.35
+                old_px, new_px = round(cur), round(nxt)
+                self._row_cur_y[sym] = nxt
+                if new_px != old_px:
+                    try:
+                        self._rows[sym][0].place_configure(y=new_px)
+                    except tk.TclError:
+                        pass
+                need_more = True
+
+        if need_more and self._reordering:
+            self._anim_job = self.after(16, self._reorder_tick)
+
+    def _cleanup_reorder(self, *, restore_pack: bool, final_order: list[str] | None = None) -> None:
+        if self._anim_job is not None:
+            try:
+                self.after_cancel(self._anim_job)
+            except tk.TclError:
+                pass
+            self._anim_job = None
+        for attr in ("_drag_ghost", "_drag_shadow", "_drag_slot"):
+            w = getattr(self, attr, None)
+            if w is not None:
+                try:
+                    if w.winfo_exists():
+                        w.destroy()
+                except tk.TclError:
+                    pass
+                setattr(self, attr, None)
+        self._reordering = False
+        self._drag_symbol = None
+        self._drag_start_idx = -1
+        self._drag_target_idx = -1
+        self._live_order = []
+        self._row_cur_y = {}
+        self._row_target_y = {}
+        if restore_pack and self.winfo_exists() and self.inner.winfo_exists():
+            order = list(final_order) if final_order is not None else list(self._row_order)
+            self.inner.pack_propagate(True)
+            for sym in list(self._rows):
+                box, _ = self._rows[sym]
+                try:
+                    box.place_forget()
+                    box.pack_forget()
+                except tk.TclError:
+                    pass
+            for sym in order:
+                if sym in self._rows:
+                    self._rows[sym][0].pack(fill="x", pady=1)
+            self._row_order = [s for s in order if s in self._rows]
+            self.update_idletasks()
+            try:
+                self.canvas.configure(scrollregion=self.canvas.bbox("all"))
+            except tk.TclError:
+                pass
+
+    def _commit_reorder_drag(self) -> None:
+        if not self._reordering:
+            return
+        changed = self._drag_target_idx != self._drag_start_idx
+        final_order = list(self._live_order)
+        self._cleanup_reorder(restore_pack=True, final_order=final_order)
+        self._pending_refresh = False
+        if changed and callable(getattr(self.ctrl, "reorder_symbols", None)):
+            try:
+                self.ctrl.reorder_symbols(final_order)
+            except Exception:
+                self.rebuild()
+                raise
+            self.refresh()
+            self.view.refresh()
+        else:
+            self.refresh()
+        self.view._touch()
+
+    def cancel_reorder_drag(self) -> None:
+        if not self._reordering:
+            return
+        orig_order = list(self._row_order)
+        self._press_symbol = None
+        self._cleanup_reorder(restore_pack=True, final_order=orig_order)
+        self._pending_refresh = False
+        self.refresh()
+        self.view._touch()
+
     def rebuild(self):
+        self._press_symbol = None
+        self._hover_symbol = None
+        self._cleanup_reorder(restore_pack=False)
         for w in self.inner.winfo_children():
             w.destroy()
-        self._rows, self.editor = {}, None
+        self._rows, self._row_bars, self._row_order, self.editor = {}, {}, [], None
         for symbol in self.ctrl.symbols():
             box = tk.Frame(self.inner, bg=BG)
             box.pack(fill="x", pady=1)
-            head = tk.Label(box, text="", bg=BG2, anchor="w", font=("Consolas", 10), padx=8, pady=4, cursor="hand2")
-            head.pack(fill="x")
-            head.bind("<Button-1>", lambda e, s=symbol: self.toggle(s))
+            row_hdr = tk.Frame(box, bg=BG2)
+            row_hdr.pack(fill="x")
+            grip = _create_grip_canvas(row_hdr, BG2, GRIP_DOT_IDLE)
+            grip.pack(side="left", padx=(4, 2))
+            head = tk.Label(
+                row_hdr,
+                text="",
+                bg=BG2,
+                anchor="w",
+                font=("Consolas", 10),
+                padx=4,
+                pady=4,
+                cursor="hand2",
+            )
+            head.pack(side="left", fill="x", expand=True)
+            for w in (row_hdr, grip, head):
+                w.bind("<Enter>", lambda _e, s=symbol: self._on_row_hover(s, True))
+                w.bind("<Leave>", lambda _e, s=symbol: self._on_row_hover(s, False))
+                w.bind("<B1-Motion>", self._on_row_motion)
+                w.bind("<ButtonRelease-1>", self._on_row_release)
+            grip.bind("<ButtonPress-1>", lambda e, s=symbol: self._on_row_press(s, e, from_grip=True))
+            row_hdr.bind("<ButtonPress-1>", lambda e, s=symbol: self._on_row_press(s, e, from_grip=False))
+            head.bind("<ButtonPress-1>", lambda e, s=symbol: self._on_row_press(s, e, from_grip=False))
             self._rows[symbol] = (box, head)
+            self._row_bars[symbol] = (row_hdr, grip)
+            self._row_order.append(symbol)
         if not self._rows:
             label(self.inner, "No stocks yet. Use + Add stock.", fg=MUTED).pack(padx=10, pady=10)
         if self.open_symbol in self._rows:
@@ -310,6 +726,9 @@ class EditPanel(tk.Frame):
 
     # ---- live refresh ------------------------------------------------------------------------------
     def refresh(self):
+        if self._reordering:
+            self._pending_refresh = True
+            return
         now = self.view.now_fn()
         hv = self.ctrl.header(now)
         strip = self.ctrl.status_strip(now)
@@ -342,7 +761,8 @@ class EditPanel(tk.Frame):
             text = (f"{sel} {rv.symbol:<6} {rv.nickname[:12]:<12} "
                     f"PH {ph:>7}  RH {rh:>7}  AH {ah:>7}  {rv.arrow} {rv.change_text:<17} "
                     f"{rv.category:<5}{warn_part}  {rv.alerts} alert{'s' if rv.alerts != 1 else ''}")
-            head.config(text=text, fg=COLORS.get(rv.color, FG), bg=FLASH_BG if rv.symbol in flashing else BG2)
+            head.config(text=text, fg=COLORS.get(rv.color, FG))
+            self._style_row(rv.symbol, flashing)
         if self.editor is not None and self.editor.winfo_exists():
             self.editor.refresh_price_line()
             self.editor.refresh_alerts_if_changed()
@@ -428,6 +848,8 @@ class WidgetView:
         self._bound_tooltip_tags: set[str] = set()
         self._inbox_items: dict | None = None
         self._gear_items: dict | None = None
+        self._row_hitboxes: list[tuple[float, float, str]] = []
+        self._row_menu: tk.Menu | None = None
         self._active_tooltip_tag: str | None = None
         self._tip_win: tk.Toplevel | None = None
         self._tip_lbl: tk.Label | None = None
@@ -542,6 +964,7 @@ class WidgetView:
             except tk.TclError:
                 pass
         self._flash_jobs.clear()
+        self._destroy_row_menu()
         if self._move_bar is not None:
             try:
                 if self._move_bar.winfo_exists():
@@ -751,6 +1174,7 @@ class WidgetView:
         c.bind("<ButtonPress-1>", self._on_move_drag_start, add="+")
         c.bind("<B1-Motion>", self._on_move_drag_move, add="+")
         c.bind("<ButtonRelease-1>", self._on_move_drag_end, add="+")
+        c.bind("<Button-3>", self._on_canvas_right_click, add="+")
 
     def _bind_tooltip(self, tag: str, text: str) -> None:
         if not text:
@@ -975,6 +1399,7 @@ class WidgetView:
 
         c.delete("all")
         self.tooltips.clear()
+        self._row_hitboxes.clear()
         self._inbox_items = None
         self._gear_items = None
         pad, gap = lk["padding"], 10
@@ -1146,6 +1571,7 @@ class WidgetView:
                 truncated_rows = True
                 break
             drawn_rows += 1
+            self._row_hitboxes.append((ry1, ry2, r.symbol))
             if r.symbol in flashing:
                 flash_rects.append((
                     c.create_rectangle(card_x1, ry1, card_x1 + max(table_w, 120), ry2,
@@ -1304,7 +1730,64 @@ class WidgetView:
             on_edit_rule=self.open_alert_editor,
             on_change=self.refresh,
             place_anchor=anchor,
+            on_open_chart=self.open_chart,
         )
+
+    def open_chart(self, symbol: str) -> str | None:
+        fn = getattr(self.ctrl, "open_chart", None)
+        if callable(fn):
+            return fn(symbol)
+        return None
+
+    def _symbol_at_canvas_y(self, y: float) -> str | None:
+        for ry1, ry2, sym in self._row_hitboxes:
+            if ry1 <= y <= ry2:
+                return sym
+        return None
+
+    def _destroy_row_menu(self) -> None:
+        if self._row_menu is not None:
+            try:
+                if self._row_menu.winfo_exists():
+                    self._row_menu.destroy()
+            except tk.TclError:
+                pass
+            self._row_menu = None
+
+    def _build_row_context_menu(self, symbol: str) -> tk.Menu:
+        self._destroy_row_menu()
+        m = tk.Menu(
+            self.root,
+            tearoff=0,
+            bg=BG2,
+            fg=FG,
+            activebackground=ACCENT,
+            activeforeground="#FFFFFF",
+            bd=0,
+        )
+        m.add_command(label=f"Open Chart ({symbol}) ↗", command=lambda s=symbol: self.open_chart(s))
+        m.add_command(label=f"Edit {symbol}...", command=lambda s=symbol: self.open_stock_editor(s))
+        self._row_menu = m
+        return m
+
+    def _on_canvas_right_click(self, e) -> str | None:
+        if self.moving or self.editing or self.hidden:
+            return None
+        sym = self._symbol_at_canvas_y(float(e.y))
+        if not sym:
+            return None
+        self.hide_tooltip()
+        m = self._build_row_context_menu(sym)
+        try:
+            m.tk_popup(int(e.x_root), int(e.y_root))
+        except tk.TclError:
+            pass
+        finally:
+            try:
+                m.grab_release()
+            except tk.TclError:
+                pass
+        return "break"
 
     def open_alert_editor(self, symbol: str, alert_id: str = "") -> None:
         if self.inbox_dlg is not None:
@@ -1540,6 +2023,7 @@ class WidgetView:
         if self.hidden:
             self.set_hidden(False)
         self.hide_tooltip()
+        self._destroy_row_menu()
         self.layer.set_interactive(True)
         self.canvas.pack_forget()
         self.root.configure(bg=BG)
@@ -1609,6 +2093,7 @@ class WidgetView:
         if self.hidden:
             self.set_hidden(False)
         self.hide_tooltip()
+        self._destroy_row_menu()
         was_editing = self.editing
         if was_editing:
             self._destroy_edit_panel()
@@ -1858,6 +2343,9 @@ class WidgetView:
             self.exit_move_mode()
             return
         if self.editing and top is self.root:
+            if self.panel is not None and getattr(self.panel, "_reordering", False):
+                self.panel.cancel_reorder_drag()
+                return
             self.exit_edit()                        # Esc leaves immediately (or prompts if unsaved)
 
     def _return_key(self, event):
@@ -1892,7 +2380,7 @@ class WidgetView:
             self._idle_job = None
             if not (self.editing or self.moving):
                 return
-            if self._dragging or self._has_open_edit_dialog() or self._has_unsaved_editor_changes():
+            if self._dragging or self._has_open_edit_dialog() or self._has_unsaved_editor_changes() or (self.panel is not None and getattr(self.panel, "_reordering", False)):
                 self._touch()
                 self._idle_job = self.root.after(1000, check)
             elif time.monotonic() - self._last_activity >= IDLE_EDIT_S:
@@ -1920,6 +2408,7 @@ class WidgetView:
                     pass
                 self._pulse_job = None
             self.hide_tooltip()
+            self._destroy_row_menu()
             self.hidden = True
             if self.inbox_dlg is not None:
                 try:
@@ -1981,6 +2470,7 @@ class WidgetView:
                 hidden=self.hidden,
                 on_open_inbox=self.open_alert_inbox,
                 get_unacked_count=self._unacked_count,
+                on_open_chart=self.open_chart,
             )
         self.refresh()
 

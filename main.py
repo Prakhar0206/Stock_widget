@@ -408,8 +408,12 @@ def run(argv=None) -> None:
         root.report_callback_exception = lambda *a: log.error("UI error", exc_info=a)
         layer = dl.DesktopLayer(root, merged_look(cfg.look))
         res["layer"] = layer
-        popup = AlertPopup(root, make_window=dl.make_popup_window)
         holder = {}
+        popup = AlertPopup(
+            root,
+            make_window=dl.make_popup_window,
+            on_open_chart=lambda sym: holder["ctrl"].open_chart(sym) if "ctrl" in holder else None,
+        )
         backends = WindowsBackends(popup=popup, flash_cb=lambda s, ms: holder["view"].flash(s, ms))
         notifier = Notifier(cfg, backends, TkTimers(root), utcnow)
         res["notifier"] = notifier
@@ -417,6 +421,7 @@ def run(argv=None) -> None:
         res["q"] = q
         ctrl = AppController(cfg, store, rt.provider, notifier, warnings=rt.warnings, polling_enabled=rt.polling,
                              session_override=rt.session_override)
+        holder["ctrl"] = ctrl
         res["ctrl"] = ctrl
         sched = Scheduler(rt.provider, ctrl.symbols, q, cfg)
         res["sched"] = sched

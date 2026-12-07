@@ -72,11 +72,13 @@ class AlertInboxDialog(tk.Toplevel):
         on_edit_rule: Optional[Callable[[str, str], None]] = None,
         on_change: Optional[Callable[[], None]] = None,
         place_anchor=None,
+        on_open_chart: Optional[Callable[[str], None]] = None,
     ):
         super().__init__(parent, bg=BG)
         self.ctrl = ctrl
         self._on_edit_rule = on_edit_rule
         self._on_change = on_change
+        self._on_open_chart = on_open_chart or getattr(ctrl, "open_chart", None)
         self.cards: list[dict] = []
 
         self.title("Alerts Inbox — Unacknowledged")
@@ -202,6 +204,10 @@ class AlertInboxDialog(tk.Toplevel):
     def _edit_rule(self, symbol: str, alert_id: str) -> None:
         if callable(self._on_edit_rule):
             self._on_edit_rule(symbol, alert_id)
+
+    def _open_chart(self, symbol: str) -> None:
+        if callable(self._on_open_chart):
+            self._on_open_chart(symbol)
 
     def refresh_prices(self) -> None:
         """Update 'Now $...' price labels in-place without rebuilding cards or resetting scroll."""
@@ -349,6 +355,11 @@ class AlertInboxDialog(tk.Toplevel):
             b_rearm = button(foot, "↻ Re-arm", lambda s=sym, a=aid: self._rearm(s, a), bg=ACCENT)
             b_rearm.pack(side="right", padx=(0, 6))
             btns["rearm"] = b_rearm
+
+        if sym and callable(self._on_open_chart):
+            b_chart = button(foot, "Chart ↗", lambda s=sym: self._open_chart(s), bg=BTN)
+            b_chart.pack(side="right", padx=(0, 6))
+            btns["chart"] = b_chart
 
         self.cards.append({
             "event_id": eid,

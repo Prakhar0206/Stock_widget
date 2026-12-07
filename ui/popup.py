@@ -125,10 +125,17 @@ def _parse_popup_text(text: str, priority: str) -> dict:
 
 
 class AlertPopup:
-    def __init__(self, root, make_window: Optional[Callable] = None):
+    def __init__(
+        self,
+        root,
+        make_window: Optional[Callable] = None,
+        on_open_chart: Optional[Callable[[str], None]] = None,
+    ):
         """make_window(toplevel): optional Windows hook that makes it no-activate / topmost."""
         self.root, self.make_window = root, make_window
+        self.on_open_chart = on_open_chart
         self.win: Optional[tk.Toplevel] = None
+        self.chart_btn: Optional[tk.Button] = None
 
     def show(self, text: str, priority: str, seconds: int, on_ack: Callable) -> None:
         self.close()
@@ -302,6 +309,30 @@ class AlertPopup:
             cursor="hand2",
         ).pack(side="right")
 
+        sym = parsed.get("symbol", "")
+        if (
+            parsed["is_stock"]
+            and sym
+            and sym not in ("FEED", "KEY", "TEST", "ALERTS")
+            and callable(self.on_open_chart)
+        ):
+            self.chart_btn = tk.Button(
+                foot,
+                text="Chart ↗",
+                command=lambda s=sym: self.on_open_chart(s),
+                bg="#2F2F37",
+                fg="#E2E8F0",
+                activebackground="#3F3F4A",
+                activeforeground="#FFFFFF",
+                relief="flat",
+                bd=0,
+                padx=12,
+                pady=5,
+                font=("Segoe UI", 9, "bold"),
+                cursor="hand2",
+            )
+            self.chart_btn.pack(side="right", padx=(0, 8))
+
         w.update_idletasks()
         req_w, req_h = w.winfo_reqwidth(), w.winfo_reqheight()
         l, t, r, b = 0, 0, self.root.winfo_screenwidth(), self.root.winfo_screenheight()
@@ -333,6 +364,7 @@ class AlertPopup:
         w.lift()
 
     def close(self) -> None:
+        self.chart_btn = None
         if self.win is not None:
             try:
                 self.win.destroy()

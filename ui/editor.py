@@ -1156,6 +1156,11 @@ class StockEditor(tk.Frame):
         label(top, "Nickname").pack(side="left")
         entry(top, self.v_nick, 14).pack(side="left", padx=(6, 12))
         check(top, "Noisy stock (2-reading confirm)", self.v_noisy, self._update_live).pack(side="left")
+        if callable(getattr(self.ctrl, "open_chart", None)):
+            self.btn_chart = button(top, "Chart ↗", self._open_chart, bg=BTN)
+            self.btn_chart.pack(side="right")
+        else:
+            self.btn_chart = None
 
         tf = tk.Frame(self, bg=BG)
         tf.pack(fill="x", pady=2, **pad)
@@ -1266,6 +1271,11 @@ class StockEditor(tk.Frame):
         self.on_resize()
         if self.on_alerts_changed:
             self.on_alerts_changed()
+
+    def _open_chart(self) -> None:
+        fn = getattr(self.ctrl, "open_chart", None)
+        if callable(fn):
+            fn(self.symbol)
 
     def _open_alert(self, alert: Optional[Alert]):
         if self._alert_dlg is not None and self._alert_dlg.winfo_exists():

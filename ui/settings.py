@@ -3,7 +3,8 @@ from __future__ import annotations
 
 import tkinter as tk
 
-from ui.common import BG, BG2, BTN, DIM, FG, FONT, GREEN, MUTED, RED, button, label
+from charts import CHART_PROVIDERS, CHART_PROVIDER_ORDER, DEFAULT_CHART_PROVIDER
+from ui.common import BG, BG2, BTN, DIM, FG, FONT, GREEN, MUTED, RED, button, entry, label, menu
 from ui.editor import place_near_widget
 
 
@@ -206,6 +207,60 @@ class SettingsDialog(tk.Toplevel):
             wraplength=420,
         ).pack(fill="x", padx=12, pady=(0, 10))
 
+        # ---- Section 4: Chart Provider ----
+        sec4 = tk.Frame(self, bg=BG2, highlightthickness=1, highlightbackground="#383838")
+        sec4.pack(fill="x", padx=14, pady=(0, 10))
+        label(sec4, "Chart Provider", fg=FG, bold=True, bg=BG2).pack(
+            anchor="w", padx=12, pady=(10, 4)
+        )
+
+        get_chart_fn = getattr(self.ctrl, "get_chart_settings", None)
+        chart_prefs = get_chart_fn() if callable(get_chart_fn) else {"provider": DEFAULT_CHART_PROVIDER, "custom_url": ""}
+        cur_prov = str((chart_prefs or {}).get("provider", DEFAULT_CHART_PROVIDER)).lower()
+        if cur_prov not in CHART_PROVIDERS:
+            cur_prov = DEFAULT_CHART_PROVIDER
+
+        self._chart_label_to_key = {
+            CHART_PROVIDERS[k][0]: k for k in CHART_PROVIDER_ORDER
+        }
+        self._chart_key_to_label = {v: k for k, v in self._chart_label_to_key.items()}
+        chart_labels = [CHART_PROVIDERS[k][0] for k in CHART_PROVIDER_ORDER]
+
+        self.v_chart_provider = tk.StringVar(value=self._chart_key_to_label[cur_prov])
+        self.v_chart_custom = tk.StringVar(value=str((chart_prefs or {}).get("custom_url") or ""))
+
+        row1 = tk.Frame(sec4, bg=BG2)
+        row1.pack(fill="x", padx=12, pady=(2, 4))
+        label(row1, "Default chart site", fg=FG, bg=BG2).pack(side="left", padx=(0, 8))
+        self.opt_chart_provider = menu(
+            row1,
+            self.v_chart_provider,
+            chart_labels,
+            self._on_chart_provider_changed,
+            width=16,
+        )
+        self.opt_chart_provider.pack(side="left")
+
+        row2 = tk.Frame(sec4, bg=BG2)
+        row2.pack(fill="x", padx=12, pady=(2, 4))
+        label(row2, "Custom URL", fg=MUTED, bg=BG2).pack(side="left", padx=(0, 8))
+        self.ent_chart_custom = entry(row2, self.v_chart_custom, 30)
+        self.ent_chart_custom.pack(side="left", fill="x", expand=True)
+        self.ent_chart_custom.bind("<Return>", self._on_save_custom_chart)
+        self.btn_save_custom = button(row2, "Save", self._on_save_custom_chart, bg=BTN)
+        self.btn_save_custom.pack(side="left", padx=(6, 0))
+
+        tk.Label(
+            sec4,
+            text="Use {SYMBOL} as placeholder, e.g. https://stockanalysis.com/stocks/{SYMBOL}/",
+            bg=BG2,
+            fg=MUTED,
+            font=("Segoe UI", 9),
+            anchor="w",
+            justify="left",
+            wraplength=420,
+        ).pack(fill="x", padx=12, pady=(0, 10))
+
         # ---- Footer ----
         foot = tk.Frame(self, bg=BG)
         foot.pack(fill="x", padx=14, pady=(0, 12))
@@ -215,6 +270,7 @@ class SettingsDialog(tk.Toplevel):
         self.btn_close.pack(side="right")
 
         self._sync_session_controls()
+        self._sync_chart_controls()
         place_near_widget(self, place_anchor or parent)
         try:
             self.focus_force()
@@ -272,6 +328,49 @@ class SettingsDialog(tk.Toplevel):
         if callable(fn):
             fn(bool(self.v_ws.get()))
         self.lbl_status.config(text="Saved", fg=GREEN)
+
+    def _sync_chart_controls(self) -> None:
+        key = self._chart_label_to_key.get(self.v_chart_provider.get(), DEFAULT_CHART_PROVIDER)
+        st = "normal" if key == "custom" else "disabled"
+        self.ent_chart_custom.config(state=st)
+        self.btn_save_custom.config(state=st)
+
+    def _on_chart_provider_changed(self, *_args) -> None:
+        self._sync_chart_controls()
+        key = self._chart_label_to_key.get(self.v_chart_provider.get(), DEFAULT_CHART_PROVIDER)
+        if key == "custom":
+            if self.v_chart_custom.get().strip():
+                self._on_save_custom_chart()
+            else:
+                self.lbl_status.config(
+                    text="Enter a custom URL with {SYMBOL} and click Save",
+                    fg=MUTED,
+                )
+                try:
+                    self.ent_chart_custom.focus_set()
+                except tk.TclError:
+                    pass
+            return
+        fn = getattr(self.ctrl, "set_chart_settings", None)
+        if callable(fn):
+            try:
+                fn(provider=key)
+            except Exception as exc:
+                self.lbl_status.config(text=str(exc), fg=RED)
+                return
+        self.lbl_status.config(text="Saved", fg=GREEN)
+
+    def _on_save_custom_chart(self, _event=None) -> None:
+        fn = getattr(self.ctrl, "set_chart_settings", None)
+        if not callable(fn):
+            return
+        try:
+            saved = fn(provider="custom", custom_url=self.v_chart_custom.get())
+            if isinstance(saved, dict) and "custom_url" in saved:
+                self.v_chart_custom.set(saved["custom_url"])
+            self.lbl_status.config(text="Saved", fg=GREEN)
+        except Exception as exc:
+            self.lbl_status.config(text=str(exc) or "Invalid custom URL.", fg=RED)
 
     def _close(self) -> None:
         if self.winfo_exists():

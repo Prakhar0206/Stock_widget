@@ -12,6 +12,8 @@ from decimal import Decimal
 from typing import Callable, Optional
 from uuid import uuid4
 
+from charts import (CHART_PROVIDERS, DEFAULT_CHART_PROVIDER, build_chart_url,
+                    open_chart_url, validate_custom_chart_url)
 from config import Config, adaptive_poll_seconds
 from data_checks import FeedHealth
 from engine import AlertEngine, Notification, compute_expires_at, merge_events, sort_by_priority
@@ -288,6 +290,59 @@ class AppController:
         self.engine.state["session_alerts"] = dict(cur)
         self._save_state()
         return cur
+
+    def get_chart_settings(self) -> dict:
+        raw = self.engine.state.get("chart")
+        if not isinstance(raw, dict):
+            raw = {}
+        prov = str(raw.get("provider", DEFAULT_CHART_PROVIDER)).strip().lower()
+        if prov not in CHART_PROVIDERS:
+            prov = DEFAULT_CHART_PROVIDER
+        custom_url = str(raw.get("custom_url") or "").strip()
+        if prov == "custom":
+            try:
+                custom_url = validate_custom_chart_url(custom_url)
+            except ValueError:
+                prov = DEFAULT_CHART_PROVIDER
+        return {"provider": prov, "custom_url": custom_url}
+
+    def set_chart_settings(
+        self,
+        *,
+        provider: Optional[str] = None,
+        custom_url: Optional[str] = None,
+    ) -> dict:
+        raw = self.engine.state.get("chart")
+        cur = raw if isinstance(raw, dict) else {}
+        prov = str(cur.get("provider", DEFAULT_CHART_PROVIDER)).strip().lower()
+        if prov not in CHART_PROVIDERS:
+            prov = DEFAULT_CHART_PROVIDER
+        if provider is not None:
+            cand_prov = str(provider).strip().lower()
+            if cand_prov not in CHART_PROVIDERS:
+                raise ValueError("Unsupported chart provider.")
+            prov = cand_prov
+        url_tpl = str(cur.get("custom_url") or "").strip()
+        if custom_url is not None:
+            url_tpl = str(custom_url).strip()
+        if prov == "custom":
+            url_tpl = validate_custom_chart_url(url_tpl)
+        elif custom_url is not None and url_tpl:
+            url_tpl = validate_custom_chart_url(url_tpl)
+        saved = {"provider": prov, "custom_url": url_tpl}
+        self.engine.state["chart"] = dict(saved)
+        self._save_state()
+        return saved
+
+    def chart_url_for(self, symbol: str) -> Optional[str]:
+        prefs = self.get_chart_settings()
+        return build_chart_url(symbol, prefs["provider"], prefs["custom_url"])
+
+    def open_chart(self, symbol: str, *, opener=None) -> Optional[str]:
+        url = self.chart_url_for(symbol)
+        if not url:
+            return None
+        return url if open_chart_url(url, opener=opener) else None
 
     def shortcuts_bootstrapped(self) -> bool:
         return bool(self.engine.state.get("shortcuts_bootstrapped", False))
@@ -1206,6 +1261,32 @@ class AppController:
                 self.on_symbols_changed()
             except Exception:
                 log.exception("on_symbols_changed failed")
+
+    def reorder_symbols(self, new_order: list[str]) -> bool:
+        """Persist a custom watchlist order without altering subscribed WS symbols."""
+        cur = [s.symbol for s in self.wl.symbols]
+        target = [str(sym).strip().upper() for sym in new_order]
+        if len(target) != len(cur) or set(target) != set(cur):
+            raise ValidationError("Reorder list must match current watchlist symbols.")
+        if target == cur:
+            return False
+        by_sym = {s.symbol: s for s in self.wl.symbols}
+        cand = copy.deepcopy(self.wl)
+        cand.symbols = [copy.deepcopy(by_sym[sym]) for sym in target]
+        self._commit(cand)
+        self._notify_quote_listeners()
+        return True
+
+    def move_stock(self, symbol: str, new_index: int) -> bool:
+        """Move `symbol` to `new_index` in the watchlist."""
+        sym = str(symbol or "").strip().upper()
+        cur = [s.symbol for s in self.wl.symbols]
+        if sym not in cur:
+            raise ValidationError(f"{sym} is not in the watchlist.")
+        dst = max(0, min(len(cur) - 1, int(new_index)))
+        order = [s for s in cur if s != sym]
+        order.insert(dst, sym)
+        return self.reorder_symbols(order)
 
     def _save_state(self, now: Optional[datetime] = None, *, active_touched: bool = False) -> None:
         try:
