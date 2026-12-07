@@ -75,6 +75,7 @@ class RowState:
     ah_price: Optional[Decimal] = None
     day_low: Optional[Decimal] = None
     day_high: Optional[Decimal] = None
+    company_name: Optional[str] = None
 
 
 @dataclass
@@ -95,6 +96,7 @@ class RowView:
     live_price: Optional[Decimal] = None
     day_low: Optional[Decimal] = None
     day_high: Optional[Decimal] = None
+    company_name: str = ""
 
 
 @dataclass
@@ -731,6 +733,11 @@ class AppController:
                     prev_ah = _safe_dec(ss.get("ah_price"))
                     if prev_ah is not None:
                         row.ah_price = prev_ah
+                t_name = getattr(t, "company_name", None)
+                if isinstance(t_name, str) and t_name.strip():
+                    cleaned_name = t_name.strip()
+                    row.company_name = cleaned_name
+                    ss["company_name"] = cleaned_name
                 self._check_proximity_alerts(stock, t, session, now, {ev.alert_id for ev in stock_events})
             if session == Session.REGULAR and t.price > 0 and not row.paused:
                 self.engine.state.setdefault("last_regular", {})[stock.symbol] = {
@@ -2144,6 +2151,28 @@ class AppController:
             w.append("No Finnhub API key configured (FINNHUB_API_KEY), so prices are not polled. Add a key in Settings -> Live Feed & Keys.")
         return w
 
+    def display_name_for(self, symbol: str) -> str:
+        """Return non-redundant display name from user nickname or auto-fetched company metadata."""
+        sym = str(symbol or "").strip().upper()
+        if not sym:
+            return ""
+        stock = self.wl.get(sym)
+        nick = (stock.nickname or "").strip() if stock else ""
+        if nick and nick.upper() != sym:
+            return nick
+        row = self.rows.get(sym)
+        if row and row.company_name:
+            cname = row.company_name.strip()
+            if cname and cname.upper() != sym:
+                return cname
+        ss = (self.engine.state.get("symbols") or {}).get(sym) or {}
+        st_name = ss.get("company_name")
+        if isinstance(st_name, str):
+            cname = st_name.strip()
+            if cname and cname.upper() != sym:
+                return cname
+        return ""
+
     def row_views(self, now: datetime) -> list:
         sess = self.session(now)
         active_sess = is_active_session(sess, getattr(self.cfg, "extended_hours", True))
@@ -2163,10 +2192,11 @@ class AppController:
             ah = row.ah_price if row.ah_price is not None else _safe_dec(ss.get("ah_price"))
             day_lo = row.day_low if row.day_low is not None else _safe_dec(ss.get("day_low"))
             day_hi = row.day_high if row.day_high is not None else _safe_dec(ss.get("day_high"))
+            comp_name = self.display_name_for(s.symbol)
             ph_txt, rh_txt, ah_txt = _fmt_session_price(pre), _fmt_session_price(reg), _fmt_session_price(ah)
             if t is None:
                 out.append(RowView(s.symbol, s.nickname, "…", "", "", s.category, active, "neutral", None, "",
-                                   ph_txt, rh_txt, ah_txt, None, day_lo, day_hi))
+                                   ph_txt, rh_txt, ah_txt, None, day_lo, day_hi, comp_name))
                 continue
             chg, pct = t.change, t.change_pct
             if chg is not None and not chg.is_finite():
@@ -2207,5 +2237,5 @@ class AppController:
             if day_hi is None and t.day_high is not None and t.day_high > 0:
                 day_hi = t.day_high
             out.append(RowView(s.symbol, s.nickname, f"{t.price:.2f}", ctext, arrow, s.category,
-                               active, color, age, warn, ph_txt, rh_txt, ah_txt, live_p, day_lo, day_hi))
+                               active, color, age, warn, ph_txt, rh_txt, ah_txt, live_p, day_lo, day_hi, comp_name))
         return out

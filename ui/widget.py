@@ -773,8 +773,9 @@ class EditPanel(tk.Frame):
             ph = getattr(rv, "ph_price_text", "—")
             rh = getattr(rv, "rh_price_text", "—")
             ah = getattr(rv, "ah_price_text", "—")
+            disp_name = (getattr(rv, "company_name", "") or rv.nickname)[:12]
             warn_part = f" {rv.warning[:18]:<18}" if rv.warning else ""
-            text = (f"{sel} {rv.symbol:<6} {rv.nickname[:12]:<12} "
+            text = (f"{sel} {rv.symbol:<6} {disp_name:<12} "
                     f"PH {ph:>7}  RH {rh:>7}  AH {ah:>7}  {rv.arrow} {rv.change_text:<17} "
                     f"{rv.category:<5}{warn_part}  {rv.alerts} alert{'s' if rv.alerts != 1 else ''}")
             head.config(text=text, fg=COLORS.get(rv.color, FG))
@@ -1161,7 +1162,6 @@ class WidgetView:
             tuple(
                 (
                     r.symbol,
-                    _cap_nickname(r.nickname),
                     getattr(r, "ph_price_text", "—"),
                     getattr(r, "rh_price_text", "—"),
                     getattr(r, "ah_price_text", "—"),
@@ -1239,6 +1239,13 @@ class WidgetView:
                 )
                 clock_str = f"{hv.ist}  |  {hv.ny}"
                 if sig == self._last_render_sig:
+                    for r in rows:
+                        self._row_range_data[r.symbol] = (
+                            getattr(r, "live_price", None),
+                            getattr(r, "day_low", None),
+                            getattr(r, "day_high", None),
+                            getattr(r, "company_name", "") or r.nickname,
+                        )
                     if self._update_clock_in_place(clock_str) or self._pulse_job is not None:
                         self._sync_tooltips(strip, hv, unacked_n, mini_open)
                         if not self.hidden:
@@ -1537,8 +1544,7 @@ class WidgetView:
 
         def wmax(font, vals):
             return max([font.measure(v) for v in vals] + [0])
-        disp_nicks = [_cap_nickname(r.nickname) for r in rows]
-        cw = [wmax(fb, [r.symbol for r in rows]), wmax(f, disp_nicks),
+        cw = [wmax(fb, [r.symbol for r in rows]),
               wmax(fb, ["PH", *(getattr(r, "ph_price_text", "—") for r in rows)]),
               wmax(fb, ["RH", *(getattr(r, "rh_price_text", "—") for r in rows)]),
               wmax(fb, ["AH", *(getattr(r, "ah_price_text", "—") for r in rows)]),
@@ -1548,7 +1554,7 @@ class WidgetView:
         xs, x = [], content_x1
         for i, w_ in enumerate(cw):
             xs.append(x)
-            if w_ > 0 or i != 7:
+            if w_ > 0 or i != 6:
                 x += w_ + gap
         table_w = max(x - gap, content_x1) - content_x1
         hdr_y1 = card_pad
@@ -1657,7 +1663,7 @@ class WidgetView:
         hdr_div_y = 0
         if rows:
             lh_small = self.fs.metrics("linespace") + 2
-            for col_idx, hdr_txt, sess_key in ((2, "PH", "PRE"), (3, "RH", "REGULAR"), (4, "AH", "AFTER")):
+            for col_idx, hdr_txt, sess_key in ((1, "PH", "PRE"), (2, "RH", "REGULAR"), (3, "AH", "AFTER")):
                 is_active_col = (active_sess == sess_key)
                 hdr_col = ACCENT if is_active_col else GREY
                 hdr_item = self._t(xs[col_idx] + cw[col_idx], y, hdr_txt, hdr_col, self.fs, anchor="ne")
@@ -1695,6 +1701,7 @@ class WidgetView:
                 getattr(r, "live_price", None),
                 getattr(r, "day_low", None),
                 getattr(r, "day_high", None),
+                getattr(r, "company_name", "") or r.nickname,
             )
             if r.symbol in flashing:
                 flash_rects.append((
@@ -1750,15 +1757,14 @@ class WidgetView:
             else:
                 tail_col = CLOSED_FG if is_closed else FG
             self._t(xs[0], row_cy, r.symbol, sym_col, fb, anchor="w")
-            self._t(xs[1], row_cy, disp_nicks[idx], MUTED, f, anchor="w")
-            self._t(xs[2] + cw[2], row_cy, getattr(r, "ph_price_text", "—"), ph_col, ph_font, anchor="e")
-            self._t(xs[3] + cw[3], row_cy, getattr(r, "rh_price_text", "—"), rh_col, rh_font, anchor="e")
-            self._t(xs[4] + cw[4], row_cy, getattr(r, "ah_price_text", "—"), ah_col, ah_font, anchor="e")
-            self._t(xs[5], row_cy, f"{r.arrow} {r.change_text}".strip(), chg_col, f, anchor="w")
-            self._t(xs[6], row_cy, r.category, MUTED, f, anchor="w")
+            self._t(xs[1] + cw[1], row_cy, getattr(r, "ph_price_text", "—"), ph_col, ph_font, anchor="e")
+            self._t(xs[2] + cw[2], row_cy, getattr(r, "rh_price_text", "—"), rh_col, rh_font, anchor="e")
+            self._t(xs[3] + cw[3], row_cy, getattr(r, "ah_price_text", "—"), ah_col, ah_font, anchor="e")
+            self._t(xs[4], row_cy, f"{r.arrow} {r.change_text}".strip(), chg_col, f, anchor="w")
+            self._t(xs[5], row_cy, r.category, MUTED, f, anchor="w")
             if tail_txt:
-                self._t(xs[7], row_cy, tail_txt, tail_col, f, anchor="w")
-            self._t(xs[8], row_cy, f"{r.alerts} alert{'s' if r.alerts != 1 else ''}", MUTED, f, anchor="w")
+                self._t(xs[6], row_cy, tail_txt, tail_col, f, anchor="w")
+            self._t(xs[7], row_cy, f"{r.alerts} alert{'s' if r.alerts != 1 else ''}", MUTED, f, anchor="w")
             y += row_step
         if not rows:
             item = self._t(content_x1, y, "Click ⚙ or Alt+Shift+W, then + Add stock.", GREY, f)
@@ -1799,8 +1805,10 @@ class WidgetView:
         self._clock_str = clock_str
         self._clock_slot_w = f.measure(clock_str)
         if self._hover_range_symbol in self._row_range_data:
-            p, lo, hi = self._row_range_data[self._hover_range_symbol]
-            self._day_range_tip.update_if_visible(self._hover_range_symbol, p, lo, hi)
+            p, lo, hi, cname = self._row_range_data[self._hover_range_symbol]
+            self._day_range_tip.update_if_visible(
+                self._hover_range_symbol, p, lo, hi, company_name=cname
+            )
         elif self._hover_range_symbol is not None:
             self._hide_day_range_tooltip()
         if new_fetch:
@@ -1928,10 +1936,11 @@ class WidgetView:
         if sym != self._hover_range_symbol:
             self.hide_tooltip()
             self._hover_range_symbol = sym
-            p, lo, hi = self._row_range_data[sym]
+            p, lo, hi, cname = self._row_range_data[sym]
             self._day_range_tip.show(
                 sym, p, lo, hi, int(e.x_root), int(e.y_root),
                 work_area_fn=self._tooltip_work_area,
+                company_name=cname,
             )
 
     def _on_canvas_leave(self, _e=None) -> None:
@@ -2753,8 +2762,11 @@ class WidgetView:
             day_lo = (row.day_low if (row and row.day_low is not None) else None) or (t.day_low if t else None) or ss.get("day_low")
             day_hi = (row.day_high if (row and row.day_high is not None) else None) or (t.day_high if t else None) or ss.get("day_high")
             alert_badge = "ALERT" if s.symbol in flashing else None
+            disp_fn = getattr(self.ctrl, "display_name_for", None)
+            comp_name = disp_fn(s.symbol) if callable(disp_fn) else s.nickname
             out.append({
                 "symbol": s.symbol,
+                "company_name": comp_name,
                 "price": price,
                 "change_pct": pct,
                 "category": s.category,

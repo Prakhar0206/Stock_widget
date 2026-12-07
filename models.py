@@ -1,10 +1,38 @@
 """Plain data classes and constants shared by every module (no logic here)."""
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from datetime import datetime
 from decimal import Decimal
 from typing import Optional
+
+_CORP_SUFFIX_RE = re.compile(
+    r"(?:,|\s+-\s+|\s+)\s*"
+    r"(?:"
+    r"Incorporated|Inc\.?|Corporation|Corp\.?|Company|Co\.?|Limited|Ltd\.?|"
+    r"P\.?L\.?C\.?|N\.?V\.?|S\.?A\.?|AG|SE|L\.?L\.?C\.?|L\.?P\.?|"
+    r"Holdings?|Group|Class\s+[A-Z]|Common\s+Stock|Ordinary\s+Shares|"
+    r"(?:American\s+)?Depositary\s+Shares|ADS|ADR"
+    r")\.?$",
+    re.IGNORECASE,
+)
+
+
+def clean_company_name(raw: Optional[str]) -> str:
+    """Return a clean short display name stripped of trailing legal suffixes."""
+    if not isinstance(raw, str):
+        return ""
+    orig = " ".join(raw.split()).strip(" ,.-")
+    if not orig:
+        return ""
+    cur = orig
+    for _ in range(4):
+        nxt = _CORP_SUFFIX_RE.sub("", cur).strip(" ,.-")
+        if not nxt or nxt == cur:
+            break
+        cur = nxt
+    return cur or orig
 
 CATEGORIES = ("BUY", "HOLD", "SELL", "WATCH")
 LABELS = ("BUY", "HOLD", "SELL", "WATCH", "RISK")
@@ -185,6 +213,7 @@ class PriceTick:
     reg_price: Optional[Decimal] = None
     ah_price: Optional[Decimal] = None
     session_kind: Optional[str] = None
+    company_name: Optional[str] = None
 
     def age_seconds(self, now: datetime) -> int:
         ref = self.provider_time or self.fetched_at

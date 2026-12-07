@@ -351,7 +351,7 @@ def test_day_range_hover_only_hud_mini_and_card_polys_invariant(tmp_path):
         view._on_canvas_motion(type("E", (), {"y": (ry1 + ry2) / 2, "x_root": 100, "y_root": 100})())
         tip = view._day_range_tip
         assert tip.win is not None and tip.win.winfo_viewable()
-        assert tip._lbl_title.cget("text") == "AAPL · Day Range"
+        assert tip._lbl_title.cget("text") == "AAPL · Apple"
         assert tip._lbl_pct.cget("text") == "75%"
         assert tip._lbl_low.cget("text") == "L $200.00"
         assert tip._lbl_high.cget("text") == "H $210.00"
@@ -372,7 +372,7 @@ def test_day_range_hover_only_hud_mini_and_card_polys_invariant(tmp_path):
         view.mini._on_row_hover_enter(type("E", (), {"x_root": 120, "y_root": 120})(), "TTWO")
         mtip = view.mini._day_range_tip
         assert mtip.win is not None and mtip.win.winfo_viewable()
-        assert mtip._lbl_title.cget("text") == "TTWO · Day Range"
+        assert mtip._lbl_title.cget("text") == "TTWO · Take-Two"
         assert mtip._lbl_low.cget("text") == "L $200.00"
         assert mtip._lbl_high.cget("text") == "H $205.00"
 
@@ -383,12 +383,12 @@ def test_day_range_hover_only_hud_mini_and_card_polys_invariant(tmp_path):
         view._build_row_context_menu("AAPL")
         view.mini._build_row_context_menu("TTWO")
         view._on_canvas_motion(type("E", (), {"y": (ry1 + ry2) / 2, "x_root": 100, "y_root": 100})())
-        assert tip.win.winfo_viewable() and tip._lbl_title.cget("text") == "AAPL · Day Range"
+        assert tip.win.winfo_viewable() and tip._lbl_title.cget("text") == "AAPL · Apple"
         view._on_canvas_leave()
         view.mini._drag = None
         view.mini._dragging = False
         view.mini._on_row_hover_enter(type("E", (), {"x_root": 120, "y_root": 120})(), "TTWO")
-        assert mtip.win.winfo_viewable() and mtip._lbl_title.cget("text") == "TTWO · Day Range"
+        assert mtip.win.winfo_viewable() and mtip._lbl_title.cget("text") == "TTWO · Take-Two"
         view.cleanup()
     finally:
         root.destroy()

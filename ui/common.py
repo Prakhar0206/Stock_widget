@@ -103,6 +103,13 @@ def format_day_range_info(price, day_low, day_high) -> Optional[dict]:
     return {"low": lo, "high": hi, "price": px, "frac": frac, "pct": pct}
 
 
+def _cap_title_name(name: str, max_len: int = 28) -> str:
+    s = " ".join(str(name or "").split())
+    if len(s) <= max_len:
+        return s
+    return s[: max(1, max_len - 1)] + "…"
+
+
 class DayRangeTooltip:
     """Reusable hover-only Day Range micro-card for Main HUD and Mini Tracker rows."""
 
@@ -156,12 +163,20 @@ class DayRangeTooltip:
         self._lbl_high = tk.Label(self._bounds_row, text="", bg="#18181B", fg=MUTED, font=("Consolas", 8), anchor="e")
         self._lbl_high.pack(side="right")
 
-    def _populate(self, symbol: str, price, day_low, day_high) -> None:
+    def _populate(self, symbol: str, price, day_low, day_high, company_name: str = "") -> None:
         self._ensure_win()
+        cname = " ".join(str(company_name or "").split())
+        if cname.upper() == str(symbol or "").strip().upper():
+            cname = ""
+        title_base = f"{symbol} · {_cap_title_name(cname)}" if cname else ""
         info = format_day_range_info(price, day_low, day_high)
         if info is None:
-            self._lbl_title.config(text=f"{symbol} · Day range unavailable", fg=MUTED)
-            self._lbl_pct.config(text="")
+            if title_base:
+                self._lbl_title.config(text=title_base, fg=FG)
+                self._lbl_pct.config(text="No day range", fg=MUTED)
+            else:
+                self._lbl_title.config(text=f"{symbol} · Day range unavailable", fg=MUTED)
+                self._lbl_pct.config(text="", fg=ACCENT)
             if self._bar_canvas.winfo_manager():
                 self._bar_canvas.pack_forget()
             if self._bounds_row.winfo_manager():
@@ -171,8 +186,8 @@ class DayRangeTooltip:
             self._bar_canvas.pack(fill="x", pady=(4, 2))
         if not self._bounds_row.winfo_manager():
             self._bounds_row.pack(fill="x")
-        self._lbl_title.config(text=f"{symbol} · Day Range", fg=FG)
-        self._lbl_pct.config(text="Flat" if info["pct"] is None else f"{info['pct']}%")
+        self._lbl_title.config(text=title_base or f"{symbol} · Day Range", fg=FG)
+        self._lbl_pct.config(text="Flat" if info["pct"] is None else f"{info['pct']}%", fg=ACCENT)
         self._lbl_low.config(text=f"L ${info['low']:.2f}")
         self._lbl_cur.config(text="" if info["price"] is None else f"${info['price']:.2f}")
         self._lbl_high.config(text=f"H ${info['high']:.2f}")
@@ -189,10 +204,13 @@ class DayRangeTooltip:
         r = 4
         c.create_oval(dot_x - r, mid_y - r, dot_x + r, mid_y + r, fill="#F8FAFC", outline=ACCENT, width=1.5)
 
-    def show(self, symbol: str, price, day_low, day_high, x_root: int, y_root: int, *, work_area_fn=None) -> None:
+    def show(
+        self, symbol: str, price, day_low, day_high, x_root: int, y_root: int,
+        *, work_area_fn=None, company_name: str = ""
+    ) -> None:
         try:
             self.symbol = symbol
-            self._populate(symbol, price, day_low, day_high)
+            self._populate(symbol, price, day_low, day_high, company_name=company_name)
             self.win.update_idletasks()
             tw = max(1, self.win.winfo_reqwidth())
             th = max(1, self.win.winfo_reqheight())
@@ -216,13 +234,13 @@ class DayRangeTooltip:
         except tk.TclError:
             pass
 
-    def update_if_visible(self, symbol: str, price, day_low, day_high) -> None:
+    def update_if_visible(self, symbol: str, price, day_low, day_high, company_name: str = "") -> None:
         if self.symbol != symbol or self.win is None:
             return
         try:
             if not self.win.winfo_exists() or not self.win.winfo_viewable():
                 return
-            self._populate(symbol, price, day_low, day_high)
+            self._populate(symbol, price, day_low, day_high, company_name=company_name)
         except tk.TclError:
             pass
 

@@ -33,7 +33,8 @@ HEADER_H = 30
 ROW_H = 24
 ROW_GAP = 2
 PAD = 4
-WIDTH = 310
+WIDTH = 252
+MIN_WIDTH = 240
 INDICATOR_W = 14
 ALPHA = 0.92
 BORDER = "#444444"
@@ -243,6 +244,12 @@ class MiniTrackerWindow(tk.Toplevel):
         self._privacy_hidden = bool(hidden)
         self._placed = False
         self._body_h = self._content_h = 0
+        self._row_font = tkfont.Font(self, family=FONT_ROW[0], size=FONT_ROW[1])
+        self._pill_font = tkfont.Font(self, family=FONT_PILL[0], size=FONT_PILL[1], weight="bold")
+        self._current_width: int = WIDTH
+        self._sym_chars: int = 5
+        self._pct_chars: int = 9
+        self._badge_reserve: int = 0
 
         self.overrideredirect(True)
         self.protocol("WM_DELETE_WINDOW", self._close)
@@ -357,41 +364,71 @@ class MiniTrackerWindow(tk.Toplevel):
             self.refresh()
 
     # -- sizing / positioning
-    def _measure(self, x, y):
+    def _layout_metrics(self, visible: list[dict], overflow: bool = False) -> tuple[int, int, int, int]:
+        sym_chars = max(5, max((len(str(r.get("symbol") or "")) for r in visible), default=5))
+        prices = [f"{r['price']:.2f}" if r.get("price") is not None else "--" for r in visible]
+        price_chars = max(6, max((len(p) for p in prices), default=6))
+        pct_strs = [
+            f"{arrow} {pct}"
+            for r in visible
+            for arrow, _col, pct in (_fmt_row(r.get("price"), r.get("change_pct")),)
+        ]
+        pct_chars = max(9, max((len(p) for p in pct_strs), default=9))
+        badges = [f"[{r['alert']}]" for r in visible if r.get("alert")]
+
+        sym_w = self._row_font.measure("W" * sym_chars)
+        price_w = self._row_font.measure("0" * price_chars)
+        pct_w = self._row_font.measure("0" * pct_chars)
+        raw_badge_w = max((self._pill_font.measure(b) for b in badges), default=0)
+        badge_w = max(self._pill_font.measure("[ALERT]"), raw_badge_w) if badges else 0
+        badge_reserve = (badge_w + 22) if badges else 0
+
+        row_inner = 10 + sym_w + 14 + price_w + 14 + pct_w + (badge_reserve if badges else 10)
+        chrome = 2 + 2 * PAD + 2 + (INDICATOR_W if overflow else 0)
+        win_w = max(MIN_WIDTH + (INDICATOR_W if overflow else 0), row_inner + chrome)
+        return int(win_w), sym_chars, pct_chars, badge_reserve
+
+    def _measure(self, x, y, width=None):
         """-> (body_h, content_h, total_h); body is capped to the monitor's work area."""
         n = len(self._visible)
+        w = int(width or self._current_width or WIDTH)
         content_h = n * (ROW_H + ROW_GAP) - ROW_GAP if n else 2 * ROW_H
         chrome = 2 + PAD + HEADER_H + ROW_GAP + PAD
-        l, t, r, b = _work_area_for_rect(x, y, WIDTH, chrome + min(content_h, 2 * ROW_H))
+        l, t, r, b = _work_area_for_rect(x, y, w, chrome + min(content_h, 2 * ROW_H))
         max_body = max(2 * ROW_H, (b - t) - 8 - chrome)
         body_h = min(content_h, max_body)
         return body_h, content_h, chrome + body_h
 
     def _autosize(self, anchor=None):
-        """Fit height to the rows (scrolling if more than the screen holds); keep top-left."""
+        """Fit width & height to visible rows; keep top-left."""
         self.update_idletasks()
         x, y = anchor or (self.winfo_x(), self.winfo_y())
-        body_h, content_h, h = self._measure(x, y)
+        est_w, _, _, _ = self._layout_metrics(self._visible, overflow=self._overflow)
+        body_h, content_h, h = self._measure(x, y, width=est_w)
         self._body_h, self._content_h = body_h, content_h
         self._overflow = content_h > body_h
-        inner_w = WIDTH - 2 - 2 * PAD - (INDICATOR_W if self._overflow else 0)
+        cur_w, _, _, _ = self._layout_metrics(self._visible, overflow=self._overflow)
+        self._current_width = cur_w
+        inner_w = cur_w - 2 - 2 * PAD - (INDICATOR_W if self._overflow else 0)
         self.body.itemconfigure(self._rows_win, width=inner_w)
-        self.body.config(height=body_h)
+        self.body.config(width=inner_w, height=body_h)
         self.body.configure(scrollregion=(0, 0, inner_w, content_h))
         if not self._overflow:
             self.body.yview_moveto(0)
         if anchor is not None or self.winfo_viewable():
-            x, y = _clamp_to_work_area(x, y, WIDTH, h)
-        self.geometry(f"{WIDTH}x{h}+{x}+{y}")
+            x, y = _clamp_to_work_area(x, y, cur_w, h)
+        self.geometry(f"{cur_w}x{h}+{x}+{y}")
         self._update_overflow_indicators()
 
     def _place_initial(self, st):
         self.update_idletasks()
+        cur_w, _, _, _ = self._layout_metrics(self._visible, overflow=False)
+        self._current_width = cur_w
         x, y = st.get("pos_x"), st.get("pos_y")
         if x is None or y is None:
-            _, _, h = self._measure(0, 0)
+            _, _, h = self._measure(0, 0, width=cur_w)
             l, t, r, b = _primary_work_area()
-            x, y = r - WIDTH - MARGIN, b - h - MARGIN
+            x, y = r - cur_w - MARGIN, b - h - MARGIN
         self._autosize(anchor=(int(x), int(y)))
         try:
             self.update()
@@ -536,10 +573,11 @@ class MiniTrackerWindow(tk.Toplevel):
         if symbol == self._hover_range_symbol:
             return
         self._hover_range_symbol = symbol
-        p, lo, hi = self._row_range_data.get(symbol, (None, None, None))
+        p, lo, hi, cname = self._row_range_data.get(symbol, (None, None, None, ""))
         self._day_range_tip.show(
             symbol, p, lo, hi, int(e.x_root), int(e.y_root),
             work_area_fn=lambda px, py: _work_area_for_rect(px, py, 1, 1),
+            company_name=cname,
         )
 
     def _on_row_hover_leave(self, _symbol: str) -> None:
@@ -568,11 +606,17 @@ class MiniTrackerWindow(tk.Toplevel):
         self._visible = self._filtered_rows(rows)
         active_tfs = self._update_tick_flashes(self._visible)
         self._row_range_data = {
-            r["symbol"]: (r.get("price"), r.get("day_low"), r.get("day_high"))
+            r["symbol"]: (r.get("price"), r.get("day_low"), r.get("day_high"), r.get("company_name") or "")
             for r in self._visible
             if r.get("symbol")
         }
-        sig = tuple((r.get("symbol"), bool(r.get("alert"))) for r in self._visible) if self._visible else None
+        _, sym_chars, pct_chars, badge_reserve = self._layout_metrics(self._visible, overflow=False)
+        self._sym_chars = sym_chars
+        self._pct_chars = pct_chars
+        self._badge_reserve = badge_reserve
+        has_any_badge = badge_reserve > 0
+        row_sig = tuple((r.get("symbol"), bool(r.get("alert"))) for r in self._visible)
+        sig = (sym_chars, pct_chars, badge_reserve, row_sig) if self._visible else None
         can_reuse = (
             bool(self._visible)
             and sig == self._rendered_sig
@@ -589,9 +633,9 @@ class MiniTrackerWindow(tk.Toplevel):
                 price = f"{r['price']:.2f}" if r.get("price") is not None else "--"
                 w["symbol"] = r["symbol"]
                 w["frame"].config(bg=row_bg)
-                w["sym_lbl"].config(text=f"{r['symbol']:<6}", bg=row_bg, fg=FG)
-                w["price_lbl"].config(text=f"{price:>8}", bg=row_bg, fg=price_fg)
-                w["pct_lbl"].config(text=f" {arrow} {pct}", bg=row_bg, fg=color)
+                w["sym_lbl"].config(text=r["symbol"], width=sym_chars, bg=row_bg, fg=FG)
+                w["price_lbl"].config(text=price, bg=row_bg, fg=price_fg)
+                w["pct_lbl"].config(text=f"{arrow} {pct}", width=pct_chars, bg=row_bg, fg=color)
                 if w["badge_lbl"] is not None:
                     w["badge_lbl"].config(text=f"[{r['alert']}]", bg=row_bg, fg=AMBER)
                     self._badges.append(w["badge_lbl"])
@@ -615,22 +659,23 @@ class MiniTrackerWindow(tk.Toplevel):
                 row = self._chip(bg=row_bg)
                 row.pack(fill="x", pady=(ROW_GAP if i else 0, 0))
                 badge_lbl = None
-                # Pack right badge first so left columns never push it out of view.
+                # Pack right-side elements first so left columns never clip them.
                 if r.get("alert"):
                     badge_lbl = tk.Label(row, text=f"[{r['alert']}]", font=("Segoe UI", 8, "bold"),
-                                         bg=row_bg, fg=AMBER)
-                    badge_lbl.pack(side="right", padx=8)
+                                         bg=row_bg, fg=AMBER, bd=0, padx=2)
+                    badge_lbl.pack(side="right", padx=(8, 10))
                     self._badges.append(badge_lbl)
                 price = f"{r['price']:.2f}" if r.get("price") is not None else "--"
-                sym_lbl = tk.Label(row, text=f"{r['symbol']:<6}", font=FONT_ROW, bg=row_bg,
-                                   fg=FG, width=6, anchor="w")
-                sym_lbl.pack(side="left", padx=(8, 0))
-                price_lbl = tk.Label(row, text=f"{price:>8}", font=FONT_ROW, bg=row_bg,
-                                     fg=price_fg, anchor="e")
-                price_lbl.pack(side="left")
-                pct_lbl = tk.Label(row, text=f" {arrow} {pct}", font=FONT_ROW, bg=row_bg,
-                                   fg=color)
-                pct_lbl.pack(side="left")
+                pct_padx_r = 10 if not has_any_badge else (0 if badge_lbl else badge_reserve)
+                pct_lbl = tk.Label(row, text=f"{arrow} {pct}", font=FONT_ROW, bg=row_bg,
+                                   fg=color, width=pct_chars, anchor="e", bd=0, padx=0)
+                pct_lbl.pack(side="right", padx=(14, pct_padx_r))
+                sym_lbl = tk.Label(row, text=r["symbol"], font=FONT_ROW, bg=row_bg,
+                                   fg=FG, width=sym_chars, anchor="w", bd=0, padx=0)
+                sym_lbl.pack(side="left", padx=(10, 0))
+                price_lbl = tk.Label(row, text=price, font=FONT_ROW, bg=row_bg,
+                                     fg=price_fg, anchor="e", bd=0, padx=0)
+                price_lbl.pack(side="left", fill="x", expand=True, padx=(14, 0))
                 entry = {
                     "symbol": r["symbol"],
                     "frame": row,
@@ -670,8 +715,10 @@ class MiniTrackerWindow(tk.Toplevel):
                 _bind_wheel(ch, self._on_wheel)
             self._rendered_sig = sig if self._visible else None
         if self._hover_range_symbol in self._row_range_data:
-            p, lo, hi = self._row_range_data[self._hover_range_symbol]
-            self._day_range_tip.update_if_visible(self._hover_range_symbol, p, lo, hi)
+            p, lo, hi, cname = self._row_range_data[self._hover_range_symbol]
+            self._day_range_tip.update_if_visible(
+                self._hover_range_symbol, p, lo, hi, company_name=cname
+            )
         elif self._hover_range_symbol is not None:
             self._hide_day_range_tooltip()
         self._update_alert_pill()

@@ -1912,8 +1912,8 @@ def test_main_widget_header_gear_row_chips_closed_colors_and_legacy_look(tmp_pat
         for i in c.find_all():
             if c.type(i) == "text":
                 fills_by_text.setdefault(c.itemcget(i, "text"), []).append(c.itemcget(i, "fill").upper())
-        assert fills_by_text["AAPL"] == [CLOSED_FG.upper(), MUTED.upper()]
-        assert fills_by_text["NVDA"] == [CLOSED_FG.upper(), MUTED.upper()]
+        assert fills_by_text["AAPL"] == [CLOSED_FG.upper()]
+        assert fills_by_text["NVDA"] == [CLOSED_FG.upper()]
         assert fills_by_text["201.00"] == [CLOSED_FG.upper()]
         assert fills_by_text["207.00"] == [CLOSED_FG.upper()]
         assert fills_by_text["207.50"] == [CLOSED_FG.upper()]
@@ -1948,7 +1948,7 @@ def test_main_widget_header_gear_row_chips_closed_colors_and_legacy_look(tmp_pat
         for i in c.find_all():
             if c.type(i) == "text":
                 live_fills.setdefault(c.itemcget(i, "text"), []).append(c.itemcget(i, "fill").upper())
-        assert live_fills["AAPL"] == [FG.upper(), MUTED.upper()]
+        assert live_fills["AAPL"] == [FG.upper()]
         assert live_fills["201.00"] == [MUTED.upper()]
         assert live_fills["207.50"] == [FG.upper()]
         assert live_fills["208.00"] == [MUTED.upper()]

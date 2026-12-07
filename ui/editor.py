@@ -1435,7 +1435,7 @@ class AddStockDialog(tk.Toplevel):
         button(g, "Check price", self._check).grid(row=0, column=2, padx=6)
         self.lbl_status = label(g, "", fg=MUTED, wraplength=320, justify="left")
         self.lbl_status.grid(row=1, column=1, columnspan=3, sticky="w")
-        label(g, "Nickname").grid(row=2, column=0, sticky="w", pady=2)
+        label(g, "Name (auto)").grid(row=2, column=0, sticky="w", pady=2)
         entry(g, self.v_nick, 20).grid(row=2, column=1, columnspan=2, sticky="w")
         label(g, "Category").grid(row=3, column=0, sticky="w", pady=2)
         menu(g, self.v_cat, CATEGORIES, width=8).grid(row=3, column=1, sticky="w")
@@ -1493,7 +1493,11 @@ class AddStockDialog(tk.Toplevel):
             self.btn_add.config(state="disabled")
             return
         self._checked = sym
-        self.lbl_status.config(text=f"{sym}: {tick.price:.2f} ({tick.source})", fg=GREEN)
+        auto_name = (getattr(tick, "company_name", None) or "").strip()
+        if auto_name and not self.v_nick.get().strip():
+            self.v_nick.set(auto_name)
+        name_part = f" ({auto_name})" if auto_name else ""
+        self.lbl_status.config(text=f"{sym}{name_part}: {tick.price:.2f} ({tick.source})", fg=GREEN)
         self.btn_add.config(state="normal")
 
     def _add(self):

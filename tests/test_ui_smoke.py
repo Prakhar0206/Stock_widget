@@ -787,14 +787,20 @@ def test_m20_refresh_skips_redundant_redraw_preserves_pulse_and_caps_height_and_
     assert deletes == []
     assert any("09:32 ET" in txt or "15:02" in txt or "20:32 IST" in txt for txt in texts(view.canvas))
 
-    # Long nickname is capped cleanly with ellipsis
+    # Nickname column is omitted from Main HUD (ticker-only); long names are capped cleanly on hover
     stk = ctrl.stock("AAPL")
     stk.nickname = "VeryLongAppleCorporationNicknameThatWouldOverflow"
     ctrl.update_stock(stk)
     view.render()
     rendered_texts = texts(view.canvas)
-    assert any(t.endswith("…") and len(t) <= 16 for t in rendered_texts)
     assert not any(t == stk.nickname for t in rendered_texts)
+    assert not any("VeryLongApple" in t for t in rendered_texts)
+    ry1, ry2, sym = view._row_hitboxes[0]
+    assert sym == "AAPL"
+    view._on_canvas_motion(type("E", (), {"y": (ry1 + ry2) / 2, "x_root": 100, "y_root": 100})())
+    hover_title = view._day_range_tip._lbl_title.cget("text")
+    assert hover_title.startswith("AAPL · ") and hover_title.endswith("…") and len(hover_title) <= 35
+    view._on_canvas_leave()
 
     # Main-widget height is capped to target monitor work area height
     for i in range(15):

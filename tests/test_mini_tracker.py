@@ -915,13 +915,15 @@ def test_l13_width_gutter_sole_delete_empty_dbl_clamp_and_idle_flash_timer(tk_ap
     )
     try:
         win.update()
-        assert mini_tracker.WIDTH >= 300
+        idle_w = win._current_width
+        assert idle_w < 285
         assert win._flash_job is None
 
-        # When [ALERT] badge appears, % change is not clipped and _flash_job activates
+        # When [ALERT] badge appears, Mini Tracker expands so % change is not clipped and _flash_job activates
         rows[0]["alert"] = "ALERT"
         win.refresh()
         win.update()
+        assert win._current_width > idle_w
         assert win._flash_job is not None
         w0 = win._row_widgets[0]
         assert w0["pct_lbl"].winfo_x() + w0["pct_lbl"].winfo_width() <= w0["badge_lbl"].winfo_x()
@@ -959,6 +961,6 @@ def test_l13_width_gutter_sole_delete_empty_dbl_clamp_and_idle_flash_timer(tk_ap
         win.update()
         assert win._overflow is True
         rows_win_w = int(float(win.body.itemcget(win._rows_win, "width")))
-        assert rows_win_w <= mini_tracker.WIDTH - 2 - 2 * mini_tracker.PAD - mini_tracker.INDICATOR_W
+        assert rows_win_w <= win._current_width - 2 - 2 * mini_tracker.PAD - mini_tracker.INDICATOR_W
     finally:
         win.destroy()

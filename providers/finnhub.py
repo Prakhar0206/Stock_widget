@@ -34,7 +34,7 @@ from typing import Callable, Optional
 from urllib.parse import quote
 
 from market_clock import ET, MarketCalendar
-from models import OHLCBar, PriceTick
+from models import OHLCBar, PriceTick, clean_company_name
 from providers.base import (MalformedResponse, NetworkFailure, ProviderError, QuoteProvider,
                             RateLimited)
 
@@ -846,11 +846,14 @@ class FinnhubProvider(QuoteProvider):
         ah_price, ah_ts = _extract("postMarketPrice", "postMarketTime", "post",
                                    allow_outside_window=(self.current_session == "CLOSED"))
         prev_close = _pos_dec(meta.get("chartPreviousClose")) or _pos_dec(meta.get("previousClose"))
+        raw_name = meta.get("shortName") or meta.get("longName")
+        comp_name = clean_company_name(raw_name) or None
         return {
             "pre_price": pre_price, "pre_ts": pre_ts,
             "reg_price": reg_price, "reg_ts": reg_ts,
             "ah_price": ah_price, "ah_ts": ah_ts,
             "prev_close": prev_close,
+            "company_name": comp_name,
         }
 
     def _apply_yahoo_extended(self, sym: str, tick: PriceTick) -> PriceTick:
@@ -944,6 +947,8 @@ class FinnhubProvider(QuoteProvider):
                 "ah_price": ah_price,
                 "session_kind": sess,
             })
+        if hasattr(tick, "company_name"):
+            kwargs["company_name"] = ext.get("company_name") or getattr(tick, "company_name", None)
         return replace(tick, **kwargs)
 
     def fetch_market_status(self) -> Optional[dict]:
