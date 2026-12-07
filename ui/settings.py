@@ -1197,7 +1197,5 @@ class FirstRunKeyDialog(tk.Toplevel):
                 done(None, exc)
 
     def _close(self) -> None:
-        if getattr(self, "_opacity_dirty", False):
-            self._on_appearance_commit()
         if self.winfo_exists():
             self.destroy()

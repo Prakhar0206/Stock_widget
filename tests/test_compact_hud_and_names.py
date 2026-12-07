@@ -305,7 +305,7 @@ def test_main_hud_row_double_click_opens_edit_and_hotkeys_dispatch(tmp_path, mon
     finally:
         root.destroy()
 
-    # Global hotkeys include Alt+Shift+R (Restart) and Alt+Shift+T (Toggle Mini Tracker) and pump dispatches them
+    # Global hotkeys include Ctrl+Alt+Shift+R (Restart) and Alt+Shift+T (Toggle Mini Tracker) and pump dispatches them
     import desktop_layer as dl
     import main as main_mod
     import scheduler as sched_mod

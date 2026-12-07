@@ -1858,6 +1858,7 @@ class WidgetView:
         if self.hidden:
             self.set_hidden(False)
         self.hide_tooltip()
+        self._hide_row_popover()
         if self.inbox_dlg is not None:
             try:
                 if self.inbox_dlg.winfo_exists():
