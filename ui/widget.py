@@ -12,7 +12,7 @@ from ui.common import (ACCENT, AMBER, BG, BG2, BTN, DIM, FG, GREEN, GREY,
                        MUTED, RED, TRANSPARENT_KEY, StockRowPopover, button, label)
 from ui.editor import AddStockDialog, AlertDialog, ApiKeysStatusDialog, ChoiceDialog, StockEditor
 from ui.inbox import AlertInboxDialog
-from ui.mini_tracker import MiniTrackerWindow, rounded_rect_points
+from ui.mini_tracker import MiniTrackerWindow, StockFilterDialog, rounded_rect_points
 from ui.settings import FirstRunKeyDialog, SettingsDialog
 from market_clock import utcnow
 
@@ -863,6 +863,7 @@ class WidgetView:
         self._hb_dim = False
         self.tooltips: dict[str, str] = {}         # canvas tag -> tooltip text
         self._bound_tooltip_tags: set[str] = set()
+        self._filter_items: dict | None = None
         self._inbox_items: dict | None = None
         self._gear_items: dict | None = None
         self._row_hitboxes: list[tuple[float, float, str]] = []
@@ -871,6 +872,9 @@ class WidgetView:
         self._tick_flash_job: str | None = None
         self._row_range_data: dict[str, tuple] = {}
         self._row_popover = StockRowPopover(self.root)
+        self._filter_dlg: StockFilterDialog | None = None
+        self._filter_prev_known_symbols: set[str] = set()
+        self._filter_empty_by_deletion: bool = False
         self._active_tooltip_tag: str | None = None
         self._tip_win: tk.Toplevel | None = None
         self._tip_lbl: tk.Label | None = None
@@ -938,6 +942,7 @@ class WidgetView:
     def _on_quote_changed(self) -> None:
         if self._cleaned_up or not self._root_exists():
             return
+        self._sync_filter_dialog()
         self._refresh_mini()
         self._refresh_inbox_prices()
 
@@ -987,6 +992,7 @@ class WidgetView:
                 pass
         self._flash_jobs.clear()
         self._hide_row_popover()
+        self._close_main_filter()
         if getattr(self, "_row_popover", None) is not None:
             self._row_popover.destroy()
         if getattr(self, "_onboarding_dlg", None) is not None:
@@ -1038,6 +1044,7 @@ class WidgetView:
         else:
             self.hide_tooltip()
             self._hide_row_popover()
+            self._close_main_filter()
             if self.hidden and self._pulse_job is not None:
                 try:
                     self.root.after_cancel(self._pulse_job)
@@ -1143,8 +1150,139 @@ class WidgetView:
             self._tick_flash.clear()
         self._schedule_tick_flash_clear()
 
+    def _main_filter_state(self) -> dict:
+        fn = getattr(self.ctrl, "get_main_filter_state", None)
+        if callable(fn):
+            try:
+                st = fn()
+                if isinstance(st, dict):
+                    return {
+                        "category_filter": str(st.get("category_filter", "ALL")).upper(),
+                        "selected_symbols": list(st.get("selected_symbols") or []),
+                    }
+            except Exception:
+                pass
+        return {"category_filter": "ALL", "selected_symbols": []}
+
+    def _set_main_filter_state(self, patch: dict) -> None:
+        fn = getattr(self.ctrl, "set_main_filter_state", None)
+        if callable(fn):
+            try:
+                fn(patch)
+            except Exception:
+                pass
+
+    def _main_filter_active(self, st: dict | None = None) -> bool:
+        data = st if st is not None else self._main_filter_state()
+        return bool(
+            str(data.get("category_filter", "ALL")).upper() != "ALL"
+            or data.get("selected_symbols")
+            or self._filter_empty_by_deletion
+        )
+
+    @staticmethod
+    def _main_filter_tooltip(is_active: bool, shown: int, total: int) -> str:
+        if is_active:
+            return f"Filtered: {shown} of {total} stocks shown (click to edit)"
+        return "Filter stocks (showing all)"
+
+    def _filtered_main_rows(self, all_rows: list) -> list:
+        st = self._main_filter_state()
+        sel = list(st.get("selected_symbols") or [])
+        cat = str(st.get("category_filter", "ALL")).upper()
+        known = {r.symbol for r in all_rows}
+        if sel:
+            self._filter_empty_by_deletion = False
+            if all_rows:
+                pruned = [s for s in sel if s in known]
+                if pruned != sel:
+                    if not pruned and any(s in self._filter_prev_known_symbols for s in sel):
+                        self._filter_empty_by_deletion = True
+                    self._set_main_filter_state({"selected_symbols": pruned})
+                    sel = pruned
+        if all_rows:
+            self._filter_prev_known_symbols = known
+        rows = list(all_rows)
+        if sel:
+            sel_set = set(sel)
+            rows = [r for r in rows if r.symbol in sel_set]
+        elif self._filter_empty_by_deletion:
+            rows = []
+        if cat != "ALL":
+            rows = [r for r in rows if (r.category or "").upper() == cat]
+        return rows
+
+    def _filter_rows_for_dialog(self) -> list[dict]:
+        return [{"symbol": s.symbol, "category": s.category} for s in self.ctrl.wl.symbols]
+
+    def _sync_filter_dialog(self) -> None:
+        dlg = getattr(self, "_filter_dlg", None)
+        if dlg is not None:
+            try:
+                if dlg.winfo_exists():
+                    dlg.sync_rows(self._filter_rows_for_dialog())
+                    return
+            except tk.TclError:
+                pass
+            self._filter_dlg = None
+
+    def _close_main_filter(self) -> None:
+        dlg = getattr(self, "_filter_dlg", None)
+        self._filter_dlg = None
+        if dlg is not None:
+            try:
+                if dlg.winfo_exists():
+                    dlg.destroy()
+            except tk.TclError:
+                pass
+
+    def open_main_filter(self) -> None:
+        if self.moving or self.editing or self.hidden:
+            return
+        self.hide_tooltip()
+        self._hide_row_popover()
+        dlg = getattr(self, "_filter_dlg", None)
+        if dlg is not None:
+            try:
+                if dlg.winfo_exists():
+                    dlg.lift()
+                    dlg.focus_force()
+                    return
+            except tk.TclError:
+                pass
+            self._filter_dlg = None
+
+        def _apply(**kw):
+            self._filter_empty_by_deletion = False
+            self._set_main_filter_state(kw)
+            self.refresh(force=True)
+
+        alpha = min(0.96, max(0.85, float(self.look.get("opacity", 0.92))))
+        self._filter_dlg = StockFilterDialog(
+            self.root,
+            self._main_filter_state(),
+            self._filter_rows_for_dialog,
+            on_apply=_apply,
+            title="Main Widget Filter",
+            align="top",
+            alpha=alpha,
+        )
+
+    def toggle_main_filter(self) -> None:
+        dlg = getattr(self, "_filter_dlg", None)
+        if dlg is not None:
+            try:
+                if dlg.winfo_exists():
+                    self._close_main_filter()
+                    return
+            except tk.TclError:
+                pass
+            self._filter_dlg = None
+        self.open_main_filter()
+
     def _render_signature(self, strip, hv, rows, warns, flashing, unacked_n: int, mini_open: bool,
-                          tick_flashes: dict[str, str] | None = None) -> tuple:
+                          tick_flashes: dict[str, str] | None = None,
+                          filter_meta: tuple[bool, int, int] | None = None) -> tuple:
         tfs = tick_flashes if tick_flashes is not None else {}
         return (
             strip.session_icon,
@@ -1175,11 +1313,13 @@ class WidgetView:
             tuple(sorted(tfs.items())),
             unacked_n,
             mini_open,
+            filter_meta,
             self.transparent,
             self.moving,
         )
 
-    def _sync_tooltips(self, strip, hv, unacked_n: int, mini_open: bool) -> None:
+    def _sync_tooltips(self, strip, hv, unacked_n: int, mini_open: bool,
+                       filter_meta: tuple[bool, int, int] = (False, 0, 0)) -> None:
         self.tooltips["status_sun_moon"] = strip.session_tooltip
         self.tooltips["status_heartbeat"] = strip.heartbeat_tooltip
         self.tooltips["status_clocks"] = f"{strip.session_tooltip} · {strip.heartbeat_tooltip}"
@@ -1190,6 +1330,8 @@ class WidgetView:
             self.tooltips["status_problem_overflow"] = strip.overflow_tooltip or f"{strip.overflow_count} more problem(s)"
         if hv.muted:
             self.tooltips["status_muted"] = "Alerts muted"
+        f_active, shown_n, total_n = filter_meta
+        self.tooltips["status_main_filter"] = self._main_filter_tooltip(f_active, shown_n, total_n)
         self.tooltips["status_inbox_badge"] = (
             f"Alerts Inbox: {unacked_n} unacknowledged" if unacked_n > 0 else "Alerts Inbox (all caught up)"
         )
@@ -1225,13 +1367,16 @@ class WidgetView:
                 now = self.now_fn()
                 strip = self.ctrl.status_strip(now)
                 hv = self.ctrl.header(now)
-                rows = self.ctrl.row_views(now)
+                all_rows = self.ctrl.row_views(now)
+                rows = self._filtered_main_rows(all_rows)
+                filter_meta = (self._main_filter_active(), len(rows), len(all_rows))
                 warns = self.ctrl.all_warnings()
                 flashing = self.flashing()
                 unacked_n = self._unacked_count()
                 mini_open = self.mini_open
                 sig = self._render_signature(
-                    strip, hv, rows, warns, flashing, unacked_n, mini_open, self._active_tick_flashes()
+                    strip, hv, rows, warns, flashing, unacked_n, mini_open,
+                    self._active_tick_flashes(), filter_meta,
                 )
                 clock_str = f"{hv.ist}  |  {hv.ny}"
                 if sig == self._last_render_sig:
@@ -1249,13 +1394,15 @@ class WidgetView:
                             self._row_popover.update_if_visible(psym, p, lo, hi, company_name=cname)
                         else:
                             self._hide_row_popover()
+                    self._sync_filter_dialog()
                     if self._update_clock_in_place(clock_str) or self._pulse_job is not None:
-                        self._sync_tooltips(strip, hv, unacked_n, mini_open)
+                        self._sync_tooltips(strip, hv, unacked_n, mini_open, filter_meta)
                         if not self.hidden:
                             self._refresh_mini()
                             self._refresh_inbox_prices()
                         return
             self.render()
+            self._sync_filter_dialog()
         if not self.hidden:
             self._refresh_mini()
             self._refresh_inbox_prices()
@@ -1277,6 +1424,12 @@ class WidgetView:
             c.tag_bind(tag, "<Enter>", lambda e, t=tag: self.show_tooltip(t, e))
             c.tag_bind(tag, "<Leave>", lambda _e, t=tag: self.hide_tooltip(t))
             self._bound_tooltip_tags.add(tag)
+
+        c.tag_bind("status_main_filter", "<Enter>", self._on_filter_enter)
+        c.tag_bind("status_main_filter", "<Leave>", self._on_filter_leave)
+        c.tag_bind("status_main_filter", "<ButtonPress-1>", self._on_filter_press)
+        c.tag_bind("status_main_filter", "<ButtonRelease-1>", self._on_filter_release)
+        self._bound_tooltip_tags.add("status_main_filter")
 
         c.tag_bind("status_inbox_badge", "<Enter>", self._on_inbox_enter)
         c.tag_bind("status_inbox_badge", "<Leave>", self._on_inbox_leave)
@@ -1508,7 +1661,11 @@ class WidgetView:
         c, lk, f, fb = self.canvas, self.look, self.f, self.fb
         strip = self.ctrl.status_strip(now)
         hv = self.ctrl.header(now)
-        rows = self.ctrl.row_views(now)
+        all_rows = self.ctrl.row_views(now)
+        rows = self._filtered_main_rows(all_rows)
+        filter_active = self._main_filter_active()
+        shown_n, total_n = len(rows), len(all_rows)
+        filter_meta = (filter_active, shown_n, total_n)
         warns = self.ctrl.all_warnings()
 
         # Cancel any in-flight pulse before clearing canvas
@@ -1527,6 +1684,7 @@ class WidgetView:
         self.tooltips.clear()
         self._row_hitboxes.clear()
         self._row_range_data.clear()
+        self._filter_items = None
         self._inbox_items = None
         self._gear_items = None
         pad, gap = lk["padding"], 10
@@ -1640,7 +1798,12 @@ class WidgetView:
             self._bind_tooltip(mtag, "Alerts muted")
             hx = c.bbox(m_item)[2] + 8
 
-        # 5. Inbox badge + Mini Tracker switch + Settings gear: reserve room now, draw right-aligned
+        # 5. Filter button + Inbox badge + Mini Tracker switch + Settings gear: reserve room now, draw right-aligned
+        filter_gap = 6
+        if filter_active:
+            filter_w = max(44, 18 + self.fs.measure(f"{shown_n}/{total_n}") + 8)
+        else:
+            filter_w = 22
         unacked_n = self._unacked_count()
         inbox_txt = f"🔔 {unacked_n}" if unacked_n > 0 else "🔔"
         inbox_w = max(22, self.fs.measure(inbox_txt) + 12)
@@ -1648,7 +1811,7 @@ class WidgetView:
         mini_open = self.mini_open
         gear_w, gear_gap = 16, 5
         mini_w = self.fs.measure("Mini") + 6 + TOGGLE_W
-        hx_end = hx + inbox_gap + inbox_w + TOGGLE_GAP + mini_w + 4 + gear_gap + gear_w
+        hx_end = hx + inbox_gap + filter_w + filter_gap + inbox_w + TOGGLE_GAP + mini_w + 4 + gear_gap + gear_w
 
         y = hdr_y2 + 4
         strip_div_y = y
@@ -1764,7 +1927,8 @@ class WidgetView:
             self._t(xs[7], row_cy, f"{r.alerts} alert{'s' if r.alerts != 1 else ''}", MUTED, f, anchor="w")
             y += row_step
         if not rows:
-            item = self._t(content_x1, y, "Click ⚙ or Alt+Shift+W, then + Add stock.", GREY, f)
+            empty_msg = "No stocks matching filter" if all_rows else "Click ⚙ or Alt+Shift+W, then + Add stock."
+            item = self._t(content_x1, y, empty_msg, GREY, f)
             table_w = max(table_w, c.bbox(item)[2] - content_x1)
             y += lh
         inner_w = max(360, table_w, hx_end - content_x1)
@@ -1790,6 +1954,8 @@ class WidgetView:
         gear_x2 = card_x2 - inner_pad
         mini_x1 = gear_x2 - gear_w - gear_gap - mini_w - 4
         inbox_x2 = mini_x1 - 8
+        filter_x2 = inbox_x2 - inbox_w - filter_gap
+        self._draw_main_filter_btn(filter_x2, header_mid, filter_w, filter_active, shown_n, total_n)
         self._draw_inbox_badge(inbox_x2, header_mid, inbox_w, unacked_n)
         self._draw_mini_toggle(mini_x1, header_mid, mini_open)
         self._draw_settings_gear(gear_x2, header_mid, gear_w)
@@ -1797,7 +1963,7 @@ class WidgetView:
         bw = 0 if self.transparent else 1
         self.layer.fit(total_w + 2 * bw, total_h + 2 * bw)
         self._last_render_sig = self._render_signature(
-            strip, hv, rows, warns, flashing, unacked_n, mini_open, active_tfs
+            strip, hv, rows, warns, flashing, unacked_n, mini_open, active_tfs, filter_meta
         )
         self._clock_str = clock_str
         self._clock_slot_w = f.measure(clock_str)
@@ -1900,6 +2066,8 @@ class WidgetView:
         return [
             (f"Open Chart ({symbol}) ↗", lambda s=symbol: self.open_chart(s)),
             (f"Edit {symbol}...", lambda s=symbol: self.open_stock_editor(s)),
+            None,
+            ("Filter...", self.open_main_filter),
         ]
 
     def _on_canvas_left_press(self, _e=None) -> None:
@@ -1989,6 +2157,12 @@ class WidgetView:
                 pass
         if self.mini_open and callable(getattr(self.mini, "set_opacity", None)):
             self.mini.set_opacity(float(lk.get("opacity", 0.92)))
+        if self._filter_dlg is not None:
+            try:
+                if self._filter_dlg.winfo_exists():
+                    self._filter_dlg.set_opacity(min(0.96, max(0.85, float(lk.get("opacity", 0.92)))))
+            except tk.TclError:
+                pass
         self._last_render_sig = None
         if not self.editing and (not self.hidden or self.peeking):
             self.render()
@@ -2023,6 +2197,94 @@ class WidgetView:
             alert = next((a for a in stock.alerts if a.id == alert_id), None) if stock else None
             if alert is not None:
                 self.panel.editor._open_alert(alert)
+
+    def _on_filter_enter(self, e) -> None:
+        if self.moving:
+            return
+        self.show_tooltip("status_main_filter", e)
+        c = self.canvas
+        items = self._filter_items
+        try:
+            c.config(cursor="hand2")
+            if items:
+                c.itemconfig(items["icon"], fill="#FFFFFF")
+                if items["lbl"] is not None:
+                    c.itemconfig(items["lbl"], fill="#FFFFFF")
+                if not self.transparent:
+                    c.itemconfig(items["bg"], fill="#1E3A8A" if items["is_active"] else BTN)
+        except tk.TclError:
+            pass
+
+    def _on_filter_leave(self, _e) -> None:
+        if self.moving:
+            return
+        self.hide_tooltip("status_main_filter")
+        c = self.canvas
+        items = self._filter_items
+        try:
+            c.config(cursor="")
+            if items:
+                c.itemconfig(items["icon"], fill=items["fg"])
+                if items["lbl"] is not None:
+                    c.itemconfig(items["lbl"], fill=items["fg"])
+                if not self.transparent:
+                    c.itemconfig(items["bg"], fill=items["base_fill"])
+        except tk.TclError:
+            pass
+
+    def _on_filter_press(self, _e):
+        if self.moving:
+            return None
+        self._hide_row_popover()
+        return "break"
+
+    def _on_filter_release(self, e) -> None:
+        if self.moving or self.hidden:
+            return
+        bbox = self.canvas.bbox("status_main_filter")
+        if bbox and bbox[0] <= e.x <= bbox[2] and bbox[1] <= e.y <= bbox[3]:
+            self.hide_tooltip()
+            self.toggle_main_filter()
+
+    def _draw_main_filter_btn(self, x2: int, cy: int, w: int, is_active: bool, shown: int, total: int) -> None:
+        c, tag = self.canvas, "status_main_filter"
+        fx1, fx2 = x2 - w, x2
+        fy1, fy2 = cy - 9, cy + 9
+        base_fill = "" if self.transparent else ("#172554" if is_active else BG2)
+        bg_poly = c.create_polygon(
+            rounded_rect_points(fx1, fy1, fx2, fy2, 4), smooth=True,
+            fill=base_fill, outline="", width=0,
+            tags=(tag, "main_filter_bg"),
+        )
+        fg = (ACCENT if self.transparent else "#93C5FD") if is_active else MUTED
+        ix = (fx1 + 10) if is_active else ((fx1 + fx2) // 2)
+        funnel_pts = [
+            ix - 5, cy - 4,
+            ix + 5, cy - 4,
+            ix + 1, cy,
+            ix + 1, cy + 4,
+            ix - 1, cy + 4,
+            ix - 1, cy,
+        ]
+        icon_poly = c.create_polygon(
+            funnel_pts, fill=fg, outline="",
+            tags=(tag, "main_filter_icon"),
+        )
+        lbl_id = None
+        if is_active:
+            lbl_id = c.create_text(
+                ix + 8, cy, text=f"{shown}/{total}", fill=fg,
+                font=self.fs, anchor="w", tags=(tag, "main_filter_label"),
+            )
+        self._filter_items = {
+            "bg": bg_poly,
+            "icon": icon_poly,
+            "lbl": lbl_id,
+            "fg": fg,
+            "base_fill": base_fill,
+            "is_active": is_active,
+        }
+        self._bind_tooltip(tag, self._main_filter_tooltip(is_active, shown, total))
 
     def _on_inbox_enter(self, e) -> None:
         if self.moving:
@@ -2247,6 +2509,7 @@ class WidgetView:
             self.set_hidden(False)
         self.hide_tooltip()
         self._hide_row_popover()
+        self._close_main_filter()
         self.layer.set_interactive(True)
         self.canvas.pack_forget()
         self.root.configure(bg=BG)
@@ -2317,6 +2580,7 @@ class WidgetView:
             self.set_hidden(False)
         self.hide_tooltip()
         self._hide_row_popover()
+        self._close_main_filter()
         was_editing = self.editing
         if was_editing:
             self._destroy_edit_panel()
@@ -2632,6 +2896,7 @@ class WidgetView:
                 self._pulse_job = None
             self.hide_tooltip()
             self._hide_row_popover()
+            self._close_main_filter()
             self.hidden = True
             if self.inbox_dlg is not None:
                 try:

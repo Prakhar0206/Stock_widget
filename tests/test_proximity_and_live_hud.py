@@ -375,7 +375,7 @@ def test_day_range_hover_only_hud_mini_and_card_polys_invariant(tmp_path):
             if view.canvas.type(i) == "polygon"
             and not any(
                 view.canvas.gettags(i) and tag in str(view.canvas.gettags(i))
-                for tag in ("mini_toggle", "inbox_badge", "settings_gear")
+                for tag in ("mini_toggle", "inbox_badge", "settings_gear", "main_filter")
             )
         ]
         assert len(card_polys) == 3

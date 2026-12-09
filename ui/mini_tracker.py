@@ -926,16 +926,18 @@ class MiniTrackerWindow(tk.Toplevel):
 class MiniTrackerSettingsDialog(tk.Toplevel):
     """Dark panel filter dialog matching the main widget. Scrolls on long watchlists."""
 
-    def __init__(self, parent, state, get_rows, on_apply):
+    def __init__(self, parent, state, get_rows, on_apply, *,
+                 title: str = "Mini Tracker Filter", align: str = "bottom", alpha: float = 0.95):
         super().__init__(parent, bg=BG)
         self._on_apply = on_apply
         self._drag = None
+        self._alpha = max(0.5, min(1.0, float(alpha)))
         self.overrideredirect(True)
         try:
             self.attributes("-topmost", True)
         except tk.TclError:
             pass
-        apply_panel_style(self, 0.95)
+        apply_panel_style(self, self._alpha)
 
         self.card = tk.Frame(self, bg=BG, highlightthickness=1,
                              highlightbackground=BORDER, highlightcolor=BORDER)
@@ -950,7 +952,7 @@ class MiniTrackerSettingsDialog(tk.Toplevel):
                        highlightbackground=BORDER, highlightcolor=BORDER)
         hdr.pack(fill="x", padx=PAD, pady=(PAD, 6))
         hdr.pack_propagate(False)
-        title_lbl = tk.Label(hdr, text="Mini Tracker Filter", font=FONT_UI, bg=BG2, fg=FG)
+        title_lbl = tk.Label(hdr, text=title, font=FONT_UI, bg=BG2, fg=FG)
         title_lbl.pack(side="left", padx=(8, 0))
         close_btn = tk.Label(hdr, text="✕", font=FONT_ICON, bg=BG2, fg=MUTED,
                              cursor="hand2", padx=7)
@@ -1026,12 +1028,20 @@ class MiniTrackerSettingsDialog(tk.Toplevel):
         self.list_canvas.config(height=self._list_h)
         self.update_idletasks()
         h = self.winfo_reqheight()
-        y0 = max(t, parent.winfo_y() + parent.winfo_height() - h)
+        if align == "top":
+            y0 = max(t, parent.winfo_y())
+        else:
+            y0 = max(t, parent.winfo_y() + parent.winfo_height() - h)
         x0, y0 = _clamp_to_work_area(x0, y0, w, h)
         self.geometry(f"{w}x{h}+{x0}+{y0}")
         self._update_overflow_indicators()
         self.bind("<Escape>", lambda e: self.destroy())
         self.focus_force()
+
+    def set_opacity(self, alpha: float) -> None:
+        self._alpha = max(0.5, min(1.0, float(alpha)))
+        if self.winfo_exists():
+            apply_panel_style(self, self._alpha)
 
     def _list_viewport_h(self):
         h = self.list_canvas.winfo_height()
@@ -1153,3 +1163,6 @@ class MiniTrackerSettingsDialog(tk.Toplevel):
         self._update_count()
         self._on_apply(category_filter=self.cat.get(),
                        selected_symbols=[s for s, v in self.vars.items() if v.get()])
+
+
+StockFilterDialog = MiniTrackerSettingsDialog

@@ -32,6 +32,8 @@ log = logging.getLogger("saw.app")
 DEFAULT_SESSION_ALERTS = {"enabled": False, "scope": "rh", "chime": True, "notification": True}
 DEFAULT_PROXIMITY_ALERTS = {"enabled": False, "threshold_pct": 1, "chime": True, "notification": True}
 VALID_PROXIMITY_THRESHOLDS = (1, 2, 3)
+DEFAULT_MAIN_FILTER = {"category_filter": "ALL", "selected_symbols": []}
+VALID_FILTER_CATEGORIES = ("ALL", "SELL", "HOLD", "BUY", "WATCH")
 STATE_SAVE_INTERVAL_S = 30.0
 
 
@@ -1528,6 +1530,37 @@ class AppController:
         st.update(patch)
         st.pop("pinned", None)
         self._save_state()
+
+    @staticmethod
+    def _normalize_filter_state(raw: object) -> dict:
+        data = raw if isinstance(raw, dict) else {}
+        cat = str(data.get("category_filter", DEFAULT_MAIN_FILTER["category_filter"])).strip().upper()
+        if cat not in VALID_FILTER_CATEGORIES:
+            cat = "ALL"
+        raw_syms = data.get("selected_symbols")
+        sel: list[str] = []
+        if isinstance(raw_syms, (list, tuple)):
+            seen: set[str] = set()
+            for item in raw_syms:
+                if not isinstance(item, str):
+                    continue
+                sym = item.strip().upper()
+                if sym and sym not in seen:
+                    seen.add(sym)
+                    sel.append(sym)
+        return {"category_filter": cat, "selected_symbols": sel}
+
+    def get_main_filter_state(self) -> dict:
+        return self._normalize_filter_state(self.engine.state.get("main_filter"))
+
+    def set_main_filter_state(self, patch: dict) -> dict:
+        cur = self.get_main_filter_state()
+        if isinstance(patch, dict):
+            cur.update(patch)
+        clean = self._normalize_filter_state(cur)
+        self.engine.state["main_filter"] = dict(clean)
+        self._save_state()
+        return clean
 
     def get_widget_position(self) -> Optional[tuple[int, int]]:
         raw = self.engine.state.get("widget_position")

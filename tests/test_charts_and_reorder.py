@@ -304,7 +304,7 @@ def test_hud_and_mini_tracker_right_click_context_menus(tmp_path, monkeypatch):
             if view.canvas.type(i) == "polygon"
             and not any(
                 view.canvas.gettags(i) and tag in str(view.canvas.gettags(i))
-                for tag in ("mini_toggle", "inbox_badge", "settings_gear")
+                for tag in ("mini_toggle", "inbox_badge", "settings_gear", "main_filter")
             )
         ]
         assert len(card_polys) == 3
@@ -318,7 +318,12 @@ def test_hud_and_mini_tracker_right_click_context_menus(tmp_path, monkeypatch):
         ev_hud = type("E", (), {"y": (ry1 + ry2) / 2, "x_root": 140, "y_root": 180})()
         assert view._on_canvas_right_click(ev_hud) == "break"
         assert view._row_popover.is_open
-        assert view._row_popover.action_labels() == ["Open Chart (TTWO) ↗", "Edit TTWO..."]
+        assert view._row_popover.action_labels() == [
+            "Open Chart (TTWO) ↗",
+            "Edit TTWO...",
+            "---",
+            "Filter...",
+        ]
         view._row_popover.invoke(0)
         assert not view._row_popover.is_open
         assert opened[-1] == "https://www.tradingview.com/chart/?symbol=TTWO"
