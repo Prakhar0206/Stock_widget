@@ -464,3 +464,210 @@ def test_settings_dialog_proximity_and_tick_flash_controls(tmp_path):
         dlg2.destroy()
     finally:
         root.destroy()
+
+
+# ---------------------------------------------------------------------------
+# 5. Pre-Market (PH) True Range Extraction, Rollover & Popover Labeling
+# ---------------------------------------------------------------------------
+def test_finnhub_yahoo_extended_computes_true_premarket_range_and_guards_stale():
+    import json as _json
+    from providers.finnhub import FinnhubProvider
+
+    fp = FinnhubProvider("TEST_KEY")
+    try:
+        fp._uses_real_http = True
+        pre_s, pre_e = 1760428800, 1760448600
+        reg_s, reg_e = 1760448600, 1760472000
+
+        payloads = []
+
+        class _FakeResp:
+            def __init__(self, obj):
+                self.status_code = 200
+                self.text = _json.dumps(obj)
+
+        class _FakeYahoo:
+            def get(self, url, params=None, timeout=3.0):
+                return _FakeResp(payloads[-1])
+
+        fp._yahoo_s = _FakeYahoo()
+        fp._default_yahoo_s = None
+        fp._default_yahoo_get = None
+
+        # 1. Normal PRE: computes pre_low / pre_high from pre 1m bars + preMarketPrice,
+        # ignoring Finnhub's yesterday RH day_low=180 / day_high=190.
+        payloads.append({
+            "chart": {"result": [{
+                "meta": {
+                    "previousClose": 195.0,
+                    "preMarketPrice": 206.0,
+                    "preMarketTime": pre_s + 180,
+                    "regularMarketPrice": 185.0,
+                    "regularMarketTime": reg_s - 60,
+                    "currentTradingPeriod": {
+                        "pre": {"start": pre_s, "end": pre_e},
+                        "regular": {"start": reg_s, "end": reg_e},
+                        "post": {"start": reg_e, "end": reg_e + 14400},
+                    },
+                },
+                "timestamp": [pre_s + 60, pre_s + 120, pre_s + 180],
+                "indicators": {"quote": [{
+                    "high": [204.0, 205.0, 205.5],
+                    "low": [200.0, 201.5, 202.0],
+                    "close": [202.0, 203.0, 205.0],
+                }]},
+            }]}
+        })
+        fp.current_session = "PRE"
+        base_fh = _tick_range("185.00", "AAPL", T_PRE, 195, day_low=180.0, day_high=190.0)
+        t_pre = fp._apply_yahoo_extended("AAPL", base_fh)
+        assert t_pre.price == Dc("206.0")
+        assert t_pre.pre_price == Dc("206.0")
+        assert t_pre.day_low == Dc("200.0")
+        assert t_pre.day_high == Dc("206.0")
+
+        # 2. 4:00 AM ET Yahoo rollover lag: chart still has yesterday's RH bars -> do NOT reuse stale pre bars
+        fp._ext_session_cache.clear()
+        payloads.append({
+            "chart": {"result": [{
+                "meta": {
+                    "previousClose": 195.0,
+                    "preMarketPrice": 199.0,
+                    "preMarketTime": pre_s + 60,
+                    "currentTradingPeriod": {
+                        "pre": {"start": pre_s, "end": pre_e},
+                        "regular": {"start": reg_s, "end": reg_e},
+                        "post": {"start": reg_e, "end": reg_e + 14400},
+                    },
+                },
+                "timestamp": [pre_s + 60, reg_s + 60],
+                "indicators": {"quote": [{
+                    "high": [199.0, 192.0],
+                    "low": [197.0, 180.0],
+                    "close": [198.0, 190.0],
+                }]},
+            }]}
+        })
+        t_lag = fp._apply_yahoo_extended("AAPL", base_fh)
+        assert t_lag.day_low is None and t_lag.day_high is None
+
+        # 3. Yahoo returns empty/unavailable during PRE -> still clear Finnhub's yesterday day_low/day_high
+        fp._ext_session_cache.clear()
+        fp._yahoo_s = type("FailY", (), {"get": lambda *_a, **_kw: type("R", (), {"status_code": 500, "text": ""})()})()
+        t_fail = fp._apply_yahoo_extended("MSFT", _tick_range("185.00", "MSFT", T_PRE, 195, day_low=175.0, day_high=192.0))
+        assert t_fail.day_low is None and t_fail.day_high is None
+
+        # 4. REGULAR / AFTER keep Finnhub's authoritative day_low / day_high untouched
+        fp._yahoo_s = _FakeYahoo()
+        payloads.append(payloads[0])
+        fp.current_session = "REGULAR"
+        t_reg = fp._apply_yahoo_extended("AAPL", _tick_range("208.00", "AAPL", T_REG, 195, day_low=203.0, day_high=209.0))
+        assert t_reg.day_low == Dc("203.0") and t_reg.day_high == Dc("209.0")
+    finally:
+        fp.close()
+
+
+def test_app_controller_premarket_range_rollover_and_seed_stripping(tmp_path):
+    st = Store(tmp_path)
+    write(st.watchlist_path, EXAMPLE)
+    # Simulate persisted yesterday (2026-10-13) Regular Hours range in state.json
+    st.save_state({
+        "symbols": {
+            "AAPL": {
+                "session_date": "2026-10-13",
+                "day_low": "180.00",
+                "day_high": "190.00",
+                "day_range_session": "REGULAR",
+                "last_price": "188.00",
+            }
+        }
+    })
+    clock = [T_PRE]
+    notifier = Notifier(Config(), NullBackends(), None, lambda: clock[0])
+    ctrl = AppController(Config(), st, MockProvider({}), notifier, now_fn=lambda: clock[0])
+
+    # Before first PRE tick arrives, yesterday's RH range must NOT leak into next-day PRE
+    rv_before = next(r for r in ctrl.row_views(T_PRE) if r.symbol == "AAPL")
+    assert rv_before.day_low is None and rv_before.day_high is None
+
+    # PRE tick sets today's PRE range
+    pre_tick = replace(_tick_range("203.00", "AAPL", T_PRE, 200, day_low=201.0, day_high=205.0), session_kind="PRE")
+    ctrl.on_ticks([pre_tick], T_PRE)
+    rv_pre = next(r for r in ctrl.row_views(T_PRE) if r.symbol == "AAPL")
+    assert rv_pre.day_low == Dc("201.0") and rv_pre.day_high == Dc("205.0")
+
+    # Live rollover into REGULAR before first RH tick arrives must NOT leak in-memory PRE bounds
+    clock[0] = T_REG
+    rv_roll = next(r for r in ctrl.row_views(T_REG) if r.symbol == "AAPL")
+    assert rv_roll.day_low is None and rv_roll.day_high is None
+
+    # WebSocket seed at transition to RH must strip PRE bounds
+    seed = ctrl.seed_tick_for("AAPL")
+    assert seed is not None and seed.day_low is None and seed.day_high is None
+
+    # First RH tick replaces PRE range cleanly with Regular Hours Day Range
+    ctrl.on_ticks([_tick_range("207.50", "AAPL", T_REG, 200, day_low=206.0, day_high=210.0)], T_REG)
+    rv_reg = next(r for r in ctrl.row_views(T_REG) if r.symbol == "AAPL")
+    assert rv_reg.day_low == Dc("206.0") and rv_reg.day_high == Dc("210.0")
+
+    # Live rollover into NEXT day's PRE before first PH tick must clear yesterday's in-memory RH bounds
+    next_pre = T_PRE.replace(day=15)
+    clock[0] = next_pre
+    rv_next_pre = next(r for r in ctrl.row_views(next_pre) if r.symbol == "AAPL")
+    assert rv_next_pre.day_low is None and rv_next_pre.day_high is None
+
+
+@_NEED_DISPLAY
+def test_premarket_popover_shows_ph_range_labels_and_resets_for_regular(tmp_path):
+    from ui.common import StockRowPopover
+
+    root = _new_tk_root()
+    try:
+        st = Store(tmp_path)
+        write(st.watchlist_path, EXAMPLE)
+        clock = [T_PRE]
+        notifier = Notifier(Config(), NullBackends(), TkTimers(root), lambda: clock[0])
+        ctrl = AppController(Config(), st, MockProvider({}), notifier, now_fn=lambda: clock[0])
+
+        pre_aapl = replace(_tick_range("203.00", "AAPL", T_PRE, 200, day_low=201.0, day_high=205.0), session_kind="PRE")
+        pre_ttwo = replace(_tick_range("199.00", "TTWO", T_PRE, 202, day_low=None, day_high=None), session_kind="PRE")
+        ctrl.on_ticks([pre_aapl, pre_ttwo], T_PRE)
+
+        layer = _FakeLayer()
+        view = WidgetView(root, ctrl, layer, {}, now_fn=lambda: clock[0])
+        view.toggle_mini()
+        view.render()
+        root.update()
+
+        # Main HUD right-click during PRE shows "PH · 50%" with Company Name
+        ry1, ry2, sym = view._row_hitboxes[0]
+        assert sym == "AAPL"
+        view._on_canvas_right_click(type("E", (), {"y": (ry1 + ry2) / 2, "x_root": 100, "y_root": 100})())
+        pop = view._row_popover
+        assert pop._lbl_title.cget("text") == "AAPL · Apple"
+        assert pop._lbl_pct.cget("text") == "PH · 50%"
+        assert pop._lbl_low.cget("text") == "L $201.00"
+        assert pop._lbl_high.cget("text") == "H $205.00"
+
+        # Mini Tracker right-click for TTWO without PH bounds shows "No PH range"
+        view.mini._on_row_right_click(type("E", (), {"x_root": 120, "y_root": 120})(), "TTWO")
+        assert view.mini._row_popover._lbl_pct.cget("text") == "No PH range"
+
+        # Popover without company name shows "AAPL · PH Range"
+        standalone = StockRowPopover(root)
+        standalone.show("AAPL", 203.0, 201.0, 205.0, 120, 120, company_name="", range_label="PH Range")
+        assert standalone._lbl_title.cget("text") == "AAPL · PH Range"
+        assert standalone._lbl_pct.cget("text") == "50%"
+        standalone.destroy()
+
+        # Roll over to REGULAR -> popover switches seamlessly to Day Range ("75%")
+        clock[0] = T_REG
+        ctrl.on_ticks([_tick_range("207.50", "AAPL", T_REG, 200, day_low=200.0, day_high=210.0)], T_REG)
+        view.refresh()
+        assert pop._lbl_pct.cget("text") == "75%"
+        assert pop._lbl_low.cget("text") == "L $200.00"
+        assert pop._lbl_high.cget("text") == "H $210.00"
+
+        view.cleanup()
+    finally:
+        root.destroy()

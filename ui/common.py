@@ -378,19 +378,29 @@ class StockRowPopover:
         self._actions_frame = tk.Frame(card, bg="#18181B")
         self._actions_frame.pack(fill="x")
 
-    def _populate_header(self, symbol: str, price, day_low, day_high, company_name: str = "") -> None:
+    def _populate_header(
+        self,
+        symbol: str,
+        price,
+        day_low,
+        day_high,
+        company_name: str = "",
+        range_label: str = "Day Range",
+    ) -> None:
         self._ensure_win()
         cname = " ".join(str(company_name or "").split())
         if cname.upper() == str(symbol or "").strip().upper():
             cname = ""
         title_base = f"{symbol} · {_cap_title_name(cname)}" if cname else ""
+        is_ph = str(range_label or "").strip().upper().startswith("PH")
         info = format_day_range_info(price, day_low, day_high)
         if info is None:
             if title_base:
                 self._lbl_title.config(text=title_base, fg=FG)
-                self._lbl_pct.config(text="No day range", fg=MUTED)
+                self._lbl_pct.config(text="No PH range" if is_ph else "No day range", fg=MUTED)
             else:
-                self._lbl_title.config(text=f"{symbol} · Day range unavailable", fg=MUTED)
+                unavail = "PH range unavailable" if is_ph else "Day range unavailable"
+                self._lbl_title.config(text=f"{symbol} · {unavail}", fg=MUTED)
                 self._lbl_pct.config(text="", fg=ACCENT)
             if self._bar_canvas.winfo_manager():
                 self._bar_canvas.pack_forget()
@@ -402,8 +412,10 @@ class StockRowPopover:
             self._bar_canvas.pack(fill="x", pady=(4, 2), **before_kw)
         if not self._bounds_row.winfo_manager():
             self._bounds_row.pack(fill="x", **before_kw)
-        self._lbl_title.config(text=title_base or f"{symbol} · Day Range", fg=FG)
-        self._lbl_pct.config(text="Flat" if info["pct"] is None else f"{info['pct']}%", fg=ACCENT)
+        lbl_txt = str(range_label or "Day Range").strip() or "Day Range"
+        self._lbl_title.config(text=title_base or f"{symbol} · {lbl_txt}", fg=FG)
+        pct_base = "Flat" if info["pct"] is None else f"{info['pct']}%"
+        self._lbl_pct.config(text=f"PH · {pct_base}" if (is_ph and title_base) else pct_base, fg=ACCENT)
         self._lbl_low.config(text=f"L ${info['low']:.2f}")
         self._lbl_cur.config(text="" if info["price"] is None else f"${info['price']:.2f}")
         self._lbl_high.config(text=f"H ${info['high']:.2f}")
@@ -478,11 +490,15 @@ class StockRowPopover:
         actions=(),
         work_area_fn=None,
         company_name: str = "",
+        range_label: str = "Day Range",
     ) -> None:
         try:
             self._cancel_focus_job()
             self.symbol = symbol
-            self._populate_header(symbol, price, day_low, day_high, company_name=company_name)
+            self._populate_header(
+                symbol, price, day_low, day_high,
+                company_name=company_name, range_label=range_label,
+            )
             self._populate_actions(actions)
             self.win.update_idletasks()
             tw = max(1, self.win.winfo_reqwidth())
@@ -511,11 +527,17 @@ class StockRowPopover:
         except tk.TclError:
             pass
 
-    def update_if_visible(self, symbol: str, price, day_low, day_high, company_name: str = "") -> None:
+    def update_if_visible(
+        self, symbol: str, price, day_low, day_high,
+        company_name: str = "", range_label: str = "Day Range",
+    ) -> None:
         if not self.is_open or self.symbol != symbol:
             return
         try:
-            self._populate_header(symbol, price, day_low, day_high, company_name=company_name)
+            self._populate_header(
+                symbol, price, day_low, day_high,
+                company_name=company_name, range_label=range_label,
+            )
         except tk.TclError:
             pass
 

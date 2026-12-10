@@ -679,6 +679,7 @@ class AppController:
                     ss.pop("ah_price", None)
                     ss.pop("day_low", None)
                     ss.pop("day_high", None)
+                    ss.pop("day_range_session", None)
                     row.pre_price = None
                     row.ah_price = None
                     row.day_low = None
@@ -689,20 +690,51 @@ class AppController:
                 t_ah = _safe_dec(getattr(t, "ah_price", None))
                 t_lo = _safe_dec(getattr(t, "day_low", None))
                 t_hi = _safe_dec(getattr(t, "day_high", None))
-                if t_lo is not None and t_lo > 0:
-                    row.day_low = t_lo
-                    ss["day_low"] = str(t_lo)
-                elif session == Session.CLOSED and row.day_low is None:
-                    prev_lo = _safe_dec(ss.get("day_low"))
-                    if prev_lo is not None and prev_lo > 0:
-                        row.day_low = prev_lo
-                if t_hi is not None and t_hi > 0:
-                    row.day_high = t_hi
-                    ss["day_high"] = str(t_hi)
-                elif session == Session.CLOSED and row.day_high is None:
-                    prev_hi = _safe_dec(ss.get("day_high"))
-                    if prev_hi is not None and prev_hi > 0:
-                        row.day_high = prev_hi
+                if session == Session.PRE:
+                    if t_lo is not None and t_hi is not None and t_hi >= t_lo:
+                        row.day_low = t_lo
+                        row.day_high = t_hi
+                        ss["day_low"] = str(t_lo)
+                        ss["day_high"] = str(t_hi)
+                        ss["day_range_session"] = "PRE"
+                    else:
+                        row.day_low = None
+                        row.day_high = None
+                        ss.pop("day_low", None)
+                        ss.pop("day_high", None)
+                        ss.pop("day_range_session", None)
+                elif session == Session.REGULAR:
+                    if ss.get("day_range_session") == "PRE":
+                        row.day_low = None
+                        row.day_high = None
+                        ss.pop("day_low", None)
+                        ss.pop("day_high", None)
+                        ss.pop("day_range_session", None)
+                    if t_lo is not None and t_lo > 0:
+                        row.day_low = t_lo
+                        ss["day_low"] = str(t_lo)
+                        ss["day_range_session"] = "REGULAR"
+                    if t_hi is not None and t_hi > 0:
+                        row.day_high = t_hi
+                        ss["day_high"] = str(t_hi)
+                        ss["day_range_session"] = "REGULAR"
+                else:
+                    if t_lo is not None and t_lo > 0:
+                        row.day_low = t_lo
+                        ss["day_low"] = str(t_lo)
+                        ss["day_range_session"] = "REGULAR"
+                    elif session == Session.CLOSED and row.day_low is None:
+                        prev_lo = _safe_dec(ss.get("day_low"))
+                        if prev_lo is not None and prev_lo > 0:
+                            row.day_low = prev_lo
+                    if t_hi is not None and t_hi > 0:
+                        row.day_high = t_hi
+                        ss["day_high"] = str(t_hi)
+                        ss["day_range_session"] = "REGULAR"
+                    elif session == Session.CLOSED and row.day_high is None:
+                        prev_hi = _safe_dec(ss.get("day_high"))
+                        if prev_hi is not None and prev_hi > 0:
+                            row.day_high = prev_hi
                 if t_pre is not None:
                     row.pre_price = t_pre
                     ss["pre_price"] = str(t_pre)
@@ -1635,13 +1667,19 @@ class AppController:
 
     def seed_tick_for(self, symbol: str) -> Optional[PriceTick]:
         sym = str(symbol).strip().upper()
+        today_et = _to_utc(self.now_fn()).astimezone(ET).strftime("%Y-%m-%d")
         row = self.rows.get(sym)
         if row is not None and row.tick is not None and row.tick.price > 0:
+            tick_stale_day = (
+                row.tick.fetched_at is not None
+                and _to_utc(row.tick.fetched_at).astimezone(ET).strftime("%Y-%m-%d") != today_et
+            )
+            if getattr(row.tick, "session_kind", None) == "PRE" or tick_stale_day:
+                return replace(row.tick, day_low=None, day_high=None)
             return row.tick
         ss = (self.engine.state.get("symbols") or {}).get(sym) or {}
         last_reg = (self.engine.state.get("last_regular") or {}).get(sym) or {}
         px = _safe_dec(ss.get("last_price")) or _safe_dec(last_reg.get("price")) or _safe_dec(ss.get("reg_price"))
-        today_et = _to_utc(self.now_fn()).astimezone(ET).strftime("%Y-%m-%d")
         same_day = (ss.get("session_date") == today_et)
         pc = (_safe_dec(ss.get("prev_close")) or _safe_dec(last_reg.get("prev_close"))) if same_day else None
         pre_p = (row.pre_price if (row and row.pre_price) else _safe_dec(ss.get("pre_price"))) if same_day else None
@@ -2209,6 +2247,7 @@ class AppController:
     def row_views(self, now: datetime) -> list:
         sess = self.session(now)
         active_sess = is_active_session(sess, getattr(self.cfg, "extended_hours", True))
+        et_date = _to_utc(now).astimezone(ET).strftime("%Y-%m-%d")
         out = []
         for s in self.wl.symbols:
             row = self.rows.get(s.symbol) or RowState()
@@ -2223,8 +2262,18 @@ class AppController:
                    (_safe_dec(ss.get("reg_price")) or
                     _safe_dec((self.engine.state.get("last_regular", {}).get(s.symbol) or {}).get("price"))))
             ah = row.ah_price if row.ah_price is not None else _safe_dec(ss.get("ah_price"))
-            day_lo = row.day_low if row.day_low is not None else _safe_dec(ss.get("day_low"))
-            day_hi = row.day_high if row.day_high is not None else _safe_dec(ss.get("day_high"))
+            has_session_date = bool(ss.get("session_date"))
+            same_day = (ss.get("session_date") == et_date)
+            range_sess = ss.get("day_range_session")
+            if sess == Session.PRE:
+                allow_saved_range = same_day and range_sess == "PRE"
+            elif sess == Session.REGULAR:
+                allow_saved_range = same_day and range_sess != "PRE"
+            else:
+                allow_saved_range = (range_sess != "PRE")
+            row_range_ok = allow_saved_range if has_session_date else True
+            day_lo = row.day_low if (row_range_ok and row.day_low is not None) else (_safe_dec(ss.get("day_low")) if allow_saved_range else None)
+            day_hi = row.day_high if (row_range_ok and row.day_high is not None) else (_safe_dec(ss.get("day_high")) if allow_saved_range else None)
             comp_name = self.display_name_for(s.symbol)
             ph_txt, rh_txt, ah_txt = _fmt_session_price(pre), _fmt_session_price(reg), _fmt_session_price(ah)
             if t is None:
@@ -2265,10 +2314,17 @@ class AppController:
             else:
                 color = "up" if chg > 0 else "down"
             live_p = t.price if t.price > 0 else None
-            if day_lo is None and t.day_low is not None and t.day_low > 0:
-                day_lo = t.day_low
-            if day_hi is None and t.day_high is not None and t.day_high > 0:
-                day_hi = t.day_high
+            if sess == Session.PRE:
+                tick_range_ok = (getattr(t, "session_kind", None) == "PRE") and row_range_ok
+            elif sess == Session.REGULAR:
+                tick_range_ok = (getattr(t, "session_kind", None) != "PRE") and row_range_ok
+            else:
+                tick_range_ok = (getattr(t, "session_kind", None) != "PRE")
+            if tick_range_ok:
+                if day_lo is None and t.day_low is not None and t.day_low > 0:
+                    day_lo = t.day_low
+                if day_hi is None and t.day_high is not None and t.day_high > 0:
+                    day_hi = t.day_high
             out.append(RowView(s.symbol, s.nickname, f"{t.price:.2f}", ctext, arrow, s.category,
                                active, color, age, warn, ph_txt, rh_txt, ah_txt, live_p, day_lo, day_hi, comp_name))
         return out

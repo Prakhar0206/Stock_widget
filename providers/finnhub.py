@@ -769,7 +769,10 @@ class FinnhubProvider(QuoteProvider):
         periods = meta.get("currentTradingPeriod") or {}
         timestamps = r0.get("timestamp") or []
         quote_list = (r0.get("indicators") or {}).get("quote") or []
-        closes = quote_list[0].get("close", []) if quote_list and isinstance(quote_list[0], dict) else []
+        q0 = quote_list[0] if quote_list and isinstance(quote_list[0], dict) else {}
+        closes = q0.get("close") or []
+        highs = q0.get("high") or []
+        lows = q0.get("low") or []
 
         def _bounds(key: str) -> tuple[Optional[int], Optional[int]]:
             w = periods.get(key) if isinstance(periods, dict) else None
@@ -845,6 +848,39 @@ class FinnhubProvider(QuoteProvider):
                                      allow_outside_window=True)
         ah_price, ah_ts = _extract("postMarketPrice", "postMarketTime", "post",
                                    allow_outside_window=(self.current_session == "CLOSED"))
+
+        pre_s, pre_e = _bounds("pre")
+        has_reg_bars = False
+        if reg_s is not None and reg_e is not None:
+            for idx, ts_raw in enumerate(timestamps):
+                ts = _int_ts(ts_raw)
+                if ts is not None and reg_s <= ts <= reg_e:
+                    if (idx < len(closes) and _pos_dec(closes[idx]) is not None) or (
+                        idx < len(highs) and _pos_dec(highs[idx]) is not None
+                    ):
+                        has_reg_bars = True
+                        break
+
+        pre_low: Optional[Decimal] = None
+        pre_high: Optional[Decimal] = None
+        if pre_s is not None and pre_e is not None and not (self.current_session == "PRE" and has_reg_bars):
+            for idx, ts_raw in enumerate(timestamps):
+                ts = _int_ts(ts_raw)
+                if ts is None or not (pre_s <= ts <= pre_e):
+                    continue
+                bar_hi = _pos_dec(highs[idx]) if idx < len(highs) else None
+                bar_lo = _pos_dec(lows[idx]) if idx < len(lows) else None
+                bar_cl = _pos_dec(closes[idx]) if idx < len(closes) else None
+                vals = [v for v in (bar_hi, bar_lo, bar_cl) if v is not None]
+                if vals:
+                    cand_hi = max(vals)
+                    cand_lo = min(vals)
+                    pre_high = cand_hi if pre_high is None else max(pre_high, cand_hi)
+                    pre_low = cand_lo if pre_low is None else min(pre_low, cand_lo)
+            if pre_price is not None and pre_price > 0 and pre_ts is not None and pre_s <= pre_ts <= pre_e:
+                pre_high = pre_price if pre_high is None else max(pre_high, pre_price)
+                pre_low = pre_price if pre_low is None else min(pre_low, pre_price)
+
         prev_close = _pos_dec(meta.get("chartPreviousClose")) or _pos_dec(meta.get("previousClose"))
         raw_name = meta.get("shortName") or meta.get("longName")
         comp_name = clean_company_name(raw_name) or None
@@ -852,6 +888,7 @@ class FinnhubProvider(QuoteProvider):
             "pre_price": pre_price, "pre_ts": pre_ts,
             "reg_price": reg_price, "reg_ts": reg_ts,
             "ah_price": ah_price, "ah_ts": ah_ts,
+            "pre_low": pre_low, "pre_high": pre_high,
             "prev_close": prev_close,
             "company_name": comp_name,
         }
@@ -899,6 +936,8 @@ class FinnhubProvider(QuoteProvider):
                     self._yahoo_err_until[sym] = self._clock() + YAHOO_ERROR_TTL_S
                     ext = stale_ext
         if not ext:
+            if sess == "PRE":
+                return replace(tick, day_low=None, day_high=None)
             return tick
 
         pre_price = ext["pre_price"]
@@ -949,6 +988,9 @@ class FinnhubProvider(QuoteProvider):
             })
         if hasattr(tick, "company_name"):
             kwargs["company_name"] = ext.get("company_name") or getattr(tick, "company_name", None)
+        if sess == "PRE":
+            kwargs["day_low"] = ext.get("pre_low")
+            kwargs["day_high"] = ext.get("pre_high")
         return replace(tick, **kwargs)
 
     def fetch_market_status(self) -> Optional[dict]:

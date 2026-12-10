@@ -564,7 +564,13 @@ class MiniTrackerWindow(tk.Toplevel):
         self._visible = self._filtered_rows(rows)
         active_tfs = self._update_tick_flashes(self._visible)
         self._row_range_data = {
-            r["symbol"]: (r.get("price"), r.get("day_low"), r.get("day_high"), r.get("company_name") or "")
+            r["symbol"]: (
+                r.get("price"),
+                r.get("day_low"),
+                r.get("day_high"),
+                r.get("company_name") or "",
+                r.get("range_label") or "Day Range",
+            )
             for r in self._visible
             if r.get("symbol")
         }
@@ -674,8 +680,10 @@ class MiniTrackerWindow(tk.Toplevel):
         if self._row_popover.is_open:
             psym = self._row_popover.symbol
             if psym in self._row_range_data:
-                p, lo, hi, cname = self._row_range_data[psym]
-                self._row_popover.update_if_visible(psym, p, lo, hi, company_name=cname)
+                p, lo, hi, cname, rlbl = self._row_range_data[psym]
+                self._row_popover.update_if_visible(
+                    psym, p, lo, hi, company_name=cname, range_label=rlbl
+                )
             else:
                 self._hide_row_popover()
         self._update_alert_pill()
@@ -702,12 +710,13 @@ class MiniTrackerWindow(tk.Toplevel):
         self._drag = None
         self._dragging = False
         self._hide_alert_tooltip()
-        p, lo, hi, cname = self._row_range_data.get(symbol, (None, None, None, ""))
+        p, lo, hi, cname, rlbl = self._row_range_data.get(symbol, (None, None, None, "", "Day Range"))
         self._row_popover.show(
             symbol, p, lo, hi, int(e.x_root), int(e.y_root),
             actions=self._row_popover_actions(symbol),
             work_area_fn=lambda px, py: _work_area_for_rect(px, py, 1, 1),
             company_name=cname,
+            range_label=rlbl,
         )
         return "break"
 

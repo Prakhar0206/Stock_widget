@@ -2,7 +2,7 @@
 
 [![Platform](https://img.shields.io/badge/Platform-Windows%2010%20%7C%2011-0078D6?logo=windows&logoColor=white)](https://microsoft.com/windows)
 [![Python](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)](https://python.org)
-[![Tests](https://img.shields.io/badge/Tests-426%20Passed-brightgreen?logo=pytest&logoColor=white)](https://pytest.org)
+[![Tests](https://img.shields.io/badge/Tests-429%20Passed-brightgreen?logo=pytest&logoColor=white)](https://pytest.org)
 [![License](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Zero Cloud](https://img.shields.io/badge/Privacy-100%25%20Local%20%26%20Redacted-success)](README.md#privacy--security)
 
@@ -72,7 +72,7 @@ An ultra-responsive, privacy-focused desktop Heads-Up Display (HUD) and alert en
 * **Main Widget Display Filter (`Filter` button & `Filter...` Popover)**: Click the header funnel icon beside `🔔` (or **`Filter...`** in any row's right-click popover) to choose exactly which stocks appear on the Main HUD using category pills (`ALL`, `SELL`, `HOLD`, `BUY`, `WATCH`) and an independent scrollable ticker checklist stored separately in `state.json` (`main_filter`). Displays a crisp `shown/total` badge when active while hidden stocks continue polling/streaming, staying visible in Edit Mode, and firing all alerts normally.
 * **Ticker-Only HUD & Automatic Company Names**: Main HUD rows stay sleek and ticker-only (`Symbol`, `PH`, `RH`, `AH`, `Change`, `Category`, `Warning`, `Alerts`). Company names are automatically extracted for free from Yahoo Finance chart metadata (`shortName`/`longName`), saved in `state.json`, auto-filled in `+ Add stock` (`Name (auto)`), and displayed in Edit Mode and the right-click **`StockRowPopover`**.
 * **Separate Session Columns & RH-Only Tick Flash**: Both Main HUD and Edit Mode display dedicated Pre-Market (`PH`), Regular Hours (`RH`), and After-Hours (`AH`) columns alongside the latest directional change (`▲`/`▼` `%`). Active session numbers highlight while closed markets switch to a calm, uniform silver/muted off-hours palette, and the brief 700ms green/red live tick flash triggers strictly during Regular Hours (`RH`).
-* **Right-Click Row Popover & Double-Click on Main HUD**: Right-clicking any Main HUD stock row opens `StockRowPopover` (Company Name + live Day Range bar + **`Open Chart (SYMBOL) ↗`** + **`Edit SYMBOL...`** + **`Filter...`**); double-clicking any row opens Edit Mode expanded to that stock.
+* **Right-Click Row Popover & Double-Click on Main HUD**: Right-clicking any Main HUD stock row opens `StockRowPopover` (Company Name + live Day Range bar or Pre-Market **`PH Range`** + **`Open Chart (SYMBOL) ↗`** + **`Edit SYMBOL...`** + **`Filter...`**); double-clicking any row opens Edit Mode expanded to that stock.
 * **Yahoo Finance Supplementation**: When `extended_hours` is enabled in `Config` (on by default), Yahoo Finance extended-hours chart metadata and 1-minute extended-session bars supplement Finnhub quotes so `PH`, `RH`, and `AH` display live extended prices and retain the last trading day's session closes across `CLOSED`, `PRE`, `REGULAR`, and `AFTER` (with 15-minute cached backfill during `REGULAR`).
 
 ### 🚀 Hybrid 1-Second WebSocket Streaming & Adaptive REST Key Pool
@@ -268,7 +268,7 @@ All runtime and persistent user data is kept isolated in `%APPDATA%\StockAlertWi
 
 ## Testing & Quality Assurance
 
-The codebase includes an automated test suite (**426 tests**) covering all business logic, 13 alert operators, proximity warnings, shifted notifications, WebSocket streaming & multi-key pool management, 4-tab settings/appearance/API-key persistence, privacy hiding, compact HUD & Main Widget display filtering, Mini Tracker layout, popovers, chart links, drag-to-reorder, and Tkinter UI flows under fake Win32 layers.
+The codebase includes an automated test suite (**429 tests**) covering all business logic, 13 alert operators, proximity warnings, shifted notifications, WebSocket streaming & multi-key pool management, 4-tab settings/appearance/API-key persistence, privacy hiding, compact HUD & Main Widget display filtering, Mini Tracker layout, popovers, chart links, drag-to-reorder, and Tkinter UI flows under fake Win32 layers.
 
 To run the full suite (install dev dependencies from `requirements-dev.txt` first):
 ```powershell

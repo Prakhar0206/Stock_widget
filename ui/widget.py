@@ -1380,18 +1380,26 @@ class WidgetView:
                 )
                 clock_str = f"{hv.ist}  |  {hv.ny}"
                 if sig == self._last_render_sig:
+                    raw_sess = getattr(strip, "session", "REGULAR")
+                    active_sess = getattr(raw_sess, "name", getattr(raw_sess, "value", raw_sess))
+                    if active_sess == "OPEN":
+                        active_sess = "REGULAR"
+                    range_lbl = "PH Range" if active_sess == "PRE" else "Day Range"
                     for r in rows:
                         self._row_range_data[r.symbol] = (
                             getattr(r, "live_price", None),
                             getattr(r, "day_low", None),
                             getattr(r, "day_high", None),
                             getattr(r, "company_name", "") or r.nickname,
+                            range_lbl,
                         )
                     if self._row_popover.is_open:
                         psym = self._row_popover.symbol
                         if psym in self._row_range_data:
-                            p, lo, hi, cname = self._row_range_data[psym]
-                            self._row_popover.update_if_visible(psym, p, lo, hi, company_name=cname)
+                            p, lo, hi, cname, rlbl = self._row_range_data[psym]
+                            self._row_popover.update_if_visible(
+                                psym, p, lo, hi, company_name=cname, range_label=rlbl
+                            )
                         else:
                             self._hide_row_popover()
                     self._sync_filter_dialog()
@@ -1823,6 +1831,7 @@ class WidgetView:
         active_sess = getattr(raw_sess, "name", getattr(raw_sess, "value", raw_sess))
         if active_sess == "OPEN":
             active_sess = "REGULAR"
+        range_lbl = "PH Range" if active_sess == "PRE" else "Day Range"
         self._update_tick_flashes(rows, active_sess)
         active_tfs = self._active_tick_flashes()
         hdr_div = None
@@ -1868,6 +1877,7 @@ class WidgetView:
                 getattr(r, "day_low", None),
                 getattr(r, "day_high", None),
                 getattr(r, "company_name", "") or r.nickname,
+                range_lbl,
             )
             if r.symbol in flashing:
                 flash_rects.append((
@@ -1970,8 +1980,10 @@ class WidgetView:
         if self._row_popover.is_open:
             psym = self._row_popover.symbol
             if psym in self._row_range_data:
-                p, lo, hi, cname = self._row_range_data[psym]
-                self._row_popover.update_if_visible(psym, p, lo, hi, company_name=cname)
+                p, lo, hi, cname, rlbl = self._row_range_data[psym]
+                self._row_popover.update_if_visible(
+                    psym, p, lo, hi, company_name=cname, range_label=rlbl
+                )
             else:
                 self._hide_row_popover()
         if new_fetch:
@@ -2093,12 +2105,13 @@ class WidgetView:
             self._hide_row_popover()
             return None
         self.hide_tooltip()
-        p, lo, hi, cname = self._row_range_data.get(sym, (None, None, None, ""))
+        p, lo, hi, cname, rlbl = self._row_range_data.get(sym, (None, None, None, "", "Day Range"))
         self._row_popover.show(
             sym, p, lo, hi, int(e.x_root), int(e.y_root),
             actions=self._row_popover_actions(sym),
             work_area_fn=self._tooltip_work_area,
             company_name=cname,
+            range_label=rlbl,
         )
         return "break"
 
@@ -2975,12 +2988,16 @@ class WidgetView:
 
     def _mini_rows(self) -> list[dict]:
         flashing = self.flashing()
-        sess = self.ctrl.session(self.now_fn())
+        now = self.now_fn()
+        sess = self.ctrl.session(now)
         active_sess = (sess.name == "REGULAR")
+        range_lbl = "PH Range" if sess.name == "PRE" else "Day Range"
+        rv_by_sym = {rv.symbol: rv for rv in self.ctrl.row_views(now)}
         tf_on = self._tick_flash_enabled()
         out = []
         for s in self.ctrl.wl.symbols:
             row = self.ctrl.rows.get(s.symbol)
+            rv = rv_by_sym.get(s.symbol)
             t = row.tick if row else None
             price = float(t.price) if (t and t.price > 0) else None
             pct = None
@@ -2989,9 +3006,8 @@ class WidgetView:
                     pct = float(t.change_pct)
                 elif t.prev_close and t.prev_close > 0:
                     pct = float((t.price - t.prev_close) / t.prev_close * 100)
-            ss = (self.ctrl.engine.state.get("symbols") or {}).get(s.symbol) or {}
-            day_lo = (row.day_low if (row and row.day_low is not None) else None) or (t.day_low if t else None) or ss.get("day_low")
-            day_hi = (row.day_high if (row and row.day_high is not None) else None) or (t.day_high if t else None) or ss.get("day_high")
+            day_lo = rv.day_low if rv is not None else None
+            day_hi = rv.day_high if rv is not None else None
             alert_badge = "ALERT" if s.symbol in flashing else None
             disp_fn = getattr(self.ctrl, "display_name_for", None)
             comp_name = disp_fn(s.symbol) if callable(disp_fn) else s.nickname
@@ -3005,6 +3021,7 @@ class WidgetView:
                 "flashing": s.symbol in flashing,
                 "day_low": day_lo,
                 "day_high": day_hi,
+                "range_label": range_lbl,
                 "session_active": active_sess,
                 "tick_flash_enabled": tf_on,
             })
