@@ -165,6 +165,7 @@ class AppController:
         self.last_heartbeat_at: Optional[datetime] = None
         self.last_poll_at: Optional[datetime] = None
         self.server_down: bool = False
+        self._using_yahoo_fallback: bool = False
         self.extra_problems: list[ProblemIconView] = []   # extensible for >3 simultaneous problem tests
         self._notified_invalid_keys: set[int] = set()
         self._last_session: Optional[Session] = None
@@ -655,8 +656,18 @@ class AppController:
                 self.feed.record_success(now)
                 self.last_heartbeat_at = now
             self.last_poll_at = now
-            self.feed_kind = "ok"
-            self.server_down = False
+            has_fallback = any(getattr(t, "source", "") == "yahoo_fallback" for t in ticks)
+            all_ws = all(getattr(t, "source", "") == "finnhub_ws" for t in ticks)
+            if has_fallback:
+                self.feed_kind = "degraded"
+                self.server_down = True
+                self._using_yahoo_fallback = True
+            elif all_ws:
+                self.feed_kind = "ok"
+            else:
+                self.feed_kind = "ok"
+                self.server_down = False
+                self._using_yahoo_fallback = False
         self.feed.note_session(active_sess, now)
         et_date = now.astimezone(ET).strftime("%Y-%m-%d")
         before_sig = self._tick_state_signature()
@@ -826,6 +837,7 @@ class AppController:
     def on_error(self, kind: str, text: str, now: datetime) -> None:
         self._check_provider_invalid_keys(now)
         self.last_poll_at = now
+        self._using_yahoo_fallback = False
         if kind == "network":
             self.feed_kind = "offline"
         elif kind == "server" or "HTTP 5" in text:
@@ -2072,12 +2084,22 @@ class AppController:
         # 3. Amber severity: Finnhub server slow/down (5xx/timeout) -> ☁️❌
         srv_down = self.server_down or bool(getattr(self.provider, "server_down", False))
         if srv_down:
+            using_fb = self._using_yahoo_fallback or bool(getattr(self.provider, "using_yahoo_fallback", False))
+            ws_live = self.is_ws_streaming_live()
+            if ws_live and using_fb:
+                tip = "Finnhub REST slow (WS live + Yahoo backup)"
+            elif ws_live:
+                tip = "Finnhub REST slow (WS live)"
+            elif using_fb:
+                tip = "Finnhub not responding, using Yahoo backup"
+            else:
+                tip = "Finnhub not responding, retrying"
             problems.append(ProblemIconView(
                 kind="server_down",
                 glyph="☁️❌",
                 color="amber",
                 badge="",
-                tooltip="Finnhub not responding, retrying",
+                tooltip=tip,
             ))
 
         # Additional amber problems from extra_problems
@@ -2120,6 +2142,7 @@ class AppController:
         total_keys = key_count_fn if isinstance(key_count_fn, int) else (key_count_fn() if callable(key_count_fn) else 1)
         healthy_keys = healthy_fn() if callable(healthy_fn) else 1
 
+        srv_down = self.server_down or bool(getattr(self.provider, "server_down", False))
         if not self.polling_enabled or self.feed_kind in ("nokey", "budget"):
             hb_color = "red"
         elif self.feed_kind == "offline":
@@ -2128,7 +2151,7 @@ class AppController:
             hb_color = "red"
         elif self.feed_kind == "auth" or (total_keys > 0 and healthy_keys == 0):
             hb_color = "red"
-        elif self.feed_kind == "degraded" or self.server_down:
+        elif self.feed_kind == "degraded" or (srv_down and not self.is_ws_streaming_live()):
             hb_color = "amber"
         else:
             hb_color = "green"
@@ -2162,11 +2185,16 @@ class AppController:
                 else:
                     hb_tooltip = "Outage, no data received"
             elif hb_color == "amber":
+                using_fb = self._using_yahoo_fallback or bool(getattr(self.provider, "using_yahoo_fallback", False))
                 if self.last_heartbeat_at is not None:
                     age_s = self._fmt_age((now - self.last_heartbeat_at).total_seconds())
-                    hb_tooltip = f"Degraded, updated {age_s} ago"
+                    hb_tooltip = (
+                        f"Yahoo backup, updated {age_s} ago"
+                        if using_fb
+                        else f"Degraded, updated {age_s} ago"
+                    )
                 else:
-                    hb_tooltip = "Feed degraded, retrying"
+                    hb_tooltip = "Yahoo backup active" if using_fb else "Feed degraded, retrying"
             else:
                 if self.last_heartbeat_at is not None:
                     age_s = max(0, int((now - self.last_heartbeat_at).total_seconds()))
@@ -2300,8 +2328,9 @@ class AppController:
                     ctext = f"{'+' if chg >= 0 else '-'}{abs(q2(chg)):.2f}"
             age = int((now - row.last_ok).total_seconds()) if row.last_ok else None
             warn = ""
-            # Rows turn amber when feed offline/degraded, stale_after_seconds (3 min), or price jump paused
-            stale = (self.feed_kind in ("offline", "degraded") or self.feed.stale or row.paused or
+            # Rows turn amber when feed offline/degraded (without live backup), stale_after_seconds (3 min), or price jump paused
+            degraded_stale = (self.feed_kind == "degraded" and not self._using_yahoo_fallback)
+            stale = (self.feed_kind == "offline" or degraded_stale or self.feed.stale or row.paused or
                      (active_sess and age is not None and age >= self.cfg.stale_after_seconds))
             if row.paused:
                 warn = "price jump paused"

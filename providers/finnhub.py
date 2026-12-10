@@ -22,6 +22,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+import socket
 import threading
 import time
 from collections import deque
@@ -48,8 +49,13 @@ YAHOO_REGULAR_TTL_S = 900.0
 YAHOO_EXT_TTL_S = 12.0
 YAHOO_CLOSED_TTL_S = 300.0
 YAHOO_ERROR_TTL_S = 15.0
+FINNHUB_OUTAGE_COOLDOWN_S = 45.0
 TOKEN_HEADER = "X-Finnhub-Token"
 _KEY_SPLIT = re.compile(r"[,;\s]+")
+
+
+def _is_read_timeout(exc: BaseException) -> bool:
+    return any(cls.__name__ in ("ReadTimeout", "ReadTimeoutError") for cls in type(exc).__mro__)
 
 
 def _dec(v) -> Optional[Decimal]:
@@ -202,8 +208,10 @@ class FinnhubProvider(QuoteProvider):
         self._rejected_active: set = set()      # keys whose 401/403 icon stays until next attempt succeeds
         self._notified_invalid_keys: set = set()  # 1-based key numbers already notified once for 401/403
         self._invalid_key_events: deque = deque(maxlen=20)  # (key_num, code) for immediate notification
-        self._server_down: bool = False         # True when 5xx encountered, cleared on next 200 OK
-        self._offline: bool = False             # True when internet check or all-symbol network fails
+        self._server_down: bool = False         # True when 5xx or Finnhub timeout encountered, cleared on next 200 OK
+        self._offline: bool = False             # True when internet connectivity check fails
+        self._using_yahoo_fallback: bool = False
+        self._finnhub_down_until: float = 0.0
         self._last_reject_code = 401
         self._notices: deque = deque(maxlen=20)
         self._ext_regular_cache: dict[str, tuple[float, dict]] = {}
@@ -293,6 +301,8 @@ class FinnhubProvider(QuoteProvider):
             self._notified_invalid_keys.clear()
             self._next = 0
             self._status_next = 0
+            self._finnhub_down_until = 0.0
+            self._using_yahoo_fallback = False
         if new_keys:
             self._s.headers[TOKEN_HEADER] = new_keys[0]
         else:
@@ -356,6 +366,11 @@ class FinnhubProvider(QuoteProvider):
         with self._pool_lock:
             return self._offline
 
+    @property
+    def using_yahoo_fallback(self) -> bool:
+        with self._pool_lock:
+            return self._using_yahoo_fallback
+
     def pop_notices(self) -> list:
         """Pool events since the last call (key rejected, key back). Each is returned once."""
         with self._pool_lock:
@@ -397,6 +412,8 @@ class FinnhubProvider(QuoteProvider):
         with self._pool_lock:
             self._offline = False
             self._server_down = False
+            self._using_yahoo_fallback = False
+            self._finnhub_down_until = 0.0
             was_rejected = (self.rejected_until.pop(key, None) is not None) or (key in self._rejected_active)
             self.quarantined_until.pop(key, None)
             self._rate_limit_strikes.pop(key, None)
@@ -520,6 +537,43 @@ class FinnhubProvider(QuoteProvider):
         return RateLimited("HTTP 429")
 
     # ---- connectivity pre-check & HTTP -----------------------------------------------------
+    @staticmethod
+    def _probe_internet() -> bool:
+        """Lightweight TCP probe against reliable endpoints to distinguish Finnhub outage from offline."""
+        for host in ("1.1.1.1", "query1.finance.yahoo.com"):
+            try:
+                with socket.create_connection((host, 443), timeout=1.5):
+                    return True
+            except OSError:
+                continue
+        return False
+
+    def _is_internet_online(self) -> Optional[bool]:
+        if self._internet_check_fn is not None:
+            try:
+                return bool(self._internet_check_fn())
+            except Exception:
+                return False
+        if not self._uses_real_http:
+            return None
+        return self._probe_internet()
+
+    def _classify_network_failure(self, exc: NetworkFailure) -> NetworkFailure:
+        """Distinguish Finnhub read timeouts / Finnhub-only outages from actual internet loss."""
+        is_srv = bool(getattr(exc, "server_timeout", False))
+        if not is_srv and self._is_internet_online() is True:
+            is_srv = True
+        with self._pool_lock:
+            if is_srv:
+                self._offline = False
+                self._server_down = True
+                self._using_yahoo_fallback = False
+            else:
+                self._offline = True
+                self._using_yahoo_fallback = False
+        setattr(exc, "server_timeout", is_srv)
+        return exc
+
     def _check_internet(self) -> None:
         """Detect network/internet connectivity failure BEFORE assigning blame to keys."""
         if self._internet_check_fn is not None:
@@ -530,6 +584,7 @@ class FinnhubProvider(QuoteProvider):
             if not online:
                 with self._pool_lock:
                     self._offline = True
+                    self._using_yahoo_fallback = False
                 raise NetworkFailure("No internet connection")
 
     def _request_with_key(self, idx: int, path: str, params: dict):
@@ -549,11 +604,15 @@ class FinnhubProvider(QuoteProvider):
         try:
             if self._uses_real_http:
                 req_headers = {TOKEN_HEADER: key} if key is not None else None
-                r = self._s.get(BASE + path, params=params, timeout=self._timeout, headers=req_headers)
+                req_timeout = (min(4.0, float(self._timeout)), float(self._timeout))
+                r = self._s.get(BASE + path, params=params, timeout=req_timeout, headers=req_headers)
             else:
                 r = self._s.get(BASE + path, params=params, timeout=self._timeout)
         except Exception as exc:                              # requests errors: never echo the text
-            raise NetworkFailure(type(exc).__name__)
+            nf = NetworkFailure(type(exc).__name__)
+            if _is_read_timeout(exc):
+                setattr(nf, "server_timeout", True)
+            raise nf
         code = r.status_code
         if code == 429:
             raise self._on_rate_limited(idx)
@@ -605,12 +664,32 @@ class FinnhubProvider(QuoteProvider):
 
         self._check_internet()
 
+        now_m = self._clock()
+        with self._pool_lock:
+            in_cooldown = self._uses_real_http and (now_m < self._finnhub_down_until)
+            was_down_probe = self._uses_real_http and self._server_down and (self._finnhub_down_until > 0.0)
+        if in_cooldown:
+            fb_ticks = self._fetch_yahoo_fallback_ticks(symbols)
+            if fb_ticks:
+                with self._pool_lock:
+                    self._offline = False
+                    self._server_down = True
+                    self._using_yahoo_fallback = True
+                return fb_ticks
+            with self._pool_lock:
+                self._finnhub_down_until = 0.0
+                self._using_yahoo_fallback = False
+            raise self._classify_network_failure(NetworkFailure("No internet connection"))
+
         ticks: list[PriceTick] = []
         tried_keys: set[int] = set()
         last_exc: Optional[Exception] = None
         net_failures = 0
         consecutive_net_failures = 0
         last_net_exc: Optional[NetworkFailure] = None
+        failed_symbols: list[str] = []
+        aborted_on_net = False
+        fail_limit = 1 if was_down_probe else 3
 
         sym_idx = 0
         current_key_idx = self._acquire_slot_key(tried_keys)
@@ -639,6 +718,8 @@ class FinnhubProvider(QuoteProvider):
                 net_failures += 1
                 consecutive_net_failures += 1
                 last_net_exc = exc
+                if sym not in failed_symbols:
+                    failed_symbols.append(sym)
                 with self._count_lock:
                     self.network_errors += 1
                 log.warning("network failure for %s: %s", sym, exc)
@@ -648,6 +729,7 @@ class FinnhubProvider(QuoteProvider):
                         if not self._internet_check_fn():
                             with self._pool_lock:
                                 self._offline = True
+                                self._using_yahoo_fallback = False
                             if ticks:
                                 self._enrich_ticks_yahoo(ticks)
                             exc.partial_ticks = list(ticks)
@@ -656,13 +738,12 @@ class FinnhubProvider(QuoteProvider):
                         raise
                     except Exception:
                         pass
-                if consecutive_net_failures >= 3:
-                    with self._pool_lock:
-                        self._offline = True
-                    if ticks:
-                        self._enrich_ticks_yahoo(ticks)
-                    exc.partial_ticks = list(ticks)
-                    raise exc
+                if consecutive_net_failures >= fail_limit:
+                    for rem in symbols[sym_idx + 1:]:
+                        if rem not in failed_symbols:
+                            failed_symbols.append(rem)
+                    aborted_on_net = True
+                    break
                 # Transient per-symbol timeout/connection error: skip symbol without blaming the key
                 sym_idx += 1
             except (RateLimited, ProviderError) as exc:
@@ -691,15 +772,41 @@ class FinnhubProvider(QuoteProvider):
                 current_key_idx = next_key_idx
                 key_had_success = False
 
-        if not ticks and net_failures and last_net_exc is not None:
-            with self._pool_lock:
-                self._offline = True
-            raise last_net_exc
+        if ticks:
+            self._enrich_ticks_yahoo(ticks)
+
+        if failed_symbols and self._uses_real_http:
+            fb_ticks = self._fetch_yahoo_fallback_ticks(failed_symbols)
+            if fb_ticks:
+                by_sym = {t.symbol: t for t in ticks}
+                for ft in fb_ticks:
+                    by_sym[ft.symbol] = ft
+                merged = [by_sym.pop(s) for s in symbols if s in by_sym]
+                with self._pool_lock:
+                    self._offline = False
+                    self._server_down = True
+                    self._using_yahoo_fallback = True
+                    if aborted_on_net or not ticks:
+                        self._finnhub_down_until = self._clock() + FINNHUB_OUTAGE_COOLDOWN_S
+                if key_had_success and current_key_idx is not None:
+                    self._on_slot_key_succeeded(current_key_idx)
+                log.warning(
+                    "Finnhub timed out on %d symbol(s); served %d via Yahoo backup",
+                    len(failed_symbols),
+                    len(fb_ticks),
+                )
+                return merged
+
+        if (aborted_on_net or (not ticks and net_failures)) and last_net_exc is not None:
+            err = self._classify_network_failure(last_net_exc)
+            if aborted_on_net:
+                err.partial_ticks = list(ticks)
+            raise err
 
         if key_had_success and current_key_idx is not None:
             self._on_slot_key_succeeded(current_key_idx)
 
-        return self._enrich_ticks_yahoo(ticks)
+        return ticks
 
     def _enrich_ticks_yahoo(self, ticks: list[PriceTick]) -> list[PriceTick]:
         if not self._uses_real_http or not ticks:
@@ -881,6 +988,10 @@ class FinnhubProvider(QuoteProvider):
                 pre_high = pre_price if pre_high is None else max(pre_high, pre_price)
                 pre_low = pre_price if pre_low is None else min(pre_low, pre_price)
 
+        reg_low = _pos_dec(meta.get("regularMarketDayLow"))
+        reg_high = _pos_dec(meta.get("regularMarketDayHigh"))
+        if reg_low is not None and reg_high is not None and reg_low > reg_high:
+            reg_low, reg_high = reg_high, reg_low
         prev_close = _pos_dec(meta.get("chartPreviousClose")) or _pos_dec(meta.get("previousClose"))
         raw_name = meta.get("shortName") or meta.get("longName")
         comp_name = clean_company_name(raw_name) or None
@@ -889,18 +1000,24 @@ class FinnhubProvider(QuoteProvider):
             "reg_price": reg_price, "reg_ts": reg_ts,
             "ah_price": ah_price, "ah_ts": ah_ts,
             "pre_low": pre_low, "pre_high": pre_high,
+            "reg_low": reg_low, "reg_high": reg_high,
             "prev_close": prev_close,
             "company_name": comp_name,
         }
 
-    def _apply_yahoo_extended(self, sym: str, tick: PriceTick) -> PriceTick:
-        """Overlay extended-hours prices onto `tick` without failing the Finnhub batch."""
+    def _get_yahoo_extended(self, sym: str, *, fallback_live: bool = False) -> Optional[dict]:
+        """Fetch/cache extended-hours and regular quote metadata from Yahoo."""
         sess = self.current_session
         is_regular = sess in ("REGULAR", "OPEN")
         sess_key = str(sess or "CLOSED")
-        ttl = YAHOO_REGULAR_TTL_S if is_regular else (
-            YAHOO_EXT_TTL_S if sess in ("PRE", "AFTER") else YAHOO_CLOSED_TTL_S
-        )
+        if is_regular and fallback_live:
+            ttl = YAHOO_EXT_TTL_S
+            cache_key = (sym, f"{sess_key}:live")
+        else:
+            ttl = YAHOO_REGULAR_TTL_S if is_regular else (
+                YAHOO_EXT_TTL_S if sess in ("PRE", "AFTER") else YAHOO_CLOSED_TTL_S
+            )
+            cache_key = (sym, sess_key)
         now_m = self._clock()
         ext = None
         stale_ext = None
@@ -908,8 +1025,8 @@ class FinnhubProvider(QuoteProvider):
         with self._yahoo_lock:
             cached = (
                 self._ext_regular_cache.get(sym)
-                if is_regular
-                else self._ext_session_cache.get((sym, sess_key))
+                if (is_regular and not fallback_live)
+                else self._ext_session_cache.get(cache_key)
             )
             if cached is not None:
                 stale_ext = cached[1]
@@ -917,7 +1034,7 @@ class FinnhubProvider(QuoteProvider):
                     ext = cached[1]
             if ext is None and now_m < self._yahoo_err_until.get(sym, 0.0):
                 skip_fetch = True
-                ext = stale_ext
+                ext = None if fallback_live else stale_ext
         if ext is None and not skip_fetch:
             try:
                 fetched = self._fetch_yahoo_extended(sym)
@@ -927,14 +1044,22 @@ class FinnhubProvider(QuoteProvider):
             with self._yahoo_lock:
                 if fetched:
                     self._yahoo_err_until.pop(sym, None)
-                    if is_regular:
-                        self._ext_regular_cache[sym] = (self._clock(), fetched)
+                    ts_now = self._clock()
+                    if is_regular and not fallback_live:
+                        self._ext_regular_cache[sym] = (ts_now, fetched)
                     else:
-                        self._ext_session_cache[(sym, sess_key)] = (self._clock(), fetched)
+                        self._ext_session_cache[cache_key] = (ts_now, fetched)
                     ext = fetched
                 else:
                     self._yahoo_err_until[sym] = self._clock() + YAHOO_ERROR_TTL_S
-                    ext = stale_ext
+                    ext = None if fallback_live else stale_ext
+        return ext
+
+    def _apply_yahoo_extended(self, sym: str, tick: PriceTick) -> PriceTick:
+        """Overlay extended-hours prices onto `tick` without failing the Finnhub batch."""
+        sess = self.current_session
+        is_regular = sess in ("REGULAR", "OPEN")
+        ext = self._get_yahoo_extended(sym, fallback_live=False)
         if not ext:
             if sess == "PRE":
                 return replace(tick, day_low=None, day_high=None)
@@ -992,6 +1117,68 @@ class FinnhubProvider(QuoteProvider):
             kwargs["day_low"] = ext.get("pre_low")
             kwargs["day_high"] = ext.get("pre_high")
         return replace(tick, **kwargs)
+
+    def _build_yahoo_fallback_tick(self, sym: str) -> Optional[PriceTick]:
+        """Build a full live PriceTick directly from Yahoo Finance when Finnhub times out."""
+        ext = self._get_yahoo_extended(sym, fallback_live=True)
+        if not ext:
+            return None
+        sess = self.current_session
+        pre_price, reg_price, ah_price = ext["pre_price"], ext["reg_price"], ext["ah_price"]
+        if sess == "PRE":
+            candidates = ((pre_price, ext["pre_ts"]), (reg_price, ext["reg_ts"]), (ah_price, ext["ah_ts"]))
+            day_low, day_high = ext.get("pre_low"), ext.get("pre_high")
+        elif sess in ("REGULAR", "OPEN"):
+            candidates = ((reg_price, ext["reg_ts"]),)
+            day_low, day_high = ext.get("reg_low"), ext.get("reg_high")
+        elif sess == "AFTER":
+            candidates = ((ah_price, ext["ah_ts"]), (reg_price, ext["reg_ts"]))
+            day_low, day_high = ext.get("reg_low"), ext.get("reg_high")
+        else:
+            candidates = ((ah_price, ext["ah_ts"]), (reg_price, ext["reg_ts"]), (pre_price, ext["pre_ts"]))
+            day_low, day_high = ext.get("reg_low"), ext.get("reg_high")
+        price, ts = next(((p, t) for p, t in candidates if p is not None and p > 0), (None, None))
+        if price is None or price <= 0:
+            return None
+        pc = ext.get("prev_close")
+        if pc is not None and pc > 0:
+            chg = price - pc
+            pct = (chg / pc) * Decimal("100")
+        else:
+            chg = pct = None
+        ptime = None
+        if ts:
+            try:
+                ptime = datetime.fromtimestamp(int(ts), timezone.utc)
+            except (OverflowError, OSError, ValueError):
+                ptime = None
+        return PriceTick(
+            symbol=sym,
+            price=price,
+            prev_close=pc,
+            change=chg,
+            change_pct=pct,
+            day_high=day_high,
+            day_low=day_low,
+            provider_time=ptime,
+            fetched_at=self._now(),
+            source="yahoo_fallback",
+            pre_price=pre_price,
+            reg_price=reg_price,
+            ah_price=ah_price,
+            session_kind=sess,
+            company_name=ext.get("company_name"),
+        )
+
+    def _fetch_yahoo_fallback_ticks(self, symbols: list[str]) -> list[PriceTick]:
+        if not self._uses_real_http or not symbols:
+            return []
+        if len(symbols) == 1:
+            t = self._build_yahoo_fallback_tick(symbols[0])
+            return [t] if t is not None else []
+        with ThreadPoolExecutor(max_workers=min(6, len(symbols))) as pool:
+            built = list(pool.map(self._build_yahoo_fallback_tick, symbols))
+        return [t for t in built if t is not None]
 
     def fetch_market_status(self) -> Optional[dict]:
         d = self._get("/stock/market-status", {"exchange": "US"})

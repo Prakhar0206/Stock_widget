@@ -1,0 +1,488 @@
+"""3-tab Help & Quick Guide modal for Stock Alert Widget."""
+from __future__ import annotations
+
+import os
+import subprocess
+import tkinter as tk
+from typing import Callable, Optional
+
+from ui.common import (ACCENT, AMBER, BG, BG2, BTN, DIM, FG, GREEN, MUTED, RED,
+                       button, label)
+from ui.editor import place_near_widget
+
+try:
+    from desktop_layer import work_area_for_point
+except ImportError:
+    work_area_for_point = None
+
+_TAB_ORDER = (
+    ("basics", "Basics"),
+    ("controls", "Clicks & Shortcuts"),
+    ("sessions", "Sessions & Alerts"),
+)
+
+_CARD_BORDER = "#383838"
+_KEYCAP_BG = "#18181B"
+_KEYCAP_BORDER = "#4B5563"
+_SMALL_FONT = ("Segoe UI", 9)
+_SMALL_BOLD = ("Segoe UI", 9, "bold")
+_KEYCAP_FONT = ("Segoe UI", 9, "bold")
+
+
+class HelpDialog(tk.Toplevel):
+    """3-tab plain-English Quick Guide: Basics, Clicks & Shortcuts, Sessions & Alerts."""
+
+    def __init__(
+        self,
+        parent,
+        ctrl=None,
+        *,
+        place_anchor=None,
+        initial_tab: str = "basics",
+        on_open_settings: Optional[Callable[[], None]] = None,
+        open_folder_fn: Optional[Callable[[str], None]] = None,
+    ):
+        super().__init__(parent, bg=BG)
+        self.ctrl = ctrl
+        self._on_open_settings = on_open_settings
+        self._open_folder_fn = open_folder_fn
+        self._ready = False
+        self._active_tab = "basics"
+        self._tab_btns: dict[str, tuple[tk.Button, tk.Frame]] = {}
+        self._tab_frames: dict[str, tk.Frame] = {}
+
+        self.title("Help & Quick Guide — Stock Alert Widget")
+        self.configure(bg=BG)
+        self.resizable(False, False)
+        try:
+            self.attributes("-topmost", True)
+        except tk.TclError:
+            pass
+        self.protocol("WM_DELETE_WINDOW", self._close)
+        self.bind("<Escape>", lambda _e: self._close())
+
+        top = tk.Frame(self, bg=BG)
+        top.pack(fill="x", padx=14, pady=(8, 4))
+        label(top, "? Help & Quick Guide", fg=FG, bold=True, bg=BG).pack(anchor="w")
+        tk.Label(
+            top,
+            text="Simple guide to using your desktop stock widget.",
+            fg=MUTED,
+            bg=BG,
+            font=_SMALL_FONT,
+            anchor="w",
+        ).pack(anchor="w", pady=(1, 0))
+
+        # ---- 3-Tab Bar ----
+        tab_bar = tk.Frame(self, bg=BG2, highlightthickness=1, highlightbackground=_CARD_BORDER)
+        tab_bar.pack(fill="x", padx=14, pady=(0, 6))
+        for key, title in _TAB_ORDER:
+            cell = tk.Frame(tab_bar, bg=BG2)
+            cell.pack(side="left", fill="x", expand=True)
+            btn = tk.Button(
+                cell,
+                text=title,
+                command=lambda k=key: self.select_tab(k),
+                bg=BG2,
+                fg=MUTED,
+                activebackground="#35353A",
+                activeforeground="#FFFFFF",
+                relief="flat",
+                bd=0,
+                padx=10,
+                pady=6,
+                font=_SMALL_BOLD,
+                cursor="hand2",
+            )
+            btn.pack(fill="x")
+            bar = tk.Frame(cell, bg=BG2, height=2)
+            bar.pack(fill="x")
+            self._tab_btns[key] = (btn, bar)
+
+        self._tab_body = tk.Frame(self, bg=BG)
+        self._tab_body.pack(fill="both", expand=True, padx=14, pady=(0, 6))
+        for key, _title in _TAB_ORDER:
+            self._tab_frames[key] = tk.Frame(self._tab_body, bg=BG)
+
+        self._build_basics_tab()
+        self._build_controls_tab()
+        self._build_sessions_tab()
+
+        # ---- Footer ----
+        foot = tk.Frame(self, bg=BG)
+        foot.pack(fill="x", padx=14, pady=(2, 8))
+        self.btn_open_settings: Optional[tk.Button] = None
+        if callable(self._on_open_settings):
+            self.btn_open_settings = button(foot, "⚙ Open Settings", self._open_settings, bg=BTN)
+            self.btn_open_settings.pack(side="left", padx=(0, 6))
+        self.btn_open_folder = button(foot, "Open Data Folder", self._open_data_folder, bg=BTN)
+        self.btn_open_folder.pack(side="left", padx=(0, 8))
+        self.lbl_status = tk.Label(foot, text="", fg=MUTED, bg=BG, font=_SMALL_FONT, anchor="w")
+        self.lbl_status.pack(side="left")
+        self.btn_close = button(foot, "Close", self._close, bg=ACCENT)
+        self.btn_close.pack(side="right")
+
+        self.select_tab(initial_tab)
+        self.update_idletasks()
+        place_near_widget(self, place_anchor or parent)
+        self._ready = True
+        try:
+            self.focus_force()
+        except tk.TclError:
+            pass
+
+    # ---- Layout Helpers --------------------------------------------------------------------
+    def _card(self, parent: tk.Frame, title: str, *, last: bool = False) -> tk.Frame:
+        card = tk.Frame(parent, bg=BG2, highlightthickness=1, highlightbackground=_CARD_BORDER)
+        card.pack(fill="x", pady=(0, 2 if last else 5))
+        label(card, title, fg=FG, bold=True, bg=BG2).pack(anchor="w", padx=12, pady=(5, 2))
+        return card
+
+    @staticmethod
+    def _bullet(card: tk.Frame, text: str, *, fg: str = "#D4D4D8", bottom_pad: int = 2) -> None:
+        tk.Label(
+            card,
+            text=f"• {text}",
+            bg=BG2,
+            fg=fg,
+            font=_SMALL_FONT,
+            anchor="w",
+            justify="left",
+            wraplength=585,
+        ).pack(fill="x", padx=12, pady=(0, bottom_pad))
+
+    @staticmethod
+    def _grid_body(card: tk.Frame, *, stretch_col: int = 1, bottom_pad: int = 6) -> tk.Frame:
+        body = tk.Frame(card, bg=BG2)
+        body.pack(fill="x", padx=12, pady=(0, bottom_pad))
+        body.columnconfigure(stretch_col, weight=1)
+        return body
+
+    @staticmethod
+    def _kv_row(
+        body: tk.Frame,
+        row_idx: int,
+        title: str,
+        desc: str,
+        *,
+        title_fg: str = "#93C5FD",
+        bottom_pad: int = 2,
+    ) -> None:
+        tk.Label(
+            body,
+            text=title,
+            bg=BG2,
+            fg=title_fg,
+            font=_SMALL_BOLD,
+            anchor="nw",
+            justify="left",
+        ).grid(row=row_idx, column=0, sticky="nw", padx=(0, 12), pady=(0, bottom_pad))
+        tk.Label(
+            body,
+            text=desc,
+            bg=BG2,
+            fg="#D4D4D8",
+            font=_SMALL_FONT,
+            anchor="w",
+            justify="left",
+            wraplength=455,
+        ).grid(row=row_idx, column=1, sticky="w", pady=(0, bottom_pad))
+
+    @staticmethod
+    def _key_row(body: tk.Frame, row_idx: int, keycap: str, desc: str, *, bottom_pad: int = 2) -> None:
+        tk.Label(
+            body,
+            text=keycap,
+            bg=_KEYCAP_BG,
+            fg="#F8FAFC",
+            font=_KEYCAP_FONT,
+            padx=6,
+            pady=1,
+            highlightthickness=1,
+            highlightbackground=_KEYCAP_BORDER,
+        ).grid(row=row_idx, column=0, sticky="w", padx=(0, 12), pady=(0, bottom_pad))
+        tk.Label(
+            body,
+            text=desc,
+            bg=BG2,
+            fg="#D4D4D8",
+            font=_SMALL_FONT,
+            anchor="w",
+            justify="left",
+            wraplength=455,
+        ).grid(row=row_idx, column=1, sticky="w", pady=(0, bottom_pad))
+
+    @staticmethod
+    def _pill_row(
+        body: tk.Frame,
+        row_idx: int,
+        badge: str,
+        badge_bg: str,
+        badge_fg: str,
+        desc: str,
+        *,
+        bottom_pad: int = 3,
+    ) -> None:
+        tk.Label(
+            body,
+            text=badge,
+            bg=badge_bg,
+            fg=badge_fg,
+            font=_SMALL_BOLD,
+            padx=8,
+            pady=1,
+        ).grid(row=row_idx, column=0, sticky="w", padx=(0, 10), pady=(0, bottom_pad))
+        tk.Label(
+            body,
+            text=desc,
+            bg=BG2,
+            fg="#D4D4D8",
+            font=_SMALL_FONT,
+            anchor="w",
+            justify="left",
+            wraplength=515,
+        ).grid(row=row_idx, column=1, sticky="w", pady=(0, bottom_pad))
+
+    @staticmethod
+    def _dot_row(
+        body: tk.Frame,
+        row_idx: int,
+        color: str,
+        name: str,
+        desc: str,
+        *,
+        bottom_pad: int = 2,
+    ) -> None:
+        tk.Label(body, text="●", bg=BG2, fg=color, font=("Segoe UI", 10, "bold")).grid(
+            row=row_idx, column=0, sticky="w", padx=(0, 6), pady=(0, bottom_pad)
+        )
+        tk.Label(body, text=name, bg=BG2, fg=FG, font=_SMALL_BOLD, anchor="w").grid(
+            row=row_idx, column=1, sticky="w", padx=(0, 10), pady=(0, bottom_pad)
+        )
+        tk.Label(
+            body,
+            text=desc,
+            bg=BG2,
+            fg="#D4D4D8",
+            font=_SMALL_FONT,
+            anchor="w",
+            justify="left",
+            wraplength=500,
+        ).grid(row=row_idx, column=2, sticky="w", pady=(0, bottom_pad))
+
+    # ---- Tab 1: Basics ---------------------------------------------------------------------
+    def _build_basics_tab(self) -> None:
+        tab = self._tab_frames["basics"]
+
+        c1 = self._card(tab, "What This Widget Does")
+        self._bullet(c1, "Stays quietly on your desktop behind open windows so it never blocks your work.")
+        self._bullet(c1, "Monitors your US stocks in Pre-Market, Regular Hours, and After-Hours.")
+        self._bullet(c1, "Alert-only tool: it never connects to a broker and never places trades.", bottom_pad=6)
+
+        c2 = self._card(tab, "The 3 Views")
+        g2 = self._grid_body(c2)
+        self._kv_row(g2, 0, "Main Widget", "Your full desktop watchlist pinned to your wallpaper.")
+        self._kv_row(g2, 1, "Mini Tracker", "A small always-on-top corner strip for quick glances over other apps.")
+        self._kv_row(
+            g2,
+            2,
+            "Edit Mode",
+            "Add, remove, or reorder stocks, set price alerts, change settings, or move the widget.",
+            bottom_pad=0,
+        )
+
+        c3 = self._card(tab, "Top-Right Header Icons")
+        g3 = self._grid_body(c3)
+        self._kv_row(g3, 0, "Filter (funnel)", "Choose which stocks appear on the Main Widget (hidden stocks still fire alerts).")
+        self._kv_row(g3, 1, "Bell (🔔)", "Opens the Alerts Inbox for alerts triggered while you were away.")
+        self._kv_row(g3, 2, "Mini switch", "Turns the floating Mini Tracker on or off.")
+        self._kv_row(g3, 3, "Gear (⚙)", "Opens Edit Mode.", bottom_pad=0)
+
+        c4 = self._card(tab, "API Keys (First-Time Setup)", last=True)
+        self._bullet(
+            c4,
+            "Live quotes use a free Finnhub API key. Add or manage keys anytime in Settings → Live Feed & Keys "
+            "(adding more free keys speeds up updates on larger watchlists).",
+            bottom_pad=6,
+        )
+
+    # ---- Tab 2: Clicks & Shortcuts ---------------------------------------------------------
+    def _build_controls_tab(self) -> None:
+        tab = self._tab_frames["controls"]
+
+        c1 = self._card(tab, "Mouse Actions")
+        g1 = self._grid_body(c1)
+        self._kv_row(
+            g1,
+            0,
+            "Right-click a stock",
+            "See the Day / Pre-Market Range bar, open a chart, edit alerts, or filter stocks (works on Main Widget & Mini Tracker).",
+        )
+        self._kv_row(g1, 1, "Double-click a stock", "Open Edit Mode directly to that stock.")
+        self._kv_row(g1, 2, "Drag a row (Edit Mode)", "Reorder your watchlist (press Esc to cancel).")
+        self._kv_row(
+            g1,
+            3,
+            "✥ Move (Edit Mode)",
+            "Drag the Main Widget anywhere on any monitor (Reset position snaps it back).",
+            bottom_pad=0,
+        )
+
+        c2 = self._card(tab, "Keyboard Shortcuts (Work Anywhere)", last=True)
+        g2 = self._grid_body(c2, bottom_pad=3)
+        shortcuts = (
+            ("Alt + W (hold)", "Peek the Main Widget over all open windows (works even when hidden)."),
+            ("Alt + Shift + H", "Hide or show both widgets for instant privacy (alerts keep running)."),
+            ("Alt + Shift + T", "Turn the floating Mini Tracker on or off."),
+            ("Alt + Shift + W", "Open or close Edit Mode."),
+            ("Alt + A", "Acknowledge the latest alert (stops repeating alarms)."),
+            ("Alt + M", "Mute or unmute alert sounds and Windows notifications."),
+            ("Ctrl + Alt + Shift + R", "Restart the widget cleanly."),
+            ("Ctrl + Alt + Shift + Q", "Quit the widget completely."),
+            ("Ctrl + Alt + S", "Launch the widget when it is closed (toggleable in Settings)."),
+        )
+        for idx, (cap, desc) in enumerate(shortcuts):
+            self._key_row(g2, idx, cap, desc, bottom_pad=2)
+        tk.Label(
+            c2,
+            text="Tip: Press Esc inside Edit Mode (or wait 60s) to return to the desktop view.",
+            bg=BG2,
+            fg=MUTED,
+            font=_SMALL_FONT,
+            anchor="w",
+        ).pack(fill="x", padx=12, pady=(1, 5))
+
+    # ---- Tab 3: Sessions & Alerts ----------------------------------------------------------
+    def _build_sessions_tab(self) -> None:
+        tab = self._tab_frames["sessions"]
+
+        c1 = self._card(tab, "Market Sessions")
+        g1 = self._grid_body(c1)
+        self._pill_row(
+            g1,
+            0,
+            "PH",
+            "#78350F",
+            "#FDE68A",
+            "Pre-Market (4:00–9:30 AM ET): Early trading before the bell; right-click shows the Pre-Market (PH) Range.",
+        )
+        self._pill_row(
+            g1,
+            1,
+            "RH",
+            "#14532D",
+            "#86EFAC",
+            "Regular Hours (9:30 AM–4:00 PM ET): Main market with ~1-second live updates and brief green/red price flashes.",
+        )
+        self._pill_row(
+            g1,
+            2,
+            "AH",
+            "#312E81",
+            "#C7D2FE",
+            "After-Hours (4:00–8:00 PM ET): Evening trading after the closing bell.",
+        )
+        self._pill_row(
+            g1,
+            3,
+            "Closed",
+            "#334155",
+            "#E2E8F0",
+            "Overnight, weekends & US holidays: Calm silver prices showing the last trading session.",
+            bottom_pad=0,
+        )
+
+        c2 = self._card(tab, "Status Dot Colors")
+        g2 = self._grid_body(c2, stretch_col=2)
+        self._dot_row(g2, 0, GREEN, "Green", "Live and updating normally (pulses gently when fresh data arrives).")
+        self._dot_row(g2, 1, AMBER, "Amber", "Reconnecting, delayed, or an API key is cooling down.")
+        self._dot_row(
+            g2,
+            2,
+            RED,
+            "Red",
+            "Offline, no API key configured, or server problem (hover the top bar for details).",
+            bottom_pad=0,
+        )
+
+        c3 = self._card(tab, "How Alerts Work", last=True)
+        self._bullet(
+            c3,
+            "Price & % Alerts: Click any stock in Edit Mode to set Crossing, Above/Below, Channel, or Moving alerts (LOW, MEDIUM, HIGH, or CUSTOM).",
+        )
+        self._bullet(
+            c3,
+            "Approaching Alerts: Optional early heads-up (1%–3%) before your target hits — configure in Settings → Alerts & Sound.",
+        )
+        self._bullet(
+            c3,
+            "Alerts Inbox (🔔): Missed alerts (including while your PC slept) wait in the Inbox with live price comparison plus 1-click Chart and Re-arm.",
+            bottom_pad=6,
+        )
+
+    # ---- Tab Switching, Positioning & Actions ----------------------------------------------
+    def _clamp_to_work_area(self) -> None:
+        if not self.winfo_exists():
+            return
+        try:
+            w, h = self.winfo_reqwidth(), self.winfo_reqheight()
+            x, y = int(self.winfo_x()), int(self.winfo_y())
+            sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
+        except Exception:
+            return
+        l, t, r, b = 0, 0, sw, sh
+        if work_area_for_point is not None:
+            try:
+                wl, wt, wr, wb = work_area_for_point(x + w // 2, y + h // 2)
+                if wr > wl and wb > wt:
+                    l, t, r, b = wl, wt, wr, wb
+            except Exception:
+                pass
+        cx = max(l, min(x, r - w))
+        cy = max(t, min(y, b - h))
+        if (cx, cy) != (x, y):
+            try:
+                self.geometry(f"+{cx}+{cy}")
+            except tk.TclError:
+                pass
+
+    def select_tab(self, tab_key: str) -> None:
+        key = tab_key if tab_key in self._tab_frames else "basics"
+        self._active_tab = key
+        for k, frame in self._tab_frames.items():
+            btn, bar = self._tab_btns[k]
+            if k == key:
+                frame.pack(fill="both", expand=True)
+                btn.config(bg="#2B2B30", fg="#FFFFFF")
+                bar.config(bg=ACCENT)
+            else:
+                frame.pack_forget()
+                btn.config(bg=BG2, fg=MUTED)
+                bar.config(bg=BG2)
+        if getattr(self, "_ready", False):
+            self.update_idletasks()
+            self._clamp_to_work_area()
+
+    def _open_settings(self) -> None:
+        if callable(self._on_open_settings):
+            self._on_open_settings()
+
+    def _open_data_folder(self) -> None:
+        folder = str(getattr(getattr(self.ctrl, "store", None), "dir", "") or "")
+        if not folder:
+            self.lbl_status.config(text="Data folder is unavailable.", fg=DIM)
+            return
+        try:
+            if callable(self._open_folder_fn):
+                self._open_folder_fn(folder)
+            elif os.name == "nt":
+                os.startfile(folder)  # type: ignore[attr-defined]
+            else:
+                subprocess.Popen(["xdg-open", folder])
+            self.lbl_status.config(text="", fg=MUTED)
+        except Exception as exc:
+            self.lbl_status.config(text=str(exc) or "Could not open data folder.", fg=RED)
+
+    def _close(self) -> None:
+        if self.winfo_exists():
+            self.destroy()

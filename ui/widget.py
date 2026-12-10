@@ -11,6 +11,7 @@ from typing import Callable
 from ui.common import (ACCENT, AMBER, BG, BG2, BTN, DIM, FG, GREEN, GREY,
                        MUTED, RED, TRANSPARENT_KEY, StockRowPopover, button, label)
 from ui.editor import AddStockDialog, AlertDialog, ApiKeysStatusDialog, ChoiceDialog, StockEditor
+from ui.help import HelpDialog
 from ui.inbox import AlertInboxDialog
 from ui.mini_tracker import MiniTrackerWindow, StockFilterDialog, rounded_rect_points
 from ui.settings import FirstRunKeyDialog, SettingsDialog
@@ -59,6 +60,7 @@ _EDIT_DIALOG_TYPES = (
     ApiKeysStatusDialog,
     ChoiceDialog,
     FirstRunKeyDialog,
+    HelpDialog,
     SettingsDialog,
 )
 MAX_NICKNAME_CHARS = 16
@@ -119,6 +121,7 @@ class EditPanel(tk.Frame):
         self._add_dlg = None
         self._keys_dlg = None
         self._settings_dlg = None
+        self._help_dlg = None
         self._rows: dict = {}
         self._row_bars: dict[str, tuple[tk.Frame, tk.Canvas]] = {}
         self._row_order: list[str] = []
@@ -154,6 +157,11 @@ class EditPanel(tk.Frame):
         self.btn_mini.pack(side="left", padx=6)
         self.btn_hide = button(top, "Hide", view.toggle_hidden)
         self.btn_hide.pack(side="left", padx=6)
+        self._hide_tip_win: tk.Toplevel | None = None
+        self._hide_tip_lbl: tk.Label | None = None
+        self.btn_hide.bind("<Enter>", self._show_hide_tip)
+        self.btn_hide.bind("<Leave>", self._hide_hide_tip)
+        self.btn_hide.bind("<ButtonPress>", self._hide_hide_tip)
         self.btn_alerts = button(top, "Alerts", view.open_alert_inbox)
         self.btn_alerts.pack(side="left", padx=6)
         button(top, "Quit", view.request_quit, bg="#7F1D1D").pack(side="right")
@@ -177,6 +185,8 @@ class EditPanel(tk.Frame):
         self.btn_restart.pack(side="right")
         self.btn_restart.bind("<Enter>", self._show_restart_tip)
         self.btn_restart.bind("<Leave>", self._hide_restart_tip)
+        self.btn_help = button(bottom, "? Help", self._open_help)
+        self.btn_help.pack(side="right", padx=(0, 6))
         wrap = tk.Frame(self, bg=BG)
         wrap.pack(fill="both", expand=True, padx=6, pady=6)
         self.canvas = tk.Canvas(wrap, bg=BG, highlightthickness=0, width=660, height=100)
@@ -204,7 +214,7 @@ class EditPanel(tk.Frame):
             except tk.TclError:
                 pass
             self._wheel_bind_id = None
-        for attr in ("_add_dlg", "_keys_dlg", "_settings_dlg", "_restart_tip_win"):
+        for attr in ("_add_dlg", "_keys_dlg", "_settings_dlg", "_help_dlg", "_restart_tip_win", "_hide_tip_win"):
             dlg = getattr(self, attr, None)
             if dlg is not None:
                 try:
@@ -215,46 +225,71 @@ class EditPanel(tk.Frame):
                 setattr(self, attr, None)
         super().destroy()
 
-    def _show_restart_tip(self, event=None) -> None:
+    def _show_button_tip(self, btn: tk.Misc, win_attr: str, lbl_attr: str, text: str, event=None) -> None:
         try:
-            if not self.btn_restart.winfo_exists():
+            if not btn.winfo_exists():
                 return
-            if self._restart_tip_win is None or not self._restart_tip_win.winfo_exists():
-                self._restart_tip_win = tk.Toplevel(self.view.root, bg="#111827", bd=1, relief="solid")
-                self._restart_tip_win.overrideredirect(True)
+            tip_win = getattr(self, win_attr, None)
+            tip_lbl = getattr(self, lbl_attr, None)
+            if tip_win is None or not tip_win.winfo_exists():
+                tip_win = tk.Toplevel(self.view.root, bg="#111827", bd=1, relief="solid")
+                tip_win.overrideredirect(True)
                 try:
-                    self._restart_tip_win.attributes("-topmost", True)
+                    tip_win.attributes("-topmost", True)
                 except tk.TclError:
                     pass
-                self._restart_tip_lbl = tk.Label(
-                    self._restart_tip_win, text="Restart widget", bg="#111827", fg="#F9FAFB",
+                tip_lbl = tk.Label(
+                    tip_win, text=text, bg="#111827", fg="#F9FAFB",
                     font=self.view.fs, padx=6, pady=2, justify="left",
                 )
-                self._restart_tip_lbl.pack()
+                tip_lbl.pack()
+                setattr(self, win_attr, tip_win)
+                setattr(self, lbl_attr, tip_lbl)
+            elif tip_lbl is not None:
+                tip_lbl.config(text=text)
             if event is not None and hasattr(event, "x_root") and hasattr(event, "y_root"):
                 px, py = int(event.x_root), int(event.y_root)
                 x, y = px + 10, py + 16
             else:
-                px = self.btn_restart.winfo_rootx()
-                py = self.btn_restart.winfo_rooty() - 26
+                px = btn.winfo_rootx()
+                py = btn.winfo_rooty() - 26
                 x, y = px, py
-            self._restart_tip_win.update_idletasks()
-            tw = self._restart_tip_win.winfo_reqwidth()
-            th = self._restart_tip_win.winfo_reqheight()
+            tip_win.update_idletasks()
+            tw = tip_win.winfo_reqwidth()
+            th = tip_win.winfo_reqheight()
             l, t, r, b = self.view._tooltip_work_area(px, py)
             x = max(l, min(x, r - tw))
             y = max(t, min(y, b - th))
-            self._restart_tip_win.geometry(f"+{x}+{y}")
-            self._restart_tip_win.deiconify()
+            tip_win.geometry(f"+{x}+{y}")
+            tip_win.deiconify()
         except tk.TclError:
             pass
 
-    def _hide_restart_tip(self, _event=None) -> None:
-        if self._restart_tip_win is not None:
+    def _hide_button_tip(self, win_attr: str) -> None:
+        tip_win = getattr(self, win_attr, None)
+        if tip_win is not None:
             try:
-                self._restart_tip_win.withdraw()
+                tip_win.withdraw()
             except tk.TclError:
                 pass
+
+    def _show_restart_tip(self, event=None) -> None:
+        self._show_button_tip(self.btn_restart, "_restart_tip_win", "_restart_tip_lbl", "Restart widget", event)
+
+    def _hide_restart_tip(self, _event=None) -> None:
+        self._hide_button_tip("_restart_tip_win")
+
+    def _show_hide_tip(self, event=None) -> None:
+        self._show_button_tip(
+            self.btn_hide,
+            "_hide_tip_win",
+            "_hide_tip_lbl",
+            "Hide widgets (press Alt+Shift+H to show again)",
+            event,
+        )
+
+    def _hide_hide_tip(self, _event=None) -> None:
+        self._hide_button_tip("_hide_tip_win")
 
     def _wheel(self, e):
         try:
@@ -735,6 +770,38 @@ class EditPanel(tk.Frame):
         )
         if dlg.winfo_exists():
             self._settings_dlg = dlg
+
+    def _open_help(self, initial_tab: str = "basics"):
+        self.view._touch()
+        if self._help_dlg is not None:
+            try:
+                if self._help_dlg.winfo_exists():
+                    if hasattr(self._help_dlg, "select_tab"):
+                        self._help_dlg.select_tab(initial_tab)
+                    self._help_dlg.lift()
+                    self._help_dlg.focus_force()
+                    return
+            except tk.TclError:
+                pass
+        dlg = HelpDialog(
+            self.view.root,
+            self.ctrl,
+            place_anchor=self.view.root,
+            initial_tab=initial_tab,
+            on_open_settings=self._open_settings_from_help,
+        )
+        if dlg.winfo_exists():
+            self._help_dlg = dlg
+
+    def _open_settings_from_help(self) -> None:
+        if self._help_dlg is not None:
+            try:
+                if self._help_dlg.winfo_exists():
+                    self._help_dlg.destroy()
+            except tk.TclError:
+                pass
+            self._help_dlg = None
+        self._open_settings()
 
     def _test_alert(self):
         self.ctrl.send_test_alert(self.view.now_fn())

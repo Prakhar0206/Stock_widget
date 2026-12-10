@@ -242,7 +242,8 @@ class Scheduler(threading.Thread):
             self._emit_partial(exc, self.now_fn())
             cap = max(15.0, float(self.effective_poll_seconds(len(symbols), session))) if (adaptive and active) else _calc_nominal()
             d = min(float(self.backoff.next_delay()), cap)
-            self.out.put(("error", "network", str(exc), now))
+            kind = "server" if getattr(exc, "server_timeout", False) else "network"
+            self.out.put(("error", kind, str(exc), now))
             return d
         except MalformedResponse as exc:
             self._emit_invalid_keys(now)
@@ -269,7 +270,7 @@ class Scheduler(threading.Thread):
                     or session_changed
                     or abs((ticks_now - self._last_status_at).total_seconds()) >= STATUS_POLL_S
                 )
-            if need_status:
+            if need_status and not getattr(self.provider, "using_yahoo_fallback", False):
                 try:                                    # market status rides along with polls
                     st = self.provider.fetch_market_status()
                     if st is not None:

@@ -13,6 +13,7 @@ SOURCE_NAMES = {
     "mock": "Mock feed",
     "test": "Test",
     "yahoo_1m": "Yahoo 1m (Offline)",
+    "yahoo_fallback": "Yahoo Finance (backup)",
 }
 
 
