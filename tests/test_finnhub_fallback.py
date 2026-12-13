@@ -346,10 +346,12 @@ def test_yahoo_fallback_during_cooldown_detects_real_wifi_drop(tmp_path, monkeyp
         fp.close()
 
 
-def test_partial_finnhub_timeout_backfills_missing_symbols_from_yahoo(monkeypatch):
+def test_partial_finnhub_timeout_backfills_missing_symbols_from_yahoo(tmp_path, monkeypatch):
+    seen_timeouts = []
     fp = FinnhubProvider("k1", sleep_fn=lambda _s: None)
     try:
         def fake_fh_get(url, params=None, timeout=None, headers=None):
+            seen_timeouts.append(timeout)
             sym = (params or {}).get("symbol")
             if sym == "TTWO":
                 raise requests.exceptions.ReadTimeout("single timeout")
@@ -364,13 +366,23 @@ def test_partial_finnhub_timeout_backfills_missing_symbols_from_yahoo(monkeypatc
 
         fp.current_session = "PRE"
         ticks = fp.fetch_quotes(["AAPL", "TTWO"])
+        assert seen_timeouts and all(t == fp._timeout for t in seen_timeouts)
         assert [t.symbol for t in ticks] == ["AAPL", "TTWO"]
         assert ticks[0].source == "finnhub"
         assert ticks[1].source == "yahoo_fallback"
         assert ticks[1].price == Decimal("241.0")
-        assert fp.server_down is True
+        assert fp.server_down is False
         assert fp.is_offline is False
-        assert fp.using_yahoo_fallback is True
+        assert fp.using_yahoo_fallback is False
+        assert fp._finnhub_down_until == 0.0
+
+        now_ref = [T_PRE]
+        ctrl, _sched, _q = _make_controller(tmp_path, ["AAPL", "TTWO"], fp, now_ref=now_ref)
+        ctrl.session_override = Session.PRE
+        ctrl.on_ticks(ticks, now_ref[0])
+        strip = ctrl.status_strip(now_ref[0])
+        assert strip.heartbeat_color == "green"
+        assert strip.problems == []
     finally:
         fp.close()
 
@@ -503,3 +515,124 @@ def test_ws_live_ticks_preserve_rest_fallback_status_with_clear_tooltip_until_re
     strip_ok = ctrl.status_strip(now_ref[0])
     assert strip_ok.heartbeat_color == "green"
     assert strip_ok.problems == []
+
+
+def test_weekday_overnight_closed_rollover_clears_stale_ah_in_pre_and_regular(tmp_path):
+    class _Prov:
+        key_count = 1
+        server_down = False
+        is_offline = False
+
+        def healthy_key_count(self):
+            return 1
+
+        def pool_status(self):
+            return []
+
+        def fetch_quotes(self, symbols):
+            return []
+
+    wed_after = datetime(2026, 10, 21, 17, 0, tzinfo=ET).astimezone(timezone.utc)
+    thu_closed = datetime(2026, 10, 22, 0, 5, tzinfo=ET).astimezone(timezone.utc)
+    thu_pre = datetime(2026, 10, 22, 7, 0, tzinfo=ET).astimezone(timezone.utc)
+    thu_reg = datetime(2026, 10, 22, 11, 5, tzinfo=ET).astimezone(timezone.utc)
+    now_ref = [wed_after]
+
+    ctrl, _sched, _q = _make_controller(tmp_path, ["AAPL"], _Prov(), now_ref=now_ref)
+    ctrl.on_ticks([
+        PriceTick(
+            symbol="AAPL",
+            price=Decimal("205.50"),
+            prev_close=Decimal("200.00"),
+            change=Decimal("5.50"),
+            change_pct=Decimal("2.75"),
+            day_high=Decimal("206.00"),
+            day_low=Decimal("201.00"),
+            provider_time=wed_after,
+            fetched_at=wed_after,
+            source="finnhub",
+            pre_price=Decimal("201.00"),
+            reg_price=Decimal("204.00"),
+            ah_price=Decimal("205.50"),
+            session_kind="AFTER",
+        )
+    ], wed_after)
+
+    # Overnight CLOSED poll preserves Wed AH and keeps Wed session_date
+    now_ref[0] = thu_closed
+    ctrl.on_ticks([
+        PriceTick(
+            symbol="AAPL",
+            price=Decimal("205.50"),
+            prev_close=Decimal("200.00"),
+            change=Decimal("5.50"),
+            change_pct=Decimal("2.75"),
+            day_high=Decimal("206.00"),
+            day_low=Decimal("201.00"),
+            provider_time=wed_after,
+            fetched_at=thu_closed,
+            source="finnhub",
+            pre_price=Decimal("201.00"),
+            reg_price=Decimal("204.00"),
+            ah_price=Decimal("205.50"),
+            session_kind="CLOSED",
+        )
+    ], thu_closed)
+    ss = ctrl.engine.state["symbols"]["AAPL"]
+    assert ss["session_date"] == "2026-10-21"
+    assert ss["ah_price"] == "205.50"
+    assert ctrl.row_views(thu_closed)[0].ah_price_text == "205.50"
+
+    # Before first Thursday tick arrives, PRE row_views suppresses stale AH immediately
+    now_ref[0] = thu_pre
+    assert ctrl.row_views(thu_pre)[0].ah_price_text == "—"
+
+    # First Thursday PRE tick advances session_date and purges stale AH cleanly
+    ctrl.on_ticks([
+        PriceTick(
+            symbol="AAPL",
+            price=Decimal("207.25"),
+            prev_close=Decimal("204.00"),
+            change=Decimal("3.25"),
+            change_pct=Decimal("1.59"),
+            day_high=Decimal("208.00"),
+            day_low=Decimal("206.50"),
+            provider_time=thu_pre,
+            fetched_at=thu_pre,
+            source="finnhub",
+            pre_price=Decimal("207.25"),
+            reg_price=Decimal("204.00"),
+            ah_price=None,
+            session_kind="PRE",
+        )
+    ], thu_pre)
+    assert ss["session_date"] == "2026-10-22"
+    assert "ah_price" not in ss
+    assert ctrl.rows["AAPL"].ah_price is None
+    assert ctrl.row_views(thu_pre)[0].ah_price_text == "—"
+
+    # Self-heal pre-tainted state.json (session_date == today + stale ah_price) on next live REGULAR tick
+    now_ref[0] = thu_reg
+    ss["ah_price"] = "240.00"
+    ctrl.rows["AAPL"].ah_price = Decimal("240.00")
+    ctrl.on_ticks([
+        PriceTick(
+            symbol="AAPL",
+            price=Decimal("209.00"),
+            prev_close=Decimal("204.00"),
+            change=Decimal("5.00"),
+            change_pct=Decimal("2.45"),
+            day_high=Decimal("210.00"),
+            day_low=Decimal("207.00"),
+            provider_time=thu_reg,
+            fetched_at=thu_reg,
+            source="finnhub",
+            pre_price=Decimal("207.25"),
+            reg_price=Decimal("209.00"),
+            ah_price=None,
+            session_kind="REGULAR",
+        )
+    ], thu_reg)
+    assert "ah_price" not in ss
+    assert ctrl.rows["AAPL"].ah_price is None
+    assert ctrl.row_views(thu_reg)[0].ah_price_text == "—"

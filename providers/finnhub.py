@@ -604,8 +604,7 @@ class FinnhubProvider(QuoteProvider):
         try:
             if self._uses_real_http:
                 req_headers = {TOKEN_HEADER: key} if key is not None else None
-                req_timeout = (min(4.0, float(self._timeout)), float(self._timeout))
-                r = self._s.get(BASE + path, params=params, timeout=req_timeout, headers=req_headers)
+                r = self._s.get(BASE + path, params=params, timeout=self._timeout, headers=req_headers)
             else:
                 r = self._s.get(BASE + path, params=params, timeout=self._timeout)
         except Exception as exc:                              # requests errors: never echo the text
@@ -782,19 +781,31 @@ class FinnhubProvider(QuoteProvider):
                 for ft in fb_ticks:
                     by_sym[ft.symbol] = ft
                 merged = [by_sym.pop(s) for s in symbols if s in by_sym]
+                major_outage = aborted_on_net or (not ticks) or (len(failed_symbols) >= 3)
                 with self._pool_lock:
                     self._offline = False
-                    self._server_down = True
-                    self._using_yahoo_fallback = True
-                    if aborted_on_net or not ticks:
+                    if major_outage:
+                        self._server_down = True
+                        self._using_yahoo_fallback = True
                         self._finnhub_down_until = self._clock() + FINNHUB_OUTAGE_COOLDOWN_S
+                    else:
+                        self._server_down = False
+                        self._using_yahoo_fallback = False
+                        self._finnhub_down_until = 0.0
                 if key_had_success and current_key_idx is not None:
                     self._on_slot_key_succeeded(current_key_idx)
-                log.warning(
-                    "Finnhub timed out on %d symbol(s); served %d via Yahoo backup",
-                    len(failed_symbols),
-                    len(fb_ticks),
-                )
+                if major_outage:
+                    log.warning(
+                        "Finnhub timed out on %d symbol(s); served %d via Yahoo backup",
+                        len(failed_symbols),
+                        len(fb_ticks),
+                    )
+                else:
+                    log.info(
+                        "Finnhub timed out on %d symbol(s); backfilled %d via Yahoo",
+                        len(failed_symbols),
+                        len(fb_ticks),
+                    )
                 return merged
 
         if (aborted_on_net or (not ticks and net_failures)) and last_net_exc is not None:

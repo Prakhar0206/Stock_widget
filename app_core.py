@@ -659,9 +659,16 @@ class AppController:
             has_fallback = any(getattr(t, "source", "") == "yahoo_fallback" for t in ticks)
             all_ws = all(getattr(t, "source", "") == "finnhub_ws" for t in ticks)
             if has_fallback:
-                self.feed_kind = "degraded"
-                self.server_down = True
-                self._using_yahoo_fallback = True
+                provider_srv_down = bool(getattr(self.provider, "server_down", True))
+                provider_fb = bool(getattr(self.provider, "using_yahoo_fallback", True))
+                if provider_srv_down or provider_fb:
+                    self.feed_kind = "degraded"
+                    self.server_down = True
+                    self._using_yahoo_fallback = True
+                else:
+                    self.feed_kind = "ok"
+                    self.server_down = False
+                    self._using_yahoo_fallback = False
             elif all_ws:
                 self.feed_kind = "ok"
             else:
@@ -683,18 +690,17 @@ class AppController:
             if t.price > 0 and not row.paused:
                 row.tick, row.last_ok = t, now
             ss = self.engine.state.setdefault("symbols", {}).setdefault(stock.symbol, {})
-            if ss.get("session_date") != et_date:
+            if session != Session.CLOSED and ss.get("session_date") != et_date:
                 ss["session_date"] = et_date
-                if session != Session.CLOSED:
-                    ss.pop("pre_price", None)
-                    ss.pop("ah_price", None)
-                    ss.pop("day_low", None)
-                    ss.pop("day_high", None)
-                    ss.pop("day_range_session", None)
-                    row.pre_price = None
-                    row.ah_price = None
-                    row.day_low = None
-                    row.day_high = None
+                ss.pop("pre_price", None)
+                ss.pop("ah_price", None)
+                ss.pop("day_low", None)
+                ss.pop("day_high", None)
+                ss.pop("day_range_session", None)
+                row.pre_price = None
+                row.ah_price = None
+                row.day_low = None
+                row.day_high = None
             if t.price > 0 and not row.paused:
                 t_pre = _safe_dec(getattr(t, "pre_price", None))
                 t_reg = _safe_dec(getattr(t, "reg_price", None))
@@ -771,6 +777,9 @@ class AppController:
                 if t_ah is not None:
                     row.ah_price = t_ah
                     ss["ah_price"] = str(t_ah)
+                elif session in (Session.PRE, Session.REGULAR):
+                    row.ah_price = None
+                    ss.pop("ah_price", None)
                 elif session == Session.AFTER:
                     row.ah_price = t.price
                     ss["ah_price"] = str(t.price)
@@ -2289,9 +2298,14 @@ class AppController:
             reg = (row.reg_price if row.reg_price is not None else
                    (_safe_dec(ss.get("reg_price")) or
                     _safe_dec((self.engine.state.get("last_regular", {}).get(s.symbol) or {}).get("price"))))
-            ah = row.ah_price if row.ah_price is not None else _safe_dec(ss.get("ah_price"))
             has_session_date = bool(ss.get("session_date"))
             same_day = (ss.get("session_date") == et_date)
+            ah_ok = (same_day if has_session_date else True) if sess in (Session.PRE, Session.REGULAR) else True
+            ah = (
+                (row.ah_price if row.ah_price is not None else _safe_dec(ss.get("ah_price")))
+                if ah_ok
+                else None
+            )
             range_sess = ss.get("day_range_session")
             if sess == Session.PRE:
                 allow_saved_range = same_day and range_sess == "PRE"
