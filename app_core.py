@@ -6,6 +6,7 @@ import copy
 import inspect
 import logging
 import math
+import threading
 from dataclasses import dataclass, field, replace
 from datetime import datetime, time as dtime, timedelta, timezone
 from decimal import Decimal
@@ -177,10 +178,15 @@ class AppController:
         self._pending_catchup_since: Optional[datetime] = _parse_iso_utc(
             self.engine.state.get("pending_catchup_since")
         )
+        self._pending_catchup_symbols: dict[str, datetime] = {}
+        self._catchup_retry_after: Optional[datetime] = None
+        self._catchup_fail_count: int = 0
+        self._pre_catchup_prev_prices: dict[str, tuple[Optional[Decimal], dict[str, Optional[Decimal]]]] = {}
         self._queued_wake_since: Optional[datetime] = None
         self._buffered_ticks: list[tuple[list, datetime]] = []
         self._replaying_buffer: bool = False
         self._syncing_ack: bool = False
+        self._state_lock = threading.RLock()
         if not isinstance(self.engine.state.get("unacked_alerts"), list):
             self.engine.state["unacked_alerts"] = []
         self._startup_last_active_at: Optional[datetime] = (
@@ -221,7 +227,8 @@ class AppController:
             if kind == "ticks":
                 self.on_ticks(msg[1], msg[2])
             elif kind == "status":
-                self.provider_status, self.provider_status_at = msg[1], msg[2]
+                with self._state_lock:
+                    self.provider_status, self.provider_status_at = msg[1], msg[2]
             elif kind == "invalid_key":
                 self.on_invalid_key(msg[1], msg[2], msg[3])
             elif kind == "error":
@@ -453,7 +460,8 @@ class AppController:
                 continue
             if not session_matches_scope(session, a.session_scope, extended_hours=extended):
                 continue
-            res = self._proximity_target_for_alert(stock, a, tick.price, tick.prev_close)
+            eff_pc = self.engine.effective_prev_close(stock.symbol, tick.prev_close, now)
+            res = self._proximity_target_for_alert(stock, a, tick.price, eff_pc)
             if res is None:
                 continue
             target_p, dist_pct = res
@@ -598,39 +606,76 @@ class AppController:
 
     def session(self, now: datetime) -> Session:
         """Resolve authoritative US session from calendar rules, holiday closures, and live exchange periods."""
-        if self.session_override is not None:
-            return self.session_override
-        return resolve_session(
-            self.calendar,
-            now,
-            provider_status=self.provider_status,
-            provider_status_at=self.provider_status_at,
-            trading_periods=getattr(self.provider, "trading_periods", None),
-        )
+        with self._state_lock:
+            if self.session_override is not None:
+                return self.session_override
+            return resolve_session(
+                self.calendar,
+                now,
+                provider_status=self.provider_status,
+                provider_status_at=self.provider_status_at,
+                trading_periods=getattr(self.provider, "trading_periods", None),
+            )
+
+    def _snapshot_pre_catchup_prev_prices(self) -> None:
+        syms_state = self.engine.state.get("symbols") or {}
+        for s in self.wl.symbols:
+            if s.symbol in self._pre_catchup_prev_prices:
+                continue
+            rt = self.engine.runtime(s.symbol)
+            ss = syms_state.get(s.symbol) if isinstance(syms_state, dict) else {}
+            if not isinstance(ss, dict):
+                ss = {}
+            self.engine._seed_prev_scopes(rt, ss)
+            self._pre_catchup_prev_prices[s.symbol] = (rt.prev_price, dict(rt.prev_price_by_scope))
+
+    def _restore_pre_catchup_prev_prices(self) -> None:
+        if not self._pre_catchup_prev_prices:
+            return
+        for sym, (prev_px, by_scope) in self._pre_catchup_prev_prices.items():
+            rt = self.engine.runtime(sym)
+            rt.prev_price = prev_px
+            rt.prev_price_by_scope = dict(by_scope)
+            rt._scopes_seeded = True
+        self._pre_catchup_prev_prices.clear()
 
     def on_ticks(self, ticks: list, now: datetime) -> None:
-        if self._catchup_in_flight and not self._replaying_buffer:
-            if ticks:
-                self._buffered_ticks.append((list(ticks), now))
-                if len(self._buffered_ticks) > 200:
-                    del self._buffered_ticks[: len(self._buffered_ticks) - 200]
-            return
-        if ticks and not self._replaying_buffer:
-            catchup_since = self._pending_catchup_since
-            if catchup_since is None:
-                prev_active = _parse_iso_utc(self.engine.state.get("last_active_at"))
-                gap_s = max(90.0, float(getattr(self.cfg, "poll_seconds", 60) or 60) + 30.0)
-                if prev_active is not None and (_to_utc(now) - prev_active).total_seconds() > gap_s:
-                    catchup_since = prev_active
-            if catchup_since is not None:
-                self._set_pending_catchup_since(None)
-                started = self.start_offline_catchup(now, since=catchup_since)
-                if started and self._catchup_in_flight:
+        with self._state_lock:
+            if self._catchup_in_flight and not self._replaying_buffer:
+                if ticks:
                     self._buffered_ticks.append((list(ticks), now))
                     if len(self._buffered_ticks) > 200:
                         del self._buffered_ticks[: len(self._buffered_ticks) - 200]
-                    return
-        self._process_ticks_now(ticks, now)
+                return
+            if ticks and not self._replaying_buffer:
+                catchup_since = self._pending_catchup_since
+                if catchup_since is None:
+                    prev_active = _parse_iso_utc(self.engine.state.get("last_active_at"))
+                    gap_s = max(90.0, float(getattr(self.cfg, "poll_seconds", 60) or 60) + 30.0)
+                    if prev_active is not None and (_to_utc(now) - prev_active).total_seconds() > gap_s:
+                        catchup_since = prev_active
+                need_sym_retry = bool(self._pending_catchup_symbols)
+                if catchup_since is not None or need_sym_retry:
+                    now_utc = _to_utc(now)
+                    if self._catchup_retry_after is not None and now_utc < self._catchup_retry_after:
+                        if catchup_since is not None:
+                            keep = (
+                                catchup_since
+                                if self._pending_catchup_since is None
+                                else min(self._pending_catchup_since, catchup_since)
+                            )
+                            self._set_pending_catchup_since(keep)
+                        self._snapshot_pre_catchup_prev_prices()
+                    else:
+                        if catchup_since is not None:
+                            self._set_pending_catchup_since(None)
+                        started = self.start_offline_catchup(now, since=catchup_since)
+                        if started and self._catchup_in_flight:
+                            self._buffered_ticks.append((list(ticks), now))
+                            if len(self._buffered_ticks) > 200:
+                                del self._buffered_ticks[: len(self._buffered_ticks) - 200]
+                            return
+            self._process_ticks_now(ticks, now)
 
     def _tick_state_signature(self) -> tuple:
         syms_state = self.engine.state.get("symbols") or {}
@@ -647,181 +692,256 @@ class AppController:
         return tuple(out)
 
     def _process_ticks_now(self, ticks: list, now: datetime) -> None:
-        self._check_provider_invalid_keys(now)
-        by = {t.symbol: t for t in ticks}
-        session = self.session(now)
-        active_sess = is_active_session(session, getattr(self.cfg, "extended_hours", True))
-        if ticks:
-            if any(t.price is not None and t.price > 0 for t in ticks):
-                self.feed.record_success(now)
-                self.last_heartbeat_at = now
-            self.last_poll_at = now
-            has_fallback = any(getattr(t, "source", "") == "yahoo_fallback" for t in ticks)
-            all_ws = all(getattr(t, "source", "") == "finnhub_ws" for t in ticks)
-            if has_fallback:
-                provider_srv_down = bool(getattr(self.provider, "server_down", True))
-                provider_fb = bool(getattr(self.provider, "using_yahoo_fallback", True))
-                if provider_srv_down or provider_fb:
-                    self.feed_kind = "degraded"
-                    self.server_down = True
-                    self._using_yahoo_fallback = True
-                else:
+        with self._state_lock:
+            self._check_provider_invalid_keys(now)
+            by = {t.symbol: t for t in ticks}
+            session = self.session(now)
+            active_sess = is_active_session(session, getattr(self.cfg, "extended_hours", True))
+            if ticks:
+                any_valid = any(t.price is not None and t.price > 0 for t in ticks)
+                if any_valid:
+                    self.feed.record_success(now)
+                    self.last_heartbeat_at = now
+                self.last_poll_at = now
+                has_fallback = any(getattr(t, "source", "") == "yahoo_fallback" for t in ticks)
+                all_ws = all(getattr(t, "source", "") == "finnhub_ws" for t in ticks)
+                if has_fallback and any_valid:
+                    provider_srv_down = bool(getattr(self.provider, "server_down", True))
+                    provider_fb = bool(getattr(self.provider, "using_yahoo_fallback", True))
+                    if provider_srv_down or provider_fb:
+                        self.feed_kind = "degraded"
+                        self.server_down = True
+                        self._using_yahoo_fallback = True
+                    else:
+                        self.feed_kind = "ok"
+                        self.server_down = False
+                        self._using_yahoo_fallback = False
+                elif all_ws and any_valid:
+                    self.feed_kind = "ok"
+                    clear_off = getattr(self.provider, "clear_offline", None)
+                    if callable(clear_off):
+                        clear_off()
+                elif any_valid:
                     self.feed_kind = "ok"
                     self.server_down = False
                     self._using_yahoo_fallback = False
-            elif all_ws:
-                self.feed_kind = "ok"
-            else:
-                self.feed_kind = "ok"
-                self.server_down = False
-                self._using_yahoo_fallback = False
-        self.feed.note_session(active_sess, now)
-        et_date = now.astimezone(ET).strftime("%Y-%m-%d")
-        before_sig = self._tick_state_signature()
-        events = []
-        for stock in list(self.wl.symbols):
-            t = by.get(stock.symbol)
-            if t is None:
-                continue
-            row = self.rows.setdefault(stock.symbol, RowState())
-            stock_events = self.engine.process_tick(stock, t, now, session)
-            events += stock_events
-            row.paused = self.engine.is_paused(stock.symbol)
-            if t.price > 0 and not row.paused:
-                row.tick, row.last_ok = t, now
-            ss = self.engine.state.setdefault("symbols", {}).setdefault(stock.symbol, {})
-            if session != Session.CLOSED and ss.get("session_date") != et_date:
-                ss["session_date"] = et_date
-                ss.pop("pre_price", None)
-                ss.pop("ah_price", None)
-                ss.pop("day_low", None)
-                ss.pop("day_high", None)
-                ss.pop("day_range_session", None)
-                row.pre_price = None
-                row.ah_price = None
-                row.day_low = None
-                row.day_high = None
-            if t.price > 0 and not row.paused:
-                t_pre = _safe_dec(getattr(t, "pre_price", None))
-                t_reg = _safe_dec(getattr(t, "reg_price", None))
-                t_ah = _safe_dec(getattr(t, "ah_price", None))
-                t_lo = _safe_dec(getattr(t, "day_low", None))
-                t_hi = _safe_dec(getattr(t, "day_high", None))
-                if session == Session.PRE:
-                    if t_lo is not None and t_hi is not None and t_hi >= t_lo:
-                        row.day_low = t_lo
-                        row.day_high = t_hi
-                        ss["day_low"] = str(t_lo)
-                        ss["day_high"] = str(t_hi)
-                        ss["day_range_session"] = "PRE"
+            self.feed.note_session(active_sess, now)
+            et_date = now.astimezone(ET).strftime("%Y-%m-%d")
+            before_sig = self._tick_state_signature()
+            events = []
+            syms_map = self.engine.state.get("symbols")
+            if not isinstance(syms_map, dict):
+                syms_map = {}
+                self.engine.state["symbols"] = syms_map
+            for stock in list(self.wl.symbols):
+                t = by.get(stock.symbol)
+                if t is None:
+                    continue
+                row = self.rows.setdefault(stock.symbol, RowState())
+                ss = syms_map.get(stock.symbol)
+                if not isinstance(ss, dict):
+                    ss = {}
+                    syms_map[stock.symbol] = ss
+
+                # Prevent slower REST polls with older provider_time from regressing fresher WS prices
+                if (
+                    row.tick is not None
+                    and getattr(row.tick, "source", "") == "finnhub_ws"
+                    and getattr(t, "source", "") != "finnhub_ws"
+                    and t.provider_time is not None
+                    and row.tick.provider_time is not None
+                    and _to_utc(t.provider_time) < _to_utc(row.tick.provider_time)
+                    and _to_utc(t.provider_time).astimezone(ET).date() == _to_utc(row.tick.provider_time).astimezone(ET).date()
+                ):
+                    if t.price > 0:
+                        row.last_ok = now
+                    new_pc = _safe_dec(t.prev_close) or _safe_dec(row.tick.prev_close)
+                    new_pre = _safe_dec(getattr(t, "pre_price", None)) or _safe_dec(getattr(row.tick, "pre_price", None))
+                    new_name = (
+                        t.company_name.strip()
+                        if isinstance(getattr(t, "company_name", None), str) and t.company_name.strip()
+                        else getattr(row.tick, "company_name", None)
+                    )
+                    t_lo = _safe_dec(t.day_low)
+                    r_lo = _safe_dec(row.tick.day_low)
+                    merged_lo = min(x for x in (t_lo, r_lo) if x is not None) if (t_lo is not None or r_lo is not None) else None
+                    t_hi = _safe_dec(t.day_high)
+                    r_hi = _safe_dec(row.tick.day_high)
+                    merged_hi = max(x for x in (t_hi, r_hi) if x is not None) if (t_hi is not None or r_hi is not None) else None
+                    if new_pc is not None and new_pc > 0 and row.tick.price > 0:
+                        m_chg = row.tick.price - new_pc
+                        m_pct = (m_chg / new_pc) * Decimal("100")
+                        ss["prev_close"] = str(new_pc)
+                        ss["prev_close_date"] = et_date
                     else:
-                        row.day_low = None
-                        row.day_high = None
-                        ss.pop("day_low", None)
-                        ss.pop("day_high", None)
-                        ss.pop("day_range_session", None)
-                elif session == Session.REGULAR:
-                    if ss.get("day_range_session") == "PRE":
-                        row.day_low = None
-                        row.day_high = None
-                        ss.pop("day_low", None)
-                        ss.pop("day_high", None)
-                        ss.pop("day_range_session", None)
-                    if t_lo is not None and t_lo > 0:
-                        row.day_low = t_lo
-                        ss["day_low"] = str(t_lo)
+                        m_chg, m_pct = row.tick.change, row.tick.change_pct
+                    row.tick = replace(
+                        row.tick,
+                        prev_close=new_pc,
+                        change=m_chg,
+                        change_pct=m_pct,
+                        day_low=merged_lo,
+                        day_high=merged_hi,
+                        pre_price=new_pre,
+                        company_name=new_name,
+                    )
+                    if new_pre is not None:
+                        row.pre_price = new_pre
+                        ss["pre_price"] = str(new_pre)
+                    if merged_lo is not None and merged_lo > 0 and session == Session.REGULAR:
+                        row.day_low = merged_lo
+                        ss["day_low"] = str(merged_lo)
                         ss["day_range_session"] = "REGULAR"
-                    if t_hi is not None and t_hi > 0:
-                        row.day_high = t_hi
-                        ss["day_high"] = str(t_hi)
+                    if merged_hi is not None and merged_hi > 0 and session == Session.REGULAR:
+                        row.day_high = merged_hi
+                        ss["day_high"] = str(merged_hi)
                         ss["day_range_session"] = "REGULAR"
-                else:
-                    if t_lo is not None and t_lo > 0:
-                        row.day_low = t_lo
-                        ss["day_low"] = str(t_lo)
-                        ss["day_range_session"] = "REGULAR"
-                    elif session == Session.CLOSED and row.day_low is None:
-                        prev_lo = _safe_dec(ss.get("day_low"))
-                        if prev_lo is not None and prev_lo > 0:
-                            row.day_low = prev_lo
-                    if t_hi is not None and t_hi > 0:
-                        row.day_high = t_hi
-                        ss["day_high"] = str(t_hi)
-                        ss["day_range_session"] = "REGULAR"
-                    elif session == Session.CLOSED and row.day_high is None:
-                        prev_hi = _safe_dec(ss.get("day_high"))
-                        if prev_hi is not None and prev_hi > 0:
-                            row.day_high = prev_hi
-                if t_pre is not None:
-                    row.pre_price = t_pre
-                    ss["pre_price"] = str(t_pre)
-                elif session == Session.PRE:
-                    row.pre_price = t.price
-                    ss["pre_price"] = str(t.price)
-                elif session == Session.CLOSED and row.pre_price is None:
-                    prev_pre = _safe_dec(ss.get("pre_price"))
-                    if prev_pre is not None:
-                        row.pre_price = prev_pre
-                if t_reg is not None:
-                    row.reg_price = t_reg
-                    ss["reg_price"] = str(t_reg)
-                elif session == Session.REGULAR:
-                    row.reg_price = t.price
-                    ss["reg_price"] = str(t.price)
-                elif session == Session.CLOSED:
-                    if row.reg_price is None:
-                        row.reg_price = _safe_dec(ss.get("reg_price"))
-                    if row.reg_price is None:
+                    if isinstance(new_name, str) and new_name:
+                        row.company_name = new_name
+                        ss["company_name"] = new_name
+                    continue
+
+                stock_events = self.engine.process_tick(stock, t, now, session)
+                events += stock_events
+                row.paused = self.engine.is_paused(stock.symbol)
+                if t.price > 0 and not row.paused:
+                    row.tick, row.last_ok = t, now
+                if session != Session.CLOSED and ss.get("session_date") != et_date:
+                    ss["session_date"] = et_date
+                    ss.pop("pre_price", None)
+                    ss.pop("ah_price", None)
+                    ss.pop("day_low", None)
+                    ss.pop("day_high", None)
+                    ss.pop("day_range_session", None)
+                    row.pre_price = None
+                    row.ah_price = None
+                    row.day_low = None
+                    row.day_high = None
+                if t.price > 0 and not row.paused:
+                    t_pre = _safe_dec(getattr(t, "pre_price", None))
+                    t_reg = _safe_dec(getattr(t, "reg_price", None))
+                    t_ah = _safe_dec(getattr(t, "ah_price", None))
+                    t_lo = _safe_dec(getattr(t, "day_low", None))
+                    t_hi = _safe_dec(getattr(t, "day_high", None))
+                    if session == Session.PRE:
+                        if t_lo is not None and t_hi is not None and t_hi >= t_lo:
+                            row.day_low = t_lo
+                            row.day_high = t_hi
+                            ss["day_low"] = str(t_lo)
+                            ss["day_high"] = str(t_hi)
+                            ss["day_range_session"] = "PRE"
+                        else:
+                            row.day_low = None
+                            row.day_high = None
+                            ss.pop("day_low", None)
+                            ss.pop("day_high", None)
+                            ss.pop("day_range_session", None)
+                    elif session == Session.REGULAR:
+                        if ss.get("day_range_session") == "PRE":
+                            row.day_low = None
+                            row.day_high = None
+                            ss.pop("day_low", None)
+                            ss.pop("day_high", None)
+                            ss.pop("day_range_session", None)
+                        if t_lo is not None and t_lo > 0:
+                            row.day_low = t_lo
+                            ss["day_low"] = str(t_lo)
+                            ss["day_range_session"] = "REGULAR"
+                        if t_hi is not None and t_hi > 0:
+                            row.day_high = t_hi
+                            ss["day_high"] = str(t_hi)
+                            ss["day_range_session"] = "REGULAR"
+                    else:
+                        if t_lo is not None and t_lo > 0:
+                            row.day_low = t_lo
+                            ss["day_low"] = str(t_lo)
+                            ss["day_range_session"] = "REGULAR"
+                        elif session == Session.CLOSED and row.day_low is None:
+                            prev_lo = _safe_dec(ss.get("day_low"))
+                            if prev_lo is not None and prev_lo > 0:
+                                row.day_low = prev_lo
+                        if t_hi is not None and t_hi > 0:
+                            row.day_high = t_hi
+                            ss["day_high"] = str(t_hi)
+                            ss["day_range_session"] = "REGULAR"
+                        elif session == Session.CLOSED and row.day_high is None:
+                            prev_hi = _safe_dec(ss.get("day_high"))
+                            if prev_hi is not None and prev_hi > 0:
+                                row.day_high = prev_hi
+                    if t_pre is not None:
+                        row.pre_price = t_pre
+                        ss["pre_price"] = str(t_pre)
+                    elif session == Session.PRE:
+                        row.pre_price = t.price
+                        ss["pre_price"] = str(t.price)
+                    elif session == Session.CLOSED and row.pre_price is None:
+                        prev_pre = _safe_dec(ss.get("pre_price"))
+                        if prev_pre is not None:
+                            row.pre_price = prev_pre
+                    if t_reg is not None:
+                        row.reg_price = t_reg
+                        ss["reg_price"] = str(t_reg)
+                    elif session == Session.REGULAR:
                         row.reg_price = t.price
                         ss["reg_price"] = str(t.price)
-                if t_ah is not None:
-                    row.ah_price = t_ah
-                    ss["ah_price"] = str(t_ah)
-                elif session in (Session.PRE, Session.REGULAR):
-                    row.ah_price = None
-                    ss.pop("ah_price", None)
-                elif session == Session.AFTER:
-                    row.ah_price = t.price
-                    ss["ah_price"] = str(t.price)
-                elif session == Session.CLOSED and row.ah_price is None:
-                    prev_ah = _safe_dec(ss.get("ah_price"))
-                    if prev_ah is not None:
-                        row.ah_price = prev_ah
-                t_name = getattr(t, "company_name", None)
-                if isinstance(t_name, str) and t_name.strip():
-                    cleaned_name = t_name.strip()
-                    row.company_name = cleaned_name
-                    ss["company_name"] = cleaned_name
-                self._check_proximity_alerts(stock, t, session, now, {ev.alert_id for ev in stock_events})
-            if session == Session.REGULAR and t.price > 0 and not row.paused:
-                self.engine.state.setdefault("last_regular", {})[stock.symbol] = {
-                    "price": str(t.price),
-                    "prev_close": str(t.prev_close) if t.prev_close else None,
-                    "time": now.isoformat(),
-                }
-        touched_active = False
-        if ticks and not self._catchup_in_flight and self._pending_catchup_since is None:
-            self._touch_active(now)
-            touched_active = True
-        now_utc = _to_utc(now)
-        saved_now = bool(self.dispatch(events, now=now_utc))
-        after_sig = self._tick_state_signature()
-        elapsed_s = None if self._last_state_saved_at is None else (now_utc - self._last_state_saved_at).total_seconds()
-        must_save = (
-            bool(events)
-            or (after_sig != before_sig)
-            or (elapsed_s is None)
-            or (elapsed_s >= STATE_SAVE_INTERVAL_S)
-            or (elapsed_s < 0)
-        )
-        if saved_now:
-            if touched_active:
-                self._last_active_saved_at = now_utc
-        elif must_save:
-            self._save_state(now_utc, active_touched=touched_active)
-        else:
-            self._state_dirty = True
-        self._notify_quote_listeners()
+                    elif session == Session.CLOSED:
+                        if row.reg_price is None:
+                            row.reg_price = _safe_dec(ss.get("reg_price"))
+                        if row.reg_price is None:
+                            row.reg_price = t.price
+                            ss["reg_price"] = str(t.price)
+                    if t_ah is not None:
+                        row.ah_price = t_ah
+                        ss["ah_price"] = str(t_ah)
+                    elif session in (Session.PRE, Session.REGULAR):
+                        row.ah_price = None
+                        ss.pop("ah_price", None)
+                    elif session == Session.AFTER:
+                        row.ah_price = t.price
+                        ss["ah_price"] = str(t.price)
+                    elif session == Session.CLOSED and row.ah_price is None:
+                        prev_ah = _safe_dec(ss.get("ah_price"))
+                        if prev_ah is not None:
+                            row.ah_price = prev_ah
+                    t_name = getattr(t, "company_name", None)
+                    if isinstance(t_name, str) and t_name.strip():
+                        cleaned_name = t_name.strip()
+                        row.company_name = cleaned_name
+                        ss["company_name"] = cleaned_name
+                    self._check_proximity_alerts(stock, t, session, now, {ev.alert_id for ev in stock_events})
+                if session == Session.REGULAR and t.price > 0 and not row.paused:
+                    last_reg_map = self.engine.state.get("last_regular")
+                    if not isinstance(last_reg_map, dict):
+                        last_reg_map = {}
+                        self.engine.state["last_regular"] = last_reg_map
+                    last_reg_map[stock.symbol] = {
+                        "price": str(t.price),
+                        "prev_close": str(t.prev_close) if t.prev_close else None,
+                        "time": now.isoformat(),
+                    }
+            touched_active = False
+            if ticks and not self._catchup_in_flight and self._pending_catchup_since is None and not self._pending_catchup_symbols:
+                self._touch_active(now)
+                touched_active = True
+            now_utc = _to_utc(now)
+            saved_now = bool(self.dispatch(events, now=now_utc))
+            after_sig = self._tick_state_signature()
+            elapsed_s = None if self._last_state_saved_at is None else (now_utc - self._last_state_saved_at).total_seconds()
+            must_save = (
+                bool(events)
+                or (after_sig != before_sig)
+                or (elapsed_s is None)
+                or (elapsed_s >= STATE_SAVE_INTERVAL_S)
+                or (elapsed_s < 0)
+            )
+            if saved_now:
+                if touched_active:
+                    self._last_active_saved_at = now_utc
+            elif must_save:
+                self._save_state(now_utc, active_touched=touched_active)
+            else:
+                self._state_dirty = True
+            self._notify_quote_listeners()
 
     def on_invalid_key(self, key_num: int, code: int, now: datetime) -> None:
         """Immediate one-time desktop notification when a key returns HTTP 401/403."""
@@ -913,6 +1033,8 @@ class AppController:
         if not ev.event_id:
             ev.event_id = uuid4().hex[:12]
         ev_utc = ev.time.replace(tzinfo=timezone.utc) if ev.time.tzinfo is None else ev.time.astimezone(timezone.utc)
+        spec = ev.notification or resolve_notification_spec(ev.priority)
+        eff_prio = "HIGH" if (spec.repeat_until_ack or ev.priority == "HIGH") else ("MEDIUM" if (spec.popup or ev.priority == "MEDIUM") else "LOW")
         rec = {
             "event_id": ev.event_id,
             "symbol": ev.symbol,
@@ -920,6 +1042,7 @@ class AppController:
             "name": ev.name or "",
             "operator": ev.kind,
             "priority": ev.priority,
+            "effective_priority": eff_prio,
             "condition": ev.condition or ev.kind,
             "target_text": ev.target_text or "",
             "trigger_price": str(ev.price),
@@ -1051,15 +1174,43 @@ class AppController:
         remaining_offline_count = len(offline_items)
         rank = {"LOW": 0, "MEDIUM": 1, "HIGH": 2}
         remaining_offline_max_prio = (
-            max((r.get("priority") or "MEDIUM" for r in offline_items), key=lambda p: rank.get(p, 1))
+            max(
+                (r.get("effective_priority") or r.get("priority") or "MEDIUM" for r in offline_items),
+                key=lambda p: rank.get(p, 1),
+            )
             if offline_items else None
         )
+        remaining_offline_text: Optional[str] = None
+        if remaining_offline_count == 1:
+            o0 = offline_items[0]
+            trig_px = _safe_dec(o0.get("trigger_price")) or Decimal(0)
+            remaining_offline_text = (
+                f"1 alert triggered while offline: {o0.get('symbol', '')} "
+                f"{o0.get('condition', '')} @ ${q2(trig_px):.2f}"
+            )
+        elif remaining_offline_count > 1:
+            o_syms = list(dict.fromkeys(r.get("symbol", "") for r in offline_items if r.get("symbol")))
+            sym_l = ", ".join(o_syms[:4]) + ("..." if len(o_syms) > 4 else "")
+            remaining_offline_text = f"{remaining_offline_count} alerts triggered while offline ({sym_l})"
 
         sync_fn = getattr(self.notifier, "sync_inbox_ack", None)
         if callable(sync_fn):
             self._syncing_ack = True
             try:
-                sync_fn(removed_live_ids, remaining_live, remaining_offline_count, remaining_offline_max_prio)
+                try:
+                    n_params = len(inspect.signature(sync_fn).parameters)
+                except (TypeError, ValueError):
+                    n_params = 4
+                if n_params >= 5:
+                    sync_fn(
+                        removed_live_ids,
+                        remaining_live,
+                        remaining_offline_count,
+                        remaining_offline_max_prio,
+                        remaining_offline_text,
+                    )
+                else:
+                    sync_fn(removed_live_ids, remaining_live, remaining_offline_count, remaining_offline_max_prio)
             finally:
                 self._syncing_ack = False
             return
@@ -1187,80 +1338,149 @@ class AppController:
 
     def on_wake(self, now: datetime) -> None:
         """Wake, unlock or remote-desktop reconnect: poll immediately and run async offline catch-up."""
-        prev_active = self._pending_catchup_since or _parse_iso_utc(self.engine.state.get("last_active_at"))
-        self._last_session = self.session(now)
-        self.feed.reset_clock(now)
-        self.poll_now()
-        self.start_offline_catchup(now, since=prev_active)
+        with self._state_lock:
+            prev_active = self._pending_catchup_since or _parse_iso_utc(self.engine.state.get("last_active_at"))
+            self._last_session = self.session(now)
+            self._catchup_retry_after = None
+            self._catchup_fail_count = 0
+            self.feed.reset_clock(now)
+            self.poll_now()
+            self.start_offline_catchup(now, since=prev_active)
 
     def start_offline_catchup(self, now: Optional[datetime] = None, since: Optional[datetime] = None) -> bool:
         """Fetch missed 1m OHLC bars since `last_active_at` on background thread and evaluate alerts."""
-        t_now = now or self.now_fn()
-        now_utc = _to_utc(t_now)
-        if self._catchup_in_flight:
-            if since is not None:
-                s_utc = _to_utc(since)
-                self._queued_wake_since = s_utc if self._queued_wake_since is None else min(self._queued_wake_since, s_utc)
-            elif self._queued_wake_since is None:
-                self._queued_wake_since = self._catchup_since or now_utc
-            return False
-        if since is None:
-            since = self._pending_catchup_since or self._startup_last_active_at
-            self._startup_last_active_at = None
-        if since is None:
-            since = _parse_iso_utc(self.engine.state.get("last_active_at"))
-        if since is None:
-            self._set_pending_catchup_since(None)
-            self._touch_active(now_utc)
-            self._save_state()
-            return False
-        since = _to_utc(since)
-        if (now_utc - since).total_seconds() <= 60:
-            self._set_pending_catchup_since(None)
-            self._touch_active(now_utc)
-            self._save_state()
-            return False
-        oldest = now_utc - timedelta(days=6)
-        if since < oldest:
-            since = oldest
-        active_syms = [
-            s.symbol
-            for s in self.wl.symbols
-            if any(
-                a.enabled and self.engine.alert_state(s.symbol, a.id).get("state") not in (DONE, EXPIRED)
-                for a in s.alerts
-            )
-        ]
-        fetch_fn = getattr(self.provider, "fetch_intraday_bars", None)
-        if not active_syms or not callable(fetch_fn):
-            self._set_pending_catchup_since(None)
-            self._touch_active(now_utc)
-            self._save_state()
-            return False
+        with self._state_lock:
+            t_now = now or self.now_fn()
+            now_utc = _to_utc(t_now)
+            if self._catchup_in_flight:
+                if since is not None:
+                    s_utc = _to_utc(since)
+                    self._queued_wake_since = s_utc if self._queued_wake_since is None else min(self._queued_wake_since, s_utc)
+                elif self._queued_wake_since is None:
+                    self._queued_wake_since = self._catchup_since or now_utc
+                return False
+            pending_sym_map = dict(self._pending_catchup_symbols)
+            retry_only_syms = bool(pending_sym_map) and (since is None)
+            if since is None:
+                if self._pending_catchup_since is not None:
+                    since = self._pending_catchup_since
+                elif pending_sym_map:
+                    since = min(pending_sym_map.values())
+                else:
+                    since = self._startup_last_active_at
+                    self._startup_last_active_at = None
+            if since is None:
+                since = _parse_iso_utc(self.engine.state.get("last_active_at"))
+            if since is None:
+                self._set_pending_catchup_since(None)
+                self._touch_active(now_utc)
+                self._save_state()
+                return False
+            since = _to_utc(since)
+            if (now_utc - since).total_seconds() <= 60:
+                self._set_pending_catchup_since(None)
+                self._pending_catchup_symbols.clear()
+                self._touch_active(now_utc)
+                self._save_state()
+                return False
+            oldest = now_utc - timedelta(days=6)
+            if since < oldest:
+                since = oldest
+            active_syms = [
+                s.symbol
+                for s in self.wl.symbols
+                if any(
+                    a.enabled and self.engine.alert_state(s.symbol, a.id).get("state") not in (DONE, EXPIRED)
+                    for a in s.alerts
+                )
+            ]
+            if retry_only_syms:
+                target_syms = [s for s in active_syms if s in pending_sym_map]
+                if not target_syms:
+                    self._pending_catchup_symbols.clear()
+                    self._catchup_fail_count = 0
+                    self._catchup_retry_after = None
+                    return False
+            else:
+                target_syms = active_syms
+            fetch_fn = getattr(self.provider, "fetch_intraday_bars", None)
+            if not target_syms or not callable(fetch_fn):
+                self._set_pending_catchup_since(None)
+                self._pending_catchup_symbols.clear()
+                self._touch_active(now_utc)
+                self._save_state()
+                return False
 
-        self._set_pending_catchup_since(None)
-        self._catchup_in_flight = True
-        self._catchup_since = since
+            self._set_pending_catchup_since(None)
+            self._catchup_in_flight = True
+            self._catchup_since = since
+            self._snapshot_pre_catchup_prev_prices()
 
         def work():
-            return fetch_fn(active_syms, since, now_utc)
+            return fetch_fn(target_syms, since, now_utc)
 
         def on_done(bars_by_sym, exc):
-            done_now = _to_utc(self.now_fn())
-            if done_now < now_utc:
-                done_now = now_utc
-            in_flight_since = self._catchup_since
-            self._catchup_in_flight = False
-            self._catchup_since = None
-            self._last_catchup_at = done_now
-            buffered = list(self._buffered_ticks)
-            self._buffered_ticks.clear()
-            buffered.sort(key=lambda item: _to_utc(item[1]))
-            if exc is not None:
-                log.warning("offline catch-up failed: %s", exc)
-                keep_since = since if self._pending_catchup_since is None else min(self._pending_catchup_since, since)
-                self._set_pending_catchup_since(keep_since)
-                self._save_state()
+            with self._state_lock:
+                done_now = _to_utc(self.now_fn())
+                if done_now < now_utc:
+                    done_now = now_utc
+                in_flight_since = self._catchup_since
+                self._catchup_in_flight = False
+                self._catchup_since = None
+                self._last_catchup_at = done_now
+                buffered = list(self._buffered_ticks)
+                self._buffered_ticks.clear()
+                buffered.sort(key=lambda item: _to_utc(item[1]))
+                covered_until = max([now_utc] + [_to_utc(ts) for _, ts in buffered])
+                if exc is not None:
+                    log.warning("offline catch-up failed: %s", exc)
+                    self._catchup_fail_count += 1
+                    backoff_s = min(300, 15 * (2 ** (self._catchup_fail_count - 1)))
+                    self._catchup_retry_after = done_now + timedelta(seconds=backoff_s)
+                    cands = [since]
+                    if self._pending_catchup_since is not None:
+                        cands.append(self._pending_catchup_since)
+                    if self._queued_wake_since is not None:
+                        cands.append(self._queued_wake_since)
+                    self._queued_wake_since = None
+                    self._set_pending_catchup_since(min(cands))
+                    self._save_state()
+                    if buffered:
+                        self._replaying_buffer = True
+                        try:
+                            for b_ticks, b_now in buffered:
+                                self._process_ticks_now(b_ticks, b_now)
+                        finally:
+                            self._replaying_buffer = False
+                    return
+                self._set_pending_catchup_since(None)
+                self._restore_pre_catchup_prev_prices()
+                failed_fn = getattr(self.provider, "get_last_intraday_failed_symbols", None)
+                failed_syms = set(failed_fn()) if callable(failed_fn) else set()
+                target_set = set(target_syms)
+                for sym in target_set:
+                    if sym in failed_syms:
+                        prev_s = self._pending_catchup_symbols.get(sym)
+                        self._pending_catchup_symbols[sym] = since if prev_s is None else min(prev_s, since)
+                    else:
+                        self._pending_catchup_symbols.pop(sym, None)
+                if self._pending_catchup_symbols:
+                    self._catchup_fail_count += 1
+                    backoff_s = min(300, 15 * (2 ** (self._catchup_fail_count - 1)))
+                    self._catchup_retry_after = done_now + timedelta(seconds=backoff_s)
+                else:
+                    self._catchup_fail_count = 0
+                    self._catchup_retry_after = None
+
+                filtered_bars = bars_by_sym
+                if bars_by_sym and buffered:
+                    earliest_buf = _to_utc(buffered[0][1])
+                    filtered_bars = {
+                        sym: [b for b in sym_bars if _to_utc(b.time) < earliest_buf]
+                        for sym, sym_bars in bars_by_sym.items()
+                    }
+                if filtered_bars:
+                    self._apply_offline_catchup(filtered_bars, done_now)
                 if buffered:
                     self._replaying_buffer = True
                     try:
@@ -1268,34 +1488,14 @@ class AppController:
                             self._process_ticks_now(b_ticks, b_now)
                     finally:
                         self._replaying_buffer = False
-                return
-            self._set_pending_catchup_since(None)
-            filtered_bars = bars_by_sym
-            if bars_by_sym and buffered:
-                earliest_buf = _to_utc(buffered[0][1])
-                filtered_bars = {
-                    sym: [b for b in sym_bars if _to_utc(b.time) < earliest_buf]
-                    for sym, sym_bars in bars_by_sym.items()
-                }
-            if filtered_bars:
-                self._apply_offline_catchup(filtered_bars, done_now)
-            if buffered:
-                self._replaying_buffer = True
-                try:
-                    for b_ticks, b_now in buffered:
-                        self._process_ticks_now(b_ticks, b_now)
-                finally:
-                    self._replaying_buffer = False
-            last_ts = max([done_now] + [_to_utc(ts) for _, ts in buffered])
-            self._touch_active(last_ts)
-            self._save_state()
-            queued = self._queued_wake_since
-            self._queued_wake_since = None
-            if queued is not None and (
-                (in_flight_since is not None and queued < in_flight_since)
-                or (_to_utc(self.now_fn()) - now_utc).total_seconds() > 60
-            ):
-                self.start_offline_catchup(self.now_fn(), since=min(queued, now_utc))
+                self._touch_active(covered_until)
+                self._save_state()
+                queued = self._queued_wake_since
+                self._queued_wake_since = None
+                if queued is not None and in_flight_since is not None and queued < in_flight_since:
+                    self.start_offline_catchup(self.now_fn(), since=queued)
+                elif queued is not None and (_to_utc(self.now_fn()) - covered_until).total_seconds() > 60:
+                    self.start_offline_catchup(self.now_fn(), since=covered_until)
 
         self.run_call(work, on_done)
         return True
@@ -1340,7 +1540,7 @@ class AppController:
             condition=summary_msg,
             message=summary_msg,
             note=f"{len(offline_events)} offline alert(s)",
-            notification=resolve_notification_spec(top_ev.priority),
+            notification=top_ev.notification or resolve_notification_spec(top_ev.priority),
             event_id=uuid4().hex[:12],
             offline=False,
         )
@@ -1352,22 +1552,30 @@ class AppController:
 
     # ---- watchlist edits (save first; memory changes only if the save worked) --------------------
     def _commit(self, cand: Watchlist) -> None:
-        self.store.save_watchlist(cand, self.cfg)    # validates, then writes atomically; raises on failure
-        self.wl = cand
+        with self._state_lock:
+            self.store.save_watchlist(cand, self.cfg)    # validates, then writes atomically; raises on failure
+            self.wl = cand
 
     def stock(self, symbol: str) -> Optional[StockConfig]:
-        return self.wl.get(symbol)
+        with self._state_lock:
+            return self.wl.get(symbol)
 
     def check_symbol(self, symbol: str, callback: Callable) -> None:
         """Validate a ticker with the provider on the worker thread. callback(tick, exception)."""
         symbol = symbol.strip().upper()
-        if self.wl.get(symbol):
+        if self.stock(symbol):
             callback(None, ValidationError(f"{symbol} is already in the watchlist."))
             return
 
         sess = self.session(self.now_fn())
 
         def work():
+            probe_fn = getattr(self.provider, "probe_symbol", None)
+            if callable(probe_fn):
+                tick = probe_fn(symbol, session=sess.value)
+                if tick is None or tick.price <= 0:
+                    raise ValidationError(f"No price data for {symbol}. Check the ticker.")
+                return tick
             setattr(self.provider, "current_session", sess.value)
             ticks = self.provider.fetch_quotes([symbol])
             if not ticks or ticks[0].price <= 0:
@@ -1376,14 +1584,15 @@ class AppController:
         self.run_call(work, callback)
 
     def add_stock(self, stock: StockConfig) -> None:
-        if self.wl.get(stock.symbol):
-            raise ValidationError(f"{stock.symbol} is already in the watchlist.")
-        new = copy.deepcopy(stock)
-        cand = copy.deepcopy(self.wl)
-        cand.symbols.append(new)
-        self._commit(cand)
-        self.engine.remove_stock(stock.symbol)       # new stock: its first reading only sets state
-        self._notify_quote_listeners()
+        with self._state_lock:
+            if self.wl.get(stock.symbol):
+                raise ValidationError(f"{stock.symbol} is already in the watchlist.")
+            new = copy.deepcopy(stock)
+            cand = copy.deepcopy(self.wl)
+            cand.symbols.append(new)
+            self._commit(cand)
+            self.engine.remove_stock(stock.symbol)       # new stock: its first reading only sets state
+            self._notify_quote_listeners()
         if callable(self.on_symbols_changed):
             try:
                 self.on_symbols_changed()
@@ -1392,37 +1601,38 @@ class AppController:
         self.poll_now()
 
     def update_stock(self, new: StockConfig, choices: Optional[dict] = None) -> None:
-        old = self.wl.get(new.symbol)
-        if old is None:
-            raise ValidationError(f"{new.symbol} is not in the watchlist.")
-        new = copy.deepcopy(new)
-        cand = copy.deepcopy(self.wl)
-        cand.symbols = [new if s.symbol == new.symbol else s for s in cand.symbols]
-        self._commit(cand)
-        stock = self.wl.get(new.symbol)
-        old_alerts = {a.id: a for a in old.alerts}
-        for aid in set(old_alerts) - {a.id for a in stock.alerts}:
-            self.engine.remove_alert(stock.symbol, aid)
-        events = []
-        tick = (self.rows.get(stock.symbol) or RowState()).tick
-        now = self.now_fn()
-        sess = self.session(now)
-        trade_or_cat_changed = (old.trade != stock.trade) or (old.category != stock.category)
-        for a in stock.alerts:
-            unchanged = old_alerts.get(a.id) == a
-            if unchanged and not (
-                trade_or_cat_changed
-                and a.condition_mode == "pct"
-                and a.operator not in MOVING_OPERATORS
-            ):
-                continue                              # unchanged: keep its state
-            choice = (choices or {}).get(a.id) or "wait_cross"
-            events += self.engine.register_alert(stock, a, tick, now, choice, session=sess)
-        self._clear_proximity_for(stock.symbol)
-        self.dispatch(events)
-        self._save_state()
-        self._notify_quote_listeners()
-        self._notify_inbox_listeners()
+        with self._state_lock:
+            old = self.wl.get(new.symbol)
+            if old is None:
+                raise ValidationError(f"{new.symbol} is not in the watchlist.")
+            new = copy.deepcopy(new)
+            cand = copy.deepcopy(self.wl)
+            cand.symbols = [new if s.symbol == new.symbol else s for s in cand.symbols]
+            self._commit(cand)
+            stock = self.wl.get(new.symbol)
+            old_alerts = {a.id: a for a in old.alerts}
+            for aid in set(old_alerts) - {a.id for a in stock.alerts}:
+                self.engine.remove_alert(stock.symbol, aid)
+            events = []
+            tick = (self.rows.get(stock.symbol) or RowState()).tick
+            now = self.now_fn()
+            sess = self.session(now)
+            trade_or_cat_changed = (old.trade != stock.trade) or (old.category != stock.category)
+            for a in stock.alerts:
+                unchanged = old_alerts.get(a.id) == a
+                if unchanged and not (
+                    trade_or_cat_changed
+                    and a.condition_mode == "pct"
+                    and a.operator not in MOVING_OPERATORS
+                ):
+                    continue                              # unchanged: keep its state
+                choice = (choices or {}).get(a.id) or "wait_cross"
+                events += self.engine.register_alert(stock, a, tick, now, choice, session=sess)
+            self._clear_proximity_for(stock.symbol)
+            self.dispatch(events)
+            self._save_state()
+            self._notify_quote_listeners()
+            self._notify_inbox_listeners()
 
     def save_alert(self, symbol: str, alert: Alert, choice: Optional[str] = None) -> None:
         """Immediately add or update a single alert on `symbol` and persist atomically."""
@@ -1517,16 +1727,21 @@ class AppController:
         }.get(st, "Active")
 
     def remove_stock(self, symbol: str) -> None:
-        cand = copy.deepcopy(self.wl)
-        cand.symbols = [s for s in cand.symbols if s.symbol != symbol]
-        self._commit(cand)
-        self.engine.remove_stock(symbol)             # delete its entries in state.json too
-        self.engine.state.get("last_regular", {}).pop(symbol, None)
-        self.rows.pop(symbol, None)
-        self._clear_proximity_for(symbol)
-        self._save_state()
-        self._notify_quote_listeners()
-        self._notify_inbox_listeners()
+        with self._state_lock:
+            cand = copy.deepcopy(self.wl)
+            cand.symbols = [s for s in cand.symbols if s.symbol != symbol]
+            self._commit(cand)
+            self.engine.remove_stock(symbol)             # delete its entries in state.json too
+            last_reg = self.engine.state.get("last_regular")
+            if isinstance(last_reg, dict):
+                last_reg.pop(symbol, None)
+            self.rows.pop(symbol, None)
+            self._pending_catchup_symbols.pop(symbol, None)
+            self._pre_catchup_prev_prices.pop(symbol, None)
+            self._clear_proximity_for(symbol)
+            self._save_state()
+            self._notify_quote_listeners()
+            self._notify_inbox_listeners()
         if callable(self.on_symbols_changed):
             try:
                 self.on_symbols_changed()
@@ -1535,18 +1750,19 @@ class AppController:
 
     def reorder_symbols(self, new_order: list[str]) -> bool:
         """Persist a custom watchlist order without altering subscribed WS symbols."""
-        cur = [s.symbol for s in self.wl.symbols]
-        target = [str(sym).strip().upper() for sym in new_order]
-        if len(target) != len(cur) or set(target) != set(cur):
-            raise ValidationError("Reorder list must match current watchlist symbols.")
-        if target == cur:
-            return False
-        by_sym = {s.symbol: s for s in self.wl.symbols}
-        cand = copy.deepcopy(self.wl)
-        cand.symbols = [copy.deepcopy(by_sym[sym]) for sym in target]
-        self._commit(cand)
-        self._notify_quote_listeners()
-        return True
+        with self._state_lock:
+            cur = [s.symbol for s in self.wl.symbols]
+            target = [str(sym).strip().upper() for sym in new_order]
+            if len(target) != len(cur) or set(target) != set(cur):
+                raise ValidationError("Reorder list must match current watchlist symbols.")
+            if target == cur:
+                return False
+            by_sym = {s.symbol: s for s in self.wl.symbols}
+            cand = copy.deepcopy(self.wl)
+            cand.symbols = [copy.deepcopy(by_sym[sym]) for sym in target]
+            self._commit(cand)
+            self._notify_quote_listeners()
+            return True
 
     def move_stock(self, symbol: str, new_index: int) -> bool:
         """Move `symbol` to `new_index` in the watchlist."""
@@ -1579,7 +1795,10 @@ class AppController:
         return {}
 
     def set_mini_tracker_state(self, patch: dict) -> None:
-        st = self.engine.state.setdefault("mini_tracker", {})
+        st = self.engine.state.get("mini_tracker")
+        if not isinstance(st, dict):
+            st = {}
+            self.engine.state["mini_tracker"] = st
         st.update(patch)
         st.pop("pinned", None)
         self._save_state()
@@ -1647,7 +1866,8 @@ class AppController:
             self._quote_listeners.remove(fn)
 
     def symbols(self) -> list:
-        return [s.symbol for s in self.wl.symbols]
+        with self._state_lock:
+            return [s.symbol for s in self.wl.symbols]
 
     def get_ws_streaming_enabled(self) -> bool:
         val = self.engine.state.get("ws_streaming")
@@ -1687,42 +1907,59 @@ class AppController:
         return bool(self.get_ws_status().get("streaming_live", False))
 
     def seed_tick_for(self, symbol: str) -> Optional[PriceTick]:
-        sym = str(symbol).strip().upper()
-        today_et = _to_utc(self.now_fn()).astimezone(ET).strftime("%Y-%m-%d")
-        row = self.rows.get(sym)
-        if row is not None and row.tick is not None and row.tick.price > 0:
-            tick_stale_day = (
-                row.tick.fetched_at is not None
-                and _to_utc(row.tick.fetched_at).astimezone(ET).strftime("%Y-%m-%d") != today_et
+        with self._state_lock:
+            sym = str(symbol).strip().upper()
+            today_et = _to_utc(self.now_fn()).astimezone(ET).strftime("%Y-%m-%d")
+            ss = (self.engine.state.get("symbols") or {}).get(sym) or {}
+            if not isinstance(ss, dict):
+                ss = {}
+            same_day = (ss.get("session_date") == today_et)
+            row = self.rows.get(sym)
+            if row is not None and row.tick is not None and row.tick.price > 0:
+                tick_stale_day = (
+                    row.tick.fetched_at is not None
+                    and _to_utc(row.tick.fetched_at).astimezone(ET).strftime("%Y-%m-%d") != today_et
+                )
+                is_closed_tick = (getattr(row.tick, "session_kind", None) == "CLOSED")
+                state_stale_day = bool(ss.get("session_date") and not same_day)
+                if tick_stale_day or is_closed_tick or state_stale_day:
+                    return replace(
+                        row.tick,
+                        prev_close=None,
+                        pre_price=None,
+                        ah_price=None,
+                        day_low=None,
+                        day_high=None,
+                    )
+                if getattr(row.tick, "session_kind", None) == "PRE":
+                    return replace(row.tick, ah_price=None, day_low=None, day_high=None)
+                return replace(row.tick, ah_price=None)
+            last_reg = (self.engine.state.get("last_regular") or {}).get(sym) or {}
+            if not isinstance(last_reg, dict):
+                last_reg = {}
+            px = _safe_dec(ss.get("last_price")) or _safe_dec(last_reg.get("price")) or _safe_dec(ss.get("reg_price"))
+            pc_same_day = (ss.get("prev_close_date") == today_et) if ss.get("prev_close_date") else same_day
+            pc = _safe_dec(ss.get("prev_close")) if pc_same_day else None
+            pre_p = (row.pre_price if (row and row.pre_price) else _safe_dec(ss.get("pre_price"))) if same_day else None
+            reg_p = (row.reg_price if (row and row.reg_price) else _safe_dec(ss.get("reg_price"))) if same_day else None
+            ah_p = None  # never seed prior-day AH into today's Regular Hours WebSocket ticks
+            if px is None and pc is None and pre_p is None and reg_p is None:
+                return None
+            return PriceTick(
+                symbol=sym,
+                price=px or Decimal(0),
+                prev_close=pc,
+                change=None,
+                change_pct=None,
+                day_high=None,
+                day_low=None,
+                provider_time=None,
+                fetched_at=utcnow(),
+                source="state_seed",
+                pre_price=pre_p,
+                reg_price=reg_p,
+                ah_price=ah_p,
             )
-            if getattr(row.tick, "session_kind", None) == "PRE" or tick_stale_day:
-                return replace(row.tick, day_low=None, day_high=None)
-            return row.tick
-        ss = (self.engine.state.get("symbols") or {}).get(sym) or {}
-        last_reg = (self.engine.state.get("last_regular") or {}).get(sym) or {}
-        px = _safe_dec(ss.get("last_price")) or _safe_dec(last_reg.get("price")) or _safe_dec(ss.get("reg_price"))
-        same_day = (ss.get("session_date") == today_et)
-        pc = (_safe_dec(ss.get("prev_close")) or _safe_dec(last_reg.get("prev_close"))) if same_day else None
-        pre_p = (row.pre_price if (row and row.pre_price) else _safe_dec(ss.get("pre_price"))) if same_day else None
-        reg_p = (row.reg_price if (row and row.reg_price) else _safe_dec(ss.get("reg_price"))) if same_day else None
-        ah_p = None  # never seed prior-day AH into today's Regular Hours WebSocket ticks
-        if px is None and pc is None and pre_p is None and reg_p is None:
-            return None
-        return PriceTick(
-            symbol=sym,
-            price=px or Decimal(0),
-            prev_close=pc,
-            change=None,
-            change_pct=None,
-            day_high=None,
-            day_low=None,
-            provider_time=None,
-            fetched_at=utcnow(),
-            source="state_seed",
-            pre_price=pre_p,
-            reg_price=reg_p,
-            ah_price=ah_p,
-        )
 
     def poll_cadence_info(self) -> dict:
         """Current target poll cadence for Regular Hours and Extended Hours."""
@@ -1826,14 +2063,21 @@ class AppController:
                 raw["look"] = lk
             elif k == "api_keys":
                 from providers.finnhub import normalize_keys
-                raw["api_keys"] = normalize_keys(v if isinstance(v, (list, str)) else list(v))
+                if v is None:
+                    raw["api_keys"] = []
+                else:
+                    raw["api_keys"] = normalize_keys(v if isinstance(v, (list, str)) else list(v))
             else:
                 raw[k] = v
 
         combined = combine_api_keys(self.env_keys, list(raw.get("api_keys") or []))
+        if combined:
+            register_keys_for_redaction(combined)
         n_keys = max(1, len(combined))
         max_sym = int(raw.get("max_symbols", 30))
         poll_s = int(raw.get("poll_seconds", 60))
+        if poll_s <= 0:
+            raise ValueError("poll_seconds must be positive.")
         if calls_per_minute(max_sym, poll_s) > max_calls_per_minute(n_keys):
             raw["poll_seconds"] = max(60, min_poll_seconds(max_sym, n_keys))
         elif "api_keys" in patch and poll_s == 60 and n_keys >= 4:
@@ -1845,6 +2089,15 @@ class AppController:
         self.cfg = new_cfg
         self.engine.cfg = new_cfg
         self.notifier.cfg = new_cfg
+        self.feed.stale_after = timedelta(seconds=new_cfg.stale_after_seconds)
+        if "api_keys" in patch:
+            if combined:
+                register_keys_for_redaction(combined)
+            if callable(self.on_keys_updated):
+                try:
+                    self.on_keys_updated(combined)
+                except Exception:
+                    log.exception("on_keys_updated failed")
         if callable(self.on_config_changed):
             try:
                 self.on_config_changed(new_cfg)
@@ -1855,14 +2108,6 @@ class AppController:
                 self.on_look_changed(dict(new_cfg.look))
             except Exception:
                 log.exception("on_look_changed failed")
-        if "api_keys" in patch:
-            if combined:
-                register_keys_for_redaction(combined)
-            if callable(self.on_keys_updated):
-                try:
-                    self.on_keys_updated(combined)
-                except Exception:
-                    log.exception("on_keys_updated failed")
         self._notify_quote_listeners()
         return new_cfg
 
@@ -1912,10 +2157,12 @@ class AppController:
     ) -> tuple[list[str], int]:
         """Thread-safe key validation helper returning (valid_fresh_keys, skipped_duplicate_count)."""
         from providers.finnhub import normalize_keys, validate_api_key
+        from store import register_keys_for_redaction
 
         parsed = normalize_keys(raw_text)
         if not parsed:
             raise ValueError("Enter at least one Finnhub API key.")
+        register_keys_for_redaction(parsed)
         if existing_keys is None:
             existing = set(combine_api_keys(self.env_keys, list(self.cfg.api_keys or [])))
         else:
@@ -2142,8 +2389,12 @@ class AppController:
         # - Degraded (some stocks failing, rate-limited failover, server slow): amber
         # - Healthy: green
         stale = self.feed.stale
-        if self.last_heartbeat_at is not None and active:
-            if (now - self.last_heartbeat_at).total_seconds() >= self.cfg.stale_after_seconds:
+        hb_ref = max(
+            (t for t in (self.last_heartbeat_at, self.feed.regular_since) if t is not None),
+            default=None,
+        )
+        if hb_ref is not None and active:
+            if (now - hb_ref).total_seconds() >= self.cfg.stale_after_seconds:
                 stale = True
 
         healthy_fn = getattr(self.provider, "healthy_key_count", None)
@@ -2341,11 +2592,16 @@ class AppController:
                 else:
                     ctext = f"{'+' if chg >= 0 else '-'}{abs(q2(chg)):.2f}"
             age = int((now - row.last_ok).total_seconds()) if row.last_ok else None
+            row_ref = max(
+                (t for t in (row.last_ok, self.feed.regular_since) if t is not None),
+                default=row.last_ok,
+            )
+            stale_age = int((now - row_ref).total_seconds()) if row_ref else None
             warn = ""
             # Rows turn amber when feed offline/degraded (without live backup), stale_after_seconds (3 min), or price jump paused
             degraded_stale = (self.feed_kind == "degraded" and not self._using_yahoo_fallback)
             stale = (self.feed_kind == "offline" or degraded_stale or self.feed.stale or row.paused or
-                     (active_sess and age is not None and age >= self.cfg.stale_after_seconds))
+                     (active_sess and stale_age is not None and stale_age >= self.cfg.stale_after_seconds))
             if row.paused:
                 warn = "price jump paused"
             if stale:

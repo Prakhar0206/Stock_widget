@@ -217,7 +217,7 @@ class Notifier:
             return False
         t_now = now or self.now_fn()
         delivered = False
-        if toast and not self.muted:
+        if toast and self.cfg.toast and not self.muted:
             text = f"{title}\n{body}" if body else title
             self.b.toast(text, stay=False, silent=True)
             delivered = True
@@ -314,12 +314,14 @@ class Notifier:
                     [p for p in (prev_off_prio, eff_prio) if p], key=lambda p: rank.get(p, 1)
                 )
                 total_count = (prev.get("count", 1) if unacked_prev and prev else 1) + new_count
+                preserved_spec = active_high.get("spec") or spec
+                preserved_text = active_high.get("text") or text
                 self._latest = {
-                    "text": text,
+                    "text": preserved_text,
                     "priority": "HIGH",
                     "acked": False,
                     "count": total_count,
-                    "spec": spec,
+                    "spec": preserved_spec,
                     "live_event_ids": prev_live_ids,
                     "live_event_prios": prev_live_prios,
                     "is_offline_summary": bool(not prev_live_ids and not prev_sys),
@@ -396,14 +398,23 @@ class Notifier:
                 else None
             )
 
+            kept_high_active = False
             if unacked_prev and prev.get("priority") == "HIGH" and eff_prio != "HIGH":
+                kept_high_active = True
                 total_count = prev.get("count", 1) + new_count
+                active_high_ref = (
+                    self._pending_high
+                    if (isinstance(self._pending_high, dict) and not self._pending_high.get("acked"))
+                    else prev
+                )
+                preserved_spec = active_high_ref.get("spec") or spec
+                preserved_text = active_high_ref.get("text") or text
                 self._latest = {
-                    "text": text,
+                    "text": preserved_text,
                     "priority": "HIGH",
                     "acked": False,
                     "count": total_count,
-                    "spec": spec,
+                    "spec": preserved_spec,
                     "live_event_ids": merged_live_ids,
                     "live_event_prios": merged_live_prios,
                     "is_offline_summary": False,
@@ -415,10 +426,12 @@ class Notifier:
                 if self._pending_high is None:
                     self._pending_high = prev
             else:
+                prev_prio = prev.get("priority", "LOW") if (unacked_prev and prev) else "LOW"
+                merged_prio = max((prev_prio, eff_prio), key=lambda p: rank.get(p, 0)) if unacked_prev else eff_prio
                 total_count = (prev.get("count", 1) + new_count) if unacked_prev else new_count
                 self._latest = {
                     "text": text,
-                    "priority": eff_prio,
+                    "priority": merged_prio,
                     "acked": False,
                     "count": total_count,
                     "spec": spec,
@@ -430,7 +443,7 @@ class Notifier:
                     "has_system_events": merged_sys,
                     "system_event_prio": merged_sys_prio,
                 }
-                if eff_prio == "HIGH":
+                if merged_prio == "HIGH":
                     if self._pending_high is not None and self._pending_high is not prev:
                         self._pending_high["acked"] = True
                     self._pending_high = self._latest
@@ -444,6 +457,15 @@ class Notifier:
         quiet = self.muted or in_quiet_hours(self.cfg, now) or not self.cfg.sound
         if spec.toast and self.cfg.toast and not self.muted:
             self.b.toast(text, stay=spec.repeat_until_ack, silent=True)
+
+        if is_offline_summary and active_high is not None and eff_prio != "HIGH":
+            if not quiet and spec.sound_tone != "none" and self._beep_h is None:
+                self.b.beep(spec.sound_tone)
+            return
+        if not is_offline_summary and kept_high_active:
+            if not quiet and spec.sound_tone != "none" and self._beep_h is None:
+                self.b.beep(spec.sound_tone)
+            return
 
         self._deliver_active(self._latest, spec, quiet, schedule_repeat=True)
 
@@ -475,6 +497,7 @@ class Notifier:
         remaining_live_ids: set[str],
         remaining_offline_count: int,
         remaining_offline_max_prio: Optional[str] = None,
+        remaining_offline_text: Optional[str] = None,
     ) -> bool:
         cur = self._latest
         pending = self._pending_high
@@ -513,6 +536,8 @@ class Notifier:
                 entry["offline_summary_prio"] = None
             elif entry.get("has_offline_summary") and remaining_offline_max_prio:
                 entry["offline_summary_prio"] = remaining_offline_max_prio
+                if remaining_offline_text and entry.get("is_offline_summary"):
+                    entry["text"] = remaining_offline_text
 
         if not isinstance(cur, dict) or cur.get("acked"):
             return self.acknowledge_latest()

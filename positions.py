@@ -22,12 +22,28 @@ def order_value(shares, price) -> Decimal:
     return q2(D(shares) * D(price))
 
 
+def _pos_finite(v) -> Optional[Decimal]:
+    if v is None or isinstance(v, bool):
+        return None
+    try:
+        d = D(v)
+    except Exception:
+        return None
+    return d if (d.is_finite() and d > 0) else None
+
+
 def pct_distance(price, base) -> Optional[Decimal]:
     """Unrounded percent distance of price from base."""
-    base = D(base) if base is not None else None
-    if base is None or base <= 0:
+    b = _pos_finite(base)
+    if b is None:
         return None
-    return (D(price) - base) / base * 100
+    try:
+        p = D(price)
+    except Exception:
+        return None
+    if not p.is_finite():
+        return None
+    return (p - b) / b * 100
 
 
 def pct_distance_2dp(price, base) -> Optional[Decimal]:
@@ -37,7 +53,11 @@ def pct_distance_2dp(price, base) -> Optional[Decimal]:
 
 def price_from_pct(base, pct) -> Decimal:
     """Level price = base x (1 + pct/100), unrounded (use q2 for display)."""
-    return D(base) * (1 + D(pct) / 100)
+    b = D(base)
+    p = D(pct)
+    if not b.is_finite() or not p.is_finite():
+        raise ValueError("Non-finite value in price_from_pct")
+    return b * (1 + p / 100)
 
 
 def pct_from_price(base, price) -> Optional[Decimal]:
@@ -61,8 +81,8 @@ def resolve_pct_base(
 ) -> tuple[Optional[Decimal], str]:
     """Resolve the dollar base for a `%` alert condition and return (base_price, base_label)."""
     trade = stock.trade
-    pc = D(prev_close) if (prev_close is not None and D(prev_close) > 0) else None
-    custom_ref = D(ref_price) if (ref_price is not None and D(ref_price) > 0) else None
+    pc = _pos_finite(prev_close)
+    custom_ref = _pos_finite(ref_price)
 
     if pct_base == "custom":
         if custom_ref is not None:

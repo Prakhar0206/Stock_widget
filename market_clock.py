@@ -244,27 +244,36 @@ def resolve_session(
     """Resolve authoritative US market session across calendar rules, fresh holiday closures,
     and live exchange regular/post period timestamps (resilient to half-day/close Finnhub lag)."""
     cal_sess = calendar.session_at(now)
-    if (
-        provider_status
-        and provider_status_at is not None
-        and timedelta(0) <= (now - provider_status_at) < timedelta(minutes=30)
-        and provider_status_at.astimezone(ET).date() == now.astimezone(ET).date()
-        and provider_status.get("holiday")
-    ):
-        return Session.CLOSED
-    if cal_sess == Session.REGULAR and isinstance(trading_periods, dict):
+    now_utc = now.replace(tzinfo=timezone.utc) if now.tzinfo is None else now.astimezone(timezone.utc)
+    now_et = now_utc.astimezone(ET)
+    if provider_status and provider_status_at is not None:
+        status_utc = (
+            provider_status_at.replace(tzinfo=timezone.utc)
+            if provider_status_at.tzinfo is None
+            else provider_status_at.astimezone(timezone.utc)
+        )
+        if (
+            timedelta(0) <= (now_utc - status_utc) < timedelta(minutes=30)
+            and status_utc.astimezone(ET).date() == now_et.date()
+            and provider_status.get("holiday")
+            and not provider_status.get("isOpen")
+            and not provider_status.get("session")
+        ):
+            return Session.CLOSED
+    if cal_sess in (Session.REGULAR, Session.AFTER) and isinstance(trading_periods, dict):
         reg_s = trading_periods.get("regular_start")
         reg_e = trading_periods.get("regular_end")
         if isinstance(reg_s, int) and isinstance(reg_e, int) and reg_s < reg_e:
-            now_utc = now.replace(tzinfo=timezone.utc) if now.tzinfo is None else now.astimezone(timezone.utc)
-            now_et_date = now_utc.astimezone(ET).date()
+            now_et_date = now_et.date()
             period_date = datetime.fromtimestamp(reg_s, timezone.utc).astimezone(ET).date()
             now_ts = int(now_utc.timestamp())
-            if period_date == now_et_date and now_ts >= reg_e:
+            if period_date == now_et_date:
                 post_e = trading_periods.get("post_end")
-                if isinstance(post_e, int) and post_e >= reg_e and now_ts >= post_e:
+                post_ended = isinstance(post_e, int) and post_e >= reg_e and now_ts >= post_e
+                if cal_sess == Session.REGULAR and now_ts >= reg_e:
+                    return Session.CLOSED if post_ended else Session.AFTER
+                if cal_sess == Session.AFTER and post_ended:
                     return Session.CLOSED
-                return Session.AFTER
     return cal_sess
 
 

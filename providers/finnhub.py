@@ -29,7 +29,7 @@ from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import replace
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Callable, Optional
 from urllib.parse import quote
@@ -49,6 +49,9 @@ YAHOO_REGULAR_TTL_S = 900.0
 YAHOO_EXT_TTL_S = 12.0
 YAHOO_CLOSED_TTL_S = 300.0
 YAHOO_ERROR_TTL_S = 15.0
+YAHOO_429_COOLDOWN_S = 60.0
+YAHOO_STALE_MAX_AGE_S = 300.0
+YAHOO_STALE_CLOSED_MAX_AGE_S = 900.0
 FINNHUB_OUTAGE_COOLDOWN_S = 45.0
 TOKEN_HEADER = "X-Finnhub-Token"
 _KEY_SPLIT = re.compile(r"[,;\s]+")
@@ -198,6 +201,7 @@ class FinnhubProvider(QuoteProvider):
         self._slots = keys or [None]            # keyless mode: one anonymous slot, no token header
         self._multi = len(keys) > 1             # failover and quarantine gating only exist with 2+ keys
         self._pool_lock = threading.Lock()
+        self._pool_gen: int = 0
         self._next = 0                          # slot pointer: next key to lead a fetch_quotes slot
         self._status_next = 0                   # independent pointer for fetch_market_status (_get)
         self._calls = [0] * len(self._slots)    # attempts per slot (diagnostics)
@@ -214,9 +218,11 @@ class FinnhubProvider(QuoteProvider):
         self._finnhub_down_until: float = 0.0
         self._last_reject_code = 401
         self._notices: deque = deque(maxlen=20)
-        self._ext_regular_cache: dict[str, tuple[float, dict]] = {}
-        self._ext_session_cache: dict[tuple[str, str], tuple[float, dict]] = {}
+        self._ext_regular_cache: dict[str, tuple[float, str, dict]] = {}
+        self._ext_session_cache: dict[tuple[str, str], tuple[float, str, dict]] = {}
         self._yahoo_err_until: dict[str, float] = {}
+        self._yahoo_429_until: float = 0.0
+        self._last_intraday_failed_symbols: list[str] = []
 
     @staticmethod
     def _make_yahoo_session():
@@ -278,7 +284,8 @@ class FinnhubProvider(QuoteProvider):
     # ---- key pool & status -----------------------------------------------------------------
     @property
     def key_count(self) -> int:
-        return len(self._keys)
+        with self._pool_lock:
+            return len(self._keys)
 
     def set_keys(self, api_key: str | list[str]) -> int:
         """Hot-swap the Finnhub API key pool while preserving retained key call counts."""
@@ -288,6 +295,7 @@ class FinnhubProvider(QuoteProvider):
             new_calls = [old_calls.get(k, 0) for k in new_keys] if new_keys else [0]
             new_set = set(new_keys)
             added = new_set - set(self._keys)
+            self._pool_gen += 1
             self._keys = new_keys
             self._slots = new_keys or [None]
             self._multi = len(new_keys) > 1
@@ -299,8 +307,12 @@ class FinnhubProvider(QuoteProvider):
             self._rate_limited_active = {k for k in self._rate_limited_active if k in new_set and k not in added}
             self._rejected_active = {k for k in self._rejected_active if k in new_set and k not in added}
             self._notified_invalid_keys.clear()
+            self._invalid_key_events.clear()
+            self._notices.clear()
             self._next = 0
             self._status_next = 0
+            self._server_down = False
+            self._offline = False
             self._finnhub_down_until = 0.0
             self._using_yahoo_fallback = False
         if new_keys:
@@ -308,6 +320,24 @@ class FinnhubProvider(QuoteProvider):
         else:
             self._s.headers.pop(TOKEN_HEADER, None)
         return len(new_keys)
+
+    def clear_offline(self) -> None:
+        with self._pool_lock:
+            self._offline = False
+
+    def _resolve_slot_idx_locked(
+        self, idx: int, key: Optional[str] = None, gen: Optional[int] = None
+    ) -> Optional[int]:
+        n = len(self._slots)
+        if gen is None or gen == self._pool_gen:
+            if 0 <= idx < n and (key is None or self._slots[idx] == key):
+                return idx
+            if key is not None and key in self._slots:
+                return self._slots.index(key)
+            return None
+        if key is not None and key in self._slots:
+            return self._slots.index(key)
+        return None
 
     def _usable(self, key, now: float) -> bool:           # caller holds _pool_lock
         return (self.quarantined_until.get(key, 0.0) <= now
@@ -387,9 +417,10 @@ class FinnhubProvider(QuoteProvider):
             self._invalid_key_events.clear()
         return out
 
-    def _acquire_slot_key(self, tried: set, status: bool = False) -> Optional[int]:
-        """Select the next healthy key for the current slot, starting from the quote or status
-        pointer, skipping keys already tried in this slot or in cooldown/rejected quarantine."""
+    def _acquire_slot_entry(
+        self, tried: set, status: bool = False
+    ) -> Optional[tuple[int, Optional[str], int]]:
+        """Select (idx, key_token, pool_gen) atomically under `_pool_lock`."""
         now = self._clock()
         with self._pool_lock:
             n = len(self._slots)
@@ -400,83 +431,111 @@ class FinnhubProvider(QuoteProvider):
                     continue
                 if self._multi and not self._usable(self._slots[i], now):
                     continue
-                return i
+                return i, self._slots[i], self._pool_gen
         return None
 
-    def _record_call(self, idx: int) -> None:
-        with self._pool_lock:
-            self._calls[idx] += 1
+    def _acquire_slot_key(self, tried: set, status: bool = False) -> Optional[int]:
+        """Select the next healthy key for the current slot, starting from the quote or status
+        pointer, skipping keys already tried in this slot or in cooldown/rejected quarantine."""
+        entry = self._acquire_slot_entry(tried, status=status)
+        return entry[0] if entry is not None else None
 
-    def _on_ok(self, idx: int) -> None:
-        key = self._slots[idx]
+    def _record_call(self, idx: int, key: Optional[str] = None, gen: Optional[int] = None) -> None:
         with self._pool_lock:
+            r_idx = self._resolve_slot_idx_locked(idx, key, gen)
+            if r_idx is not None:
+                self._calls[r_idx] += 1
+
+    def _on_ok(self, idx: int, key: Optional[str] = None, gen: Optional[int] = None) -> None:
+        with self._pool_lock:
+            r_idx = self._resolve_slot_idx_locked(idx, key, gen)
+            if r_idx is None:
+                return
+            r_key = self._slots[r_idx]
             self._offline = False
             self._server_down = False
             self._using_yahoo_fallback = False
             self._finnhub_down_until = 0.0
-            was_rejected = (self.rejected_until.pop(key, None) is not None) or (key in self._rejected_active)
-            self.quarantined_until.pop(key, None)
-            self._rate_limit_strikes.pop(key, None)
-            self._rate_limited_active.discard(key)
-            self._rejected_active.discard(key)
-            self._notified_invalid_keys.discard(idx + 1)
+            was_rejected = (self.rejected_until.pop(r_key, None) is not None) or (r_key in self._rejected_active)
+            self.quarantined_until.pop(r_key, None)
+            self._rate_limit_strikes.pop(r_key, None)
+            self._rate_limited_active.discard(r_key)
+            self._rejected_active.discard(r_key)
+            self._notified_invalid_keys.discard(r_idx + 1)
             if was_rejected and self._multi:
-                self._notices.append(f"Finnhub key #{idx + 1} works again and is back in rotation.")
+                self._notices.append(f"Finnhub key #{r_idx + 1} works again and is back in rotation.")
         if was_rejected:
-            log.info("key #%d accepted again; back in rotation", idx + 1)
+            log.info("key #%d accepted again; back in rotation", r_idx + 1)
 
-    def _on_slot_key_succeeded(self, idx: int, status: bool = False) -> None:
+    def _on_slot_key_succeeded(
+        self, idx: int, status: bool = False, *, key: Optional[str] = None, gen: Optional[int] = None
+    ) -> None:
         """Rotation advances to the NEXT key after the one that last SUCCEEDED."""
         with self._pool_lock:
+            r_idx = self._resolve_slot_idx_locked(idx, key, gen)
+            if r_idx is None:
+                return
             n = len(self._slots)
-            nxt = (idx + 1) % n
+            nxt = (r_idx + 1) % n
             if status:
                 self._status_next = nxt
             else:
                 self._next = nxt
 
-    def _on_rate_limited(self, idx: int) -> RateLimited:
-        key = self._slots[idx]
+    def _on_rate_limited(self, idx: int, key: Optional[str] = None, gen: Optional[int] = None) -> RateLimited:
         now = self._clock()
         with self._pool_lock:
+            r_idx = self._resolve_slot_idx_locked(idx, key, gen)
+            if r_idx is None:
+                return RateLimited("HTTP 429 on replaced key")
+            r_key = self._slots[r_idx]
             self._offline = False
-            strikes = self._rate_limit_strikes.get(key, 0) + 1
-            self._rate_limit_strikes[key] = strikes
+            strikes = self._rate_limit_strikes.get(r_key, 0) + 1
+            self._rate_limit_strikes[r_key] = strikes
             cooldown = RATE_LIMIT_BACKOFFS_S[min(strikes - 1, len(RATE_LIMIT_BACKOFFS_S) - 1)]
-            self.quarantined_until[key] = now + cooldown
-            self._rate_limited_active.add(key)
+            self.quarantined_until[r_key] = now + cooldown
+            self._rate_limited_active.add(r_key)
             # A 429 proves the key itself is valid (not 401/403)
-            self.rejected_until.pop(key, None)
-            self._rejected_active.discard(key)
-            self._notified_invalid_keys.discard(idx + 1)
-            if len(self._slots) > 1:
-                nxt = (idx + 1) % len(self._slots)
-                if self._next == idx:
+            self.rejected_until.pop(r_key, None)
+            self._rejected_active.discard(r_key)
+            self._notified_invalid_keys.discard(r_idx + 1)
+            n = len(self._slots)
+            if n > 1:
+                nxt = (r_idx + 1) % n
+                if self._next == r_idx:
                     self._next = nxt
-                if self._status_next == idx:
+                if self._status_next == r_idx:
                     self._status_next = nxt
             healthy = sum(1 for k in self._keys if self._usable(k, now))
         log.warning("key #%d of %d rate limited (HTTP 429, strike #%d); quarantined %.0f s; %d healthy key(s) left",
-                    idx + 1, len(self._slots), strikes, cooldown, healthy)
-        return RateLimited(f"HTTP 429 on key #{idx + 1}")
+                    r_idx + 1, n, strikes, cooldown, healthy)
+        return RateLimited(f"HTTP 429 on key #{r_idx + 1}")
 
-    def _on_rejected(self, idx: int, code: int) -> ProviderError:
-        key = self._slots[idx]
+    def _on_rejected(
+        self, idx: int, code: int, key: Optional[str] = None, gen: Optional[int] = None
+    ) -> ProviderError:
         now = self._clock()
-        key_num = idx + 1
         with self._pool_lock:
+            r_idx = self._resolve_slot_idx_locked(idx, key, gen)
+            if r_idx is None:
+                return ProviderError(f"API key rejected (HTTP {code})")
+            r_key = self._slots[r_idx]
+            if r_key is None:
+                return ProviderError(f"API key rejected (HTTP {code})")
+            key_num = r_idx + 1
+            n = len(self._slots)
             self._offline = False
-            self.rejected_until[key] = now + REJECTED_RETRY_S
-            self._rejected_active.add(key)
-            self.quarantined_until.pop(key, None)
-            self._rate_limited_active.discard(key)
-            self._rate_limit_strikes.pop(key, None)
+            self.rejected_until[r_key] = now + REJECTED_RETRY_S
+            self._rejected_active.add(r_key)
+            self.quarantined_until.pop(r_key, None)
+            self._rate_limited_active.discard(r_key)
+            self._rate_limit_strikes.pop(r_key, None)
             self._last_reject_code = code
-            if len(self._slots) > 1:
-                nxt = (idx + 1) % len(self._slots)
-                if self._next == idx:
+            if n > 1:
+                nxt = (r_idx + 1) % n
+                if self._next == r_idx:
                     self._next = nxt
-                if self._status_next == idx:
+                if self._status_next == r_idx:
                     self._status_next = nxt
             if key_num not in self._notified_invalid_keys:
                 self._notified_invalid_keys.add(key_num)
@@ -484,31 +543,37 @@ class FinnhubProvider(QuoteProvider):
             if self._multi:
                 self._notices.append(f"Finnhub key #{key_num} was rejected (HTTP {code}) and is skipped.")
         log.warning("key #%d of %d rejected (HTTP %d); skipped, re-probe in %.0f min",
-                    key_num, len(self._slots), code, REJECTED_RETRY_S / 60)
+                    key_num, n, code, REJECTED_RETRY_S / 60)
         return ProviderError(f"API key rejected (HTTP {code})")
 
-    def _on_server_error(self, idx: int, code: int) -> RateLimited:
+    def _on_server_error(
+        self, idx: int, code: int, key: Optional[str] = None, gen: Optional[int] = None
+    ) -> RateLimited:
         with self._pool_lock:
+            r_idx = self._resolve_slot_idx_locked(idx, key, gen)
+            if r_idx is None:
+                return RateLimited(f"HTTP {code}")
             self._offline = False
             self._server_down = True
-            if len(self._slots) > 1:
-                nxt = (idx + 1) % len(self._slots)
-                if self._next == idx:
+            n = len(self._slots)
+            if n > 1:
+                nxt = (r_idx + 1) % n
+                if self._next == r_idx:
                     self._next = nxt
-                if self._status_next == idx:
+                if self._status_next == r_idx:
                     self._status_next = nxt
-        log.warning("Finnhub server error (HTTP %d) on key #%d", code, idx + 1)
+        log.warning("Finnhub server error (HTTP %d) on key #%d", code, r_idx + 1)
         return RateLimited(f"HTTP {code}")
 
     def _exhausted(self, last: Optional[Exception]) -> Exception:
         """The exception to raise when no key is left for this slot."""
-        if not self._multi:
-            return last if last is not None else RateLimited("no usable key")
         if isinstance(last, NetworkFailure):
             return last
         now = self._clock()
-        n = len(self._slots)
         with self._pool_lock:
+            if not self._multi:
+                return last if last is not None else RateLimited("no usable key")
+            n = len(self._slots)
             waits = [self.quarantined_until[k] - now for k in self._keys
                      if self.quarantined_until.get(k, 0.0) > now and self.rejected_until.get(k, 0.0) <= now]
             rejected_count = sum(
@@ -560,9 +625,13 @@ class FinnhubProvider(QuoteProvider):
 
     def _classify_network_failure(self, exc: NetworkFailure) -> NetworkFailure:
         """Distinguish Finnhub read timeouts / Finnhub-only outages from actual internet loss."""
-        is_srv = bool(getattr(exc, "server_timeout", False))
-        if not is_srv and self._is_internet_online() is True:
+        online = self._is_internet_online()
+        if online is False:
+            is_srv = False
+        elif online is True:
             is_srv = True
+        else:
+            is_srv = bool(getattr(exc, "server_timeout", False))
         with self._pool_lock:
             if is_srv:
                 self._offline = False
@@ -587,23 +656,49 @@ class FinnhubProvider(QuoteProvider):
                     self._using_yahoo_fallback = False
                 raise NetworkFailure("No internet connection")
 
-    def _request_with_key(self, idx: int, path: str, params: dict):
+    def _request_with_key(
+        self,
+        idx: int,
+        path: str,
+        params: dict,
+        *,
+        key: Optional[str] = None,
+        gen: Optional[int] = None,
+        isolated: bool = False,
+    ):
         """Perform a single HTTP GET using slot `idx`. Raises NetworkFailure, RateLimited,
         ProviderError, or MalformedResponse."""
-        self._check_internet()
-        key = self._slots[idx]
-        self._record_call(idx)
+        if not isolated:
+            self._check_internet()
+        elif self._internet_check_fn is not None:
+            try:
+                online = bool(self._internet_check_fn())
+            except Exception:
+                online = False
+            if not online:
+                raise NetworkFailure("No internet connection")
+        with self._pool_lock:
+            r_idx = self._resolve_slot_idx_locked(idx, key, gen)
+            if r_idx is None:
+                if key is not None:
+                    req_key = key
+                else:
+                    raise RateLimited("Key pool updated")
+            else:
+                req_key = self._slots[r_idx]
+        if r_idx is not None:
+            self._record_call(r_idx, req_key, None)
         with self._lock:
             if self._last_call is not None:                   # space requests >= 100 ms apart
                 wait = MIN_GAP_S - (self._clock() - self._last_call)
                 if wait > 0:
                     self._sleep(wait)
-            if not self._uses_real_http and self._multi:      # fake session reads self._s.headers
-                self._s.headers.update({TOKEN_HEADER: key})
+            if not self._uses_real_http and self._multi and not isolated:      # fake session reads self._s.headers
+                self._s.headers.update({TOKEN_HEADER: req_key})
             self._last_call = self._clock()
         try:
             if self._uses_real_http:
-                req_headers = {TOKEN_HEADER: key} if key is not None else None
+                req_headers = {TOKEN_HEADER: req_key} if req_key is not None else None
                 r = self._s.get(BASE + path, params=params, timeout=self._timeout, headers=req_headers)
             else:
                 r = self._s.get(BASE + path, params=params, timeout=self._timeout)
@@ -614,14 +709,21 @@ class FinnhubProvider(QuoteProvider):
             raise nf
         code = r.status_code
         if code == 429:
-            raise self._on_rate_limited(idx)
+            if isolated:
+                raise RateLimited(f"HTTP 429 on key #{(r_idx + 1) if r_idx is not None else idx + 1}")
+            raise self._on_rate_limited(idx, key=key, gen=gen)
         if code in (401, 403):
-            raise self._on_rejected(idx, code)
+            if isolated:
+                raise ProviderError(f"API key rejected (HTTP {code})")
+            raise self._on_rejected(idx, code, key=key, gen=gen)
         if code >= 500:
-            raise self._on_server_error(idx, code)
+            if isolated:
+                raise RateLimited(f"HTTP {code}")
+            raise self._on_server_error(idx, code, key=key, gen=gen)
         if code != 200:
             raise MalformedResponse(f"HTTP {code}")
-        self._on_ok(idx)
+        if not isolated:
+            self._on_ok(idx, key=key, gen=gen)
         try:
             return json.loads(r.text, parse_float=Decimal)
         except Exception:
@@ -632,26 +734,85 @@ class FinnhubProvider(QuoteProvider):
         tried: set = set()
         last: Optional[Exception] = None
         while True:
-            idx = self._acquire_slot_key(tried, status=True)
-            if idx is None:
+            entry = self._acquire_slot_entry(tried, status=True)
+            if entry is None:
                 raise self._exhausted(last)
+            idx, key, gen = entry
             tried.add(idx)
             try:
-                data = self._request_with_key(idx, path, params)
-                self._on_slot_key_succeeded(idx, status=True)
+                data = self._request_with_key(idx, path, params, key=key, gen=gen)
+                self._on_slot_key_succeeded(idx, status=True, key=key, gen=gen)
                 return data
             except (NetworkFailure, MalformedResponse):
                 raise
             except (RateLimited, ProviderError) as exc:
                 last = exc
-                if not self._multi:
+                with self._pool_lock:
+                    multi = self._multi
+                if not multi:
                     raise
                 # For 5xx when single-call, if all keys aren't tried we can either fail over or stop;
                 # trying next key at most once per slot satisfies section 2.2.
                 continue
 
     # ---- interface -------------------------------------------------------------------------
-    def fetch_quotes(self, symbols: list) -> list:
+    def probe_symbol(self, symbol: str, session: Optional[str] = None) -> Optional[PriceTick]:
+        """Isolated single-symbol lookup (e.g. Add Stock) that never mutates global outage flags."""
+        sym = str(symbol or "").strip().upper()
+        if not sym:
+            return None
+        sess = session if session is not None else self.current_session
+        now_m = self._clock()
+        with self._pool_lock:
+            in_cooldown = self._uses_real_http and (now_m < self._finnhub_down_until)
+        if in_cooldown:
+            return self._build_yahoo_fallback_tick(sym, session=sess)
+
+        tried: set[int] = set()
+        last_exc: Optional[Exception] = None
+        while True:
+            entry = self._acquire_slot_entry(tried)
+            if entry is None:
+                break
+            idx, key, gen = entry
+            tried.add(idx)
+            try:
+                raw = self._request_with_key(
+                    idx, "/quote", {"symbol": sym}, key=key, gen=gen, isolated=True
+                )
+                tick = self._parse_quote(sym, raw)
+                if tick.price > 0:
+                    tick = self._apply_yahoo_extended(sym, tick, session=sess)
+                return tick
+            except NetworkFailure as exc:
+                last_exc = exc
+                if self._uses_real_http and self._is_internet_online() is not False:
+                    fb = self._build_yahoo_fallback_tick(sym, session=sess)
+                    if fb is not None:
+                        return fb
+                raise
+            except RateLimited as exc:
+                last_exc = exc
+                with self._pool_lock:
+                    multi = self._multi
+                if not multi:
+                    break
+            except ProviderError as exc:
+                last_exc = exc
+                with self._pool_lock:
+                    multi = self._multi
+                if not multi:
+                    raise
+
+        if self._uses_real_http and self._is_internet_online() is not False:
+            fb = self._build_yahoo_fallback_tick(sym, session=sess)
+            if fb is not None:
+                return fb
+        if last_exc is not None:
+            raise last_exc
+        raise RateLimited("HTTP 429")
+
+    def fetch_quotes(self, symbols: list, session: Optional[str] = None) -> list:
         """In each 15s slot, ONE key is assigned to fetch all watched stocks.
         If that key fails partway through the batch (HTTP 429, 401/403, 5xx, or timeout),
         KEEP all prices received so far and immediately dispatch the remaining stocks to the
@@ -661,6 +822,7 @@ class FinnhubProvider(QuoteProvider):
         if not symbols:
             return []
 
+        sess = session if session is not None else self.current_session
         self._check_internet()
 
         now_m = self._clock()
@@ -668,7 +830,13 @@ class FinnhubProvider(QuoteProvider):
             in_cooldown = self._uses_real_http and (now_m < self._finnhub_down_until)
             was_down_probe = self._uses_real_http and self._server_down and (self._finnhub_down_until > 0.0)
         if in_cooldown:
-            fb_ticks = self._fetch_yahoo_fallback_ticks(symbols)
+            if self._is_internet_online() is False:
+                with self._pool_lock:
+                    self._offline = True
+                    self._finnhub_down_until = 0.0
+                    self._using_yahoo_fallback = False
+                raise NetworkFailure("No internet connection")
+            fb_ticks = self._fetch_yahoo_fallback_ticks(symbols, session=sess)
             if fb_ticks:
                 with self._pool_lock:
                     self._offline = False
@@ -691,16 +859,23 @@ class FinnhubProvider(QuoteProvider):
         fail_limit = 1 if was_down_probe else 3
 
         sym_idx = 0
-        current_key_idx = self._acquire_slot_key(tried_keys)
-        if current_key_idx is None:
+        entry = self._acquire_slot_entry(tried_keys)
+        if entry is None:
             raise self._exhausted(last_exc)
+        current_key_idx, current_key, current_gen = entry
         tried_keys.add(current_key_idx)
         key_had_success = False
 
         while sym_idx < len(symbols):
             sym = symbols[sym_idx]
             try:
-                raw = self._request_with_key(current_key_idx, "/quote", {"symbol": sym})
+                raw = self._request_with_key(
+                    current_key_idx,
+                    "/quote",
+                    {"symbol": sym},
+                    key=current_key,
+                    gen=current_gen,
+                )
                 key_had_success = True
                 tick = self._parse_quote(sym, raw)
                 ticks.append(tick)
@@ -729,8 +904,7 @@ class FinnhubProvider(QuoteProvider):
                             with self._pool_lock:
                                 self._offline = True
                                 self._using_yahoo_fallback = False
-                            if ticks:
-                                self._enrich_ticks_yahoo(ticks)
+                            setattr(exc, "server_timeout", False)
                             exc.partial_ticks = list(ticks)
                             raise exc
                     except NetworkFailure:
@@ -747,35 +921,88 @@ class FinnhubProvider(QuoteProvider):
                 sym_idx += 1
             except (RateLimited, ProviderError) as exc:
                 last_exc = exc
-                # Single-key mode: abort batch immediately (or on 5xx) carrying partial_ticks
-                if not self._multi:
+                with self._pool_lock:
+                    is_multi = self._multi
+                if not is_multi:
                     if isinstance(exc, RateLimited):
-                        if ticks:
-                            self._enrich_ticks_yahoo(ticks)
+                        if self._uses_real_http and "HTTP 5" in str(exc):
+                            if self._is_internet_online() is False:
+                                with self._pool_lock:
+                                    self._offline = True
+                                    self._using_yahoo_fallback = False
+                                nf = NetworkFailure("No internet connection")
+                                nf.partial_ticks = list(ticks)
+                                raise nf
+                            fb_ticks = self._fetch_yahoo_fallback_ticks(symbols[sym_idx:], session=sess)
+                            if fb_ticks:
+                                if ticks:
+                                    self._enrich_ticks_yahoo(ticks, session=sess)
+                                by_sym = {t.symbol: t for t in ticks}
+                                for ft in fb_ticks:
+                                    by_sym[ft.symbol] = ft
+                                merged = [by_sym.pop(s) for s in symbols if s in by_sym]
+                                with self._pool_lock:
+                                    self._offline = False
+                                    self._server_down = True
+                                    self._using_yahoo_fallback = True
+                                    self._finnhub_down_until = self._clock() + FINNHUB_OUTAGE_COOLDOWN_S
+                                return merged
+                        if ticks and self._is_internet_online() is not False:
+                            self._enrich_ticks_yahoo(ticks, session=sess)
                         exc.partial_ticks = list(ticks)
                     raise
                 # Multi-key mode: fail over remaining symbols (starting with current `sym`)
                 # to the next healthy key in the same 15s slot
-                next_key_idx = self._acquire_slot_key(tried_keys)
-                if next_key_idx is None:
+                next_entry = self._acquire_slot_entry(tried_keys)
+                if next_entry is None:
                     final_exc = self._exhausted(last_exc)
-                    if ticks:
-                        self._enrich_ticks_yahoo(ticks)
+                    if self._uses_real_http and isinstance(final_exc, RateLimited) and "HTTP 5" in str(final_exc):
+                        if self._is_internet_online() is False:
+                            with self._pool_lock:
+                                self._offline = True
+                                self._using_yahoo_fallback = False
+                            nf = NetworkFailure("No internet connection")
+                            nf.partial_ticks = list(ticks)
+                            raise nf
+                        fb_ticks = self._fetch_yahoo_fallback_ticks(symbols[sym_idx:], session=sess)
+                        if fb_ticks:
+                            if ticks:
+                                self._enrich_ticks_yahoo(ticks, session=sess)
+                            by_sym = {t.symbol: t for t in ticks}
+                            for ft in fb_ticks:
+                                by_sym[ft.symbol] = ft
+                            merged = [by_sym.pop(s) for s in symbols if s in by_sym]
+                            with self._pool_lock:
+                                self._offline = False
+                                self._server_down = True
+                                self._using_yahoo_fallback = True
+                                self._finnhub_down_until = self._clock() + FINNHUB_OUTAGE_COOLDOWN_S
+                            return merged
+                    if ticks and self._is_internet_online() is not False:
+                        self._enrich_ticks_yahoo(ticks, session=sess)
                     if isinstance(final_exc, RateLimited):
                         final_exc.partial_ticks = list(ticks)
                     elif ticks:
                         # Attach partial_ticks even on ProviderError so partial batch data is never lost
                         setattr(final_exc, "partial_ticks", list(ticks))
                     raise final_exc
-                tried_keys.add(next_key_idx)
-                current_key_idx = next_key_idx
+                current_key_idx, current_key, current_gen = next_entry
+                tried_keys.add(current_key_idx)
                 key_had_success = False
 
-        if ticks:
-            self._enrich_ticks_yahoo(ticks)
+        if ticks and not (failed_symbols and self._is_internet_online() is False):
+            self._enrich_ticks_yahoo(ticks, session=sess)
 
         if failed_symbols and self._uses_real_http:
-            fb_ticks = self._fetch_yahoo_fallback_ticks(failed_symbols)
+            if self._is_internet_online() is False:
+                with self._pool_lock:
+                    self._offline = True
+                    self._using_yahoo_fallback = False
+                err = last_net_exc if last_net_exc is not None else NetworkFailure("No internet connection")
+                setattr(err, "server_timeout", False)
+                err.partial_ticks = list(ticks)
+                raise err
+            fb_ticks = self._fetch_yahoo_fallback_ticks(failed_symbols, session=sess)
             if fb_ticks:
                 by_sym = {t.symbol: t for t in ticks}
                 for ft in fb_ticks:
@@ -793,7 +1020,7 @@ class FinnhubProvider(QuoteProvider):
                         self._using_yahoo_fallback = False
                         self._finnhub_down_until = 0.0
                 if key_had_success and current_key_idx is not None:
-                    self._on_slot_key_succeeded(current_key_idx)
+                    self._on_slot_key_succeeded(current_key_idx, key=current_key, gen=current_gen)
                 if major_outage:
                     log.warning(
                         "Finnhub timed out on %d symbol(s); served %d via Yahoo backup",
@@ -815,23 +1042,24 @@ class FinnhubProvider(QuoteProvider):
             raise err
 
         if key_had_success and current_key_idx is not None:
-            self._on_slot_key_succeeded(current_key_idx)
+            self._on_slot_key_succeeded(current_key_idx, key=current_key, gen=current_gen)
 
         return ticks
 
-    def _enrich_ticks_yahoo(self, ticks: list[PriceTick]) -> list[PriceTick]:
+    def _enrich_ticks_yahoo(self, ticks: list[PriceTick], session: Optional[str] = None) -> list[PriceTick]:
         if not self._uses_real_http or not ticks:
             return ticks
         idxs = [i for i, t in enumerate(ticks) if t.price > 0]
         if not idxs:
             return ticks
+        sess = session if session is not None else self.current_session
         if len(idxs) == 1:
             i = idxs[0]
-            ticks[i] = self._apply_yahoo_extended(ticks[i].symbol, ticks[i])
+            ticks[i] = self._apply_yahoo_extended(ticks[i].symbol, ticks[i], session=sess)
             return ticks
         with ThreadPoolExecutor(max_workers=min(6, len(idxs))) as pool:
             for i, enriched in pool.map(
-                lambda idx: (idx, self._apply_yahoo_extended(ticks[idx].symbol, ticks[idx])),
+                lambda idx: (idx, self._apply_yahoo_extended(ticks[idx].symbol, ticks[idx], session=sess)),
                 idxs,
             ):
                 ticks[i] = enriched
@@ -860,11 +1088,12 @@ class FinnhubProvider(QuoteProvider):
         return PriceTick(sym, price, pc if (pc is not None and pc > 0) else None,
                          chg, pct, hi, lo, ptime, self._now(), "finnhub")
 
-    def _fetch_yahoo_extended(self, sym: str) -> Optional[dict]:
+    def _fetch_yahoo_extended(self, sym: str, session: Optional[str] = None) -> Optional[dict]:
         """Fetch pre/regular/after-hours prices for `sym` from Yahoo v8 chart endpoint
         using the separate token-free session (never sends X-Finnhub-Token)."""
         if not self._uses_real_http:
             return None
+        sess = session if session is not None else self.current_session
         url = f"https://query1.finance.yahoo.com/v8/finance/chart/{quote(sym, safe='')}"
         params = {"interval": "1m", "range": "1d", "includePrePost": "true"}
         try:
@@ -872,6 +1101,10 @@ class FinnhubProvider(QuoteProvider):
                 if ys is None:
                     return None
                 r = ys.get(url, params=params, timeout=3.0)
+            if r.status_code == 429:
+                with self._yahoo_lock:
+                    self._yahoo_429_until = self._clock() + YAHOO_429_COOLDOWN_S
+                return None
             if r.status_code != 200:
                 return None
             data = json.loads(r.text, parse_float=Decimal)
@@ -900,7 +1133,8 @@ class FinnhubProvider(QuoteProvider):
 
         reg_s, reg_e = _bounds("regular")
         _, post_e = _bounds("post")
-        if reg_s is not None and reg_e is not None and reg_s < reg_e:
+        tz_name = meta.get("exchangeTimezoneName")
+        if tz_name in (None, "America/New_York") and reg_s is not None and reg_e is not None and reg_s < reg_e:
             with self._yahoo_lock:
                 self.trading_periods = {"regular_start": reg_s, "regular_end": reg_e, "post_end": post_e}
 
@@ -910,16 +1144,18 @@ class FinnhubProvider(QuoteProvider):
             if start is not None and end is not None:
                 for ts_raw, cl_raw in zip(timestamps, closes):
                     ts = _int_ts(ts_raw)
-                    if ts is None or not (start <= ts <= end):
+                    if ts is None or not (start <= ts < end):
                         continue
                     p = _pos_dec(cl_raw)
                     if p is not None:
                         best_p, best_t = p, ts
                 if best_p is not None:
                     return best_p, best_t
-            if key == "post" and self.current_session in ("PRE", "REGULAR", "OPEN"):
+            if key == "post" and sess in ("PRE", "REGULAR", "OPEN"):
                 return None, None
-            if key == "post" and self.current_session == "AFTER" and start is not None and end is not None:
+            if key == "post" and sess == "AFTER" and start is not None and end is not None:
+                return None, None
+            if key == "pre" and sess == "PRE" and start is not None and end is not None:
                 return None, None
 
             # Fallback when currentTradingPeriod bounds are on another date (e.g. weekend/holiday)
@@ -955,36 +1191,45 @@ class FinnhubProvider(QuoteProvider):
             start, end = _bounds(period_key)
             if p is not None:
                 if start is not None and end is not None and ts is not None:
-                    if start <= ts <= end or allow_outside_window:
+                    if start <= ts < end or allow_outside_window:
                         return p, ts
-                elif allow_outside_window or not (period_key == "post" and self.current_session in ("PRE", "REGULAR", "OPEN")):
+                elif allow_outside_window:
+                    return p, ts
+                elif not (
+                    (period_key == "post" and sess in ("PRE", "REGULAR", "OPEN"))
+                    or (period_key == "pre" and sess == "PRE")
+                ):
                     return p, ts
             return _last_bar(period_key)
 
-        pre_price, pre_ts = _extract("preMarketPrice", "preMarketTime", "pre", allow_outside_window=True)
+        pre_price, pre_ts = _extract("preMarketPrice", "preMarketTime", "pre",
+                                     allow_outside_window=(sess != "PRE"))
         reg_price, reg_ts = _extract("regularMarketPrice", "regularMarketTime", "regular",
                                      allow_outside_window=True)
         ah_price, ah_ts = _extract("postMarketPrice", "postMarketTime", "post",
-                                   allow_outside_window=(self.current_session == "CLOSED"))
+                                   allow_outside_window=(sess == "CLOSED"))
 
         pre_s, pre_e = _bounds("pre")
         has_reg_bars = False
         if reg_s is not None and reg_e is not None:
             for idx, ts_raw in enumerate(timestamps):
                 ts = _int_ts(ts_raw)
-                if ts is not None and reg_s <= ts <= reg_e:
+                if ts is not None and reg_s <= ts < reg_e:
                     if (idx < len(closes) and _pos_dec(closes[idx]) is not None) or (
                         idx < len(highs) and _pos_dec(highs[idx]) is not None
                     ):
                         has_reg_bars = True
                         break
 
+        if sess == "PRE" and has_reg_bars:
+            pre_price, pre_ts = None, None
+
         pre_low: Optional[Decimal] = None
         pre_high: Optional[Decimal] = None
-        if pre_s is not None and pre_e is not None and not (self.current_session == "PRE" and has_reg_bars):
+        if pre_s is not None and pre_e is not None and not (sess == "PRE" and has_reg_bars):
             for idx, ts_raw in enumerate(timestamps):
                 ts = _int_ts(ts_raw)
-                if ts is None or not (pre_s <= ts <= pre_e):
+                if ts is None or not (pre_s <= ts < pre_e):
                     continue
                 bar_hi = _pos_dec(highs[idx]) if idx < len(highs) else None
                 bar_lo = _pos_dec(lows[idx]) if idx < len(lows) else None
@@ -995,7 +1240,7 @@ class FinnhubProvider(QuoteProvider):
                     cand_lo = min(vals)
                     pre_high = cand_hi if pre_high is None else max(pre_high, cand_hi)
                     pre_low = cand_lo if pre_low is None else min(pre_low, cand_lo)
-            if pre_price is not None and pre_price > 0 and pre_ts is not None and pre_s <= pre_ts <= pre_e:
+            if pre_price is not None and pre_price > 0 and pre_ts is not None and pre_s <= pre_ts < pre_e:
                 pre_high = pre_price if pre_high is None else max(pre_high, pre_price)
                 pre_low = pre_price if pre_low is None else min(pre_low, pre_price)
 
@@ -1016,9 +1261,11 @@ class FinnhubProvider(QuoteProvider):
             "company_name": comp_name,
         }
 
-    def _get_yahoo_extended(self, sym: str, *, fallback_live: bool = False) -> Optional[dict]:
+    def _get_yahoo_extended(
+        self, sym: str, *, fallback_live: bool = False, session: Optional[str] = None
+    ) -> Optional[dict]:
         """Fetch/cache extended-hours and regular quote metadata from Yahoo."""
-        sess = self.current_session
+        sess = session if session is not None else self.current_session
         is_regular = sess in ("REGULAR", "OPEN")
         sess_key = str(sess or "CLOSED")
         if is_regular and fallback_live:
@@ -1030,6 +1277,8 @@ class FinnhubProvider(QuoteProvider):
             )
             cache_key = (sym, sess_key)
         now_m = self._clock()
+        today_et = self._now().astimezone(ET).strftime("%Y-%m-%d")
+        stale_cap = YAHOO_STALE_MAX_AGE_S if sess in ("PRE", "AFTER") else YAHOO_STALE_CLOSED_MAX_AGE_S
         ext = None
         stale_ext = None
         skip_fetch = False
@@ -1040,15 +1289,18 @@ class FinnhubProvider(QuoteProvider):
                 else self._ext_session_cache.get(cache_key)
             )
             if cached is not None:
-                stale_ext = cached[1]
-                if (now_m - cached[0]) < ttl:
-                    ext = cached[1]
-            if ext is None and now_m < self._yahoo_err_until.get(sym, 0.0):
+                c_ts, c_date, c_data = cached
+                if c_date == today_et:
+                    if (now_m - c_ts) < ttl:
+                        ext = c_data
+                    if (now_m - c_ts) <= stale_cap:
+                        stale_ext = c_data
+            if ext is None and (now_m < self._yahoo_err_until.get(sym, 0.0) or now_m < self._yahoo_429_until):
                 skip_fetch = True
                 ext = None if fallback_live else stale_ext
         if ext is None and not skip_fetch:
             try:
-                fetched = self._fetch_yahoo_extended(sym)
+                fetched = self._fetch_yahoo_extended(sym, session=sess)
             except Exception as exc:
                 log.debug("yahoo extended parse failed for %s: %s", sym, type(exc).__name__)
                 fetched = None
@@ -1056,21 +1308,24 @@ class FinnhubProvider(QuoteProvider):
                 if fetched:
                     self._yahoo_err_until.pop(sym, None)
                     ts_now = self._clock()
+                    entry = (ts_now, self._now().astimezone(ET).strftime("%Y-%m-%d"), fetched)
                     if is_regular and not fallback_live:
-                        self._ext_regular_cache[sym] = (ts_now, fetched)
+                        self._ext_regular_cache[sym] = entry
                     else:
-                        self._ext_session_cache[cache_key] = (ts_now, fetched)
+                        self._ext_session_cache[cache_key] = entry
                     ext = fetched
                 else:
                     self._yahoo_err_until[sym] = self._clock() + YAHOO_ERROR_TTL_S
                     ext = None if fallback_live else stale_ext
         return ext
 
-    def _apply_yahoo_extended(self, sym: str, tick: PriceTick) -> PriceTick:
+    def _apply_yahoo_extended(
+        self, sym: str, tick: PriceTick, session: Optional[str] = None
+    ) -> PriceTick:
         """Overlay extended-hours prices onto `tick` without failing the Finnhub batch."""
-        sess = self.current_session
+        sess = session if session is not None else self.current_session
         is_regular = sess in ("REGULAR", "OPEN")
-        ext = self._get_yahoo_extended(sym, fallback_live=False)
+        ext = self._get_yahoo_extended(sym, fallback_live=False, session=sess)
         if not ext:
             if sess == "PRE":
                 return replace(tick, day_low=None, day_high=None)
@@ -1129,12 +1384,14 @@ class FinnhubProvider(QuoteProvider):
             kwargs["day_high"] = ext.get("pre_high")
         return replace(tick, **kwargs)
 
-    def _build_yahoo_fallback_tick(self, sym: str) -> Optional[PriceTick]:
+    def _build_yahoo_fallback_tick(
+        self, sym: str, session: Optional[str] = None
+    ) -> Optional[PriceTick]:
         """Build a full live PriceTick directly from Yahoo Finance when Finnhub times out."""
-        ext = self._get_yahoo_extended(sym, fallback_live=True)
+        sess = session if session is not None else self.current_session
+        ext = self._get_yahoo_extended(sym, fallback_live=True, session=sess)
         if not ext:
             return None
-        sess = self.current_session
         pre_price, reg_price, ah_price = ext["pre_price"], ext["reg_price"], ext["ah_price"]
         if sess == "PRE":
             candidates = ((pre_price, ext["pre_ts"]), (reg_price, ext["reg_ts"]), (ah_price, ext["ah_ts"]))
@@ -1181,14 +1438,17 @@ class FinnhubProvider(QuoteProvider):
             company_name=ext.get("company_name"),
         )
 
-    def _fetch_yahoo_fallback_ticks(self, symbols: list[str]) -> list[PriceTick]:
+    def _fetch_yahoo_fallback_ticks(
+        self, symbols: list[str], session: Optional[str] = None
+    ) -> list[PriceTick]:
         if not self._uses_real_http or not symbols:
             return []
+        sess = session if session is not None else self.current_session
         if len(symbols) == 1:
-            t = self._build_yahoo_fallback_tick(symbols[0])
+            t = self._build_yahoo_fallback_tick(symbols[0], session=sess)
             return [t] if t is not None else []
         with ThreadPoolExecutor(max_workers=min(6, len(symbols))) as pool:
-            built = list(pool.map(self._build_yahoo_fallback_tick, symbols))
+            built = list(pool.map(lambda s: self._build_yahoo_fallback_tick(s, session=sess), symbols))
         return [t for t in built if t is not None]
 
     def fetch_market_status(self) -> Optional[dict]:
@@ -1197,18 +1457,27 @@ class FinnhubProvider(QuoteProvider):
             raise MalformedResponse("market status")
         return {"isOpen": bool(d["isOpen"]), "holiday": d.get("holiday"), "session": d.get("session")}
 
+    def get_last_intraday_failed_symbols(self) -> list[str]:
+        with self._yahoo_lock:
+            return list(self._last_intraday_failed_symbols)
+
     def fetch_intraday_bars(self, symbols: list, since: datetime, until: datetime) -> dict[str, list[OHLCBar]]:
         """Fetch 1-minute pre/regular/after-hours OHLC bars from Yahoo v8 chart API
         using the token-free `_yahoo_s` session for offline alert catch-up."""
         if not self._uses_real_http or self._yahoo_s is None or not symbols:
+            with self._yahoo_lock:
+                self._last_intraday_failed_symbols = []
             return {}
         if since.tzinfo is None:
             since = since.replace(tzinfo=timezone.utc)
         if until.tzinfo is None:
             until = until.replace(tzinfo=timezone.utc)
         if until <= since:
+            with self._yahoo_lock:
+                self._last_intraday_failed_symbols = []
             return {}
         out: dict[str, list[OHLCBar]] = {}
+        failed_syms: list[str] = []
         attempted = 0
         errors = 0
         for raw_sym in symbols:
@@ -1220,10 +1489,13 @@ class FinnhubProvider(QuoteProvider):
                 bars = self._fetch_yahoo_1m_bars(sym, since, until)
             except NetworkFailure as exc:
                 errors += 1
+                failed_syms.append(sym)
                 log.debug("yahoo 1m bars fetch failed for %s: %s", sym, exc)
                 continue
             if bars:
                 out[sym] = bars
+        with self._yahoo_lock:
+            self._last_intraday_failed_symbols = list(failed_syms)
         if attempted > 0 and errors == attempted:
             raise NetworkFailure("offline catch-up failed")
         return out
@@ -1264,13 +1536,21 @@ class FinnhubProvider(QuoteProvider):
         lows = q0.get("low") or []
         closes = q0.get("close") or []
         same_et_day = since.astimezone(ET).date() == until.astimezone(ET).date()
-        prev_close = (
+        meta_pc = (
             _pos_dec(meta.get("previousClose"))
             or _pos_dec(meta.get("regularMarketPreviousClose"))
             or (_pos_dec(meta.get("chartPreviousClose")) if same_et_day else None)
         )
+        reg_ts_meta = _int_ts(meta.get("regularMarketTime"))
+        meta_et_date = (
+            datetime.fromtimestamp(reg_ts_meta, timezone.utc).astimezone(ET).date()
+            if reg_ts_meta is not None
+            else until.astimezone(ET).date()
+        )
 
         by_ts: dict[datetime, OHLCBar] = {}
+        reg_close_by_day: dict[date, Decimal] = {}
+        cal = MarketCalendar()
         for idx, ts_raw in enumerate(timestamps):
             ts_int = _int_ts(ts_raw)
             if ts_int is None:
@@ -1279,10 +1559,16 @@ class FinnhubProvider(QuoteProvider):
                 bar_dt = datetime.fromtimestamp(ts_int, timezone.utc)
             except (OverflowError, OSError, ValueError):
                 continue
-            if bar_dt <= since or bar_dt > until:
-                continue
             cl = _pos_dec(closes[idx]) if idx < len(closes) else None
             if cl is None:
+                continue
+            et_dt = bar_dt.astimezone(ET)
+            d_et = et_dt.date()
+            hm = et_dt.hour * 60 + et_dt.minute
+            close_m = 780 if cal.is_early_close(d_et) else 960
+            if 570 <= hm < close_m:
+                reg_close_by_day[d_et] = cl
+            if bar_dt <= since or bar_dt > until:
                 continue
             op = (_pos_dec(opens[idx]) if idx < len(opens) else None) or cl
             hi = (_pos_dec(highs[idx]) if idx < len(highs) else None) or cl
@@ -1296,10 +1582,24 @@ class FinnhubProvider(QuoteProvider):
                 high=hi,
                 low=lo,
                 close=cl,
-                prev_close=prev_close,
+                prev_close=None,
                 source="yahoo_1m",
             )
-        return [by_ts[k] for k in sorted(by_ts)]
+        if not by_ts:
+            return []
+        ordered_dates = sorted(reg_close_by_day)
+        single_gap = same_et_day or (until - since) <= timedelta(hours=24)
+        out_bars: list[OHLCBar] = []
+        for k in sorted(by_ts):
+            bar = by_ts[k]
+            d_et = k.astimezone(ET).date()
+            if single_gap or d_et == meta_et_date:
+                pc = meta_pc
+            else:
+                prev_days = [d for d in ordered_dates if d < d_et]
+                pc = reg_close_by_day[prev_days[-1]] if prev_days else None
+            out_bars.append(replace(bar, prev_close=pc) if bar.prev_close != pc else bar)
+        return out_bars
 
     # ---- teardown --------------------------------------------------------------------------
     def close(self) -> None:

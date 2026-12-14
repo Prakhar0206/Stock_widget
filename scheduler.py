@@ -57,6 +57,8 @@ class Scheduler(threading.Thread):
         self._stop_evt = threading.Event()   # NOT `_stop`: that name is Thread's own internal method
         self._paused = threading.Event()
         self.provider_session = None            # set by the controller when the provider says otherwise
+        self.provider_status: Optional[dict] = None
+        self.provider_status_at: Optional[datetime] = None
         self._last_status_at: Optional[datetime] = None
         self._last_session: Optional[Session] = None
         self._completed_polls: int = 0
@@ -157,6 +159,8 @@ class Scheduler(threading.Thread):
         session = self.provider_session or resolve_session(
             self.calendar,
             now,
+            provider_status=self.provider_status,
+            provider_status_at=self.provider_status_at,
             trading_periods=getattr(self.provider, "trading_periods", None),
         )
         extended = getattr(self.cfg, "extended_hours", True)
@@ -218,7 +222,10 @@ class Scheduler(threading.Thread):
 
         try:
             setattr(self.provider, "current_session", session.value)
-            ticks = self.provider.fetch_quotes(symbols)
+            try:
+                ticks = self.provider.fetch_quotes(symbols, session=session.value)
+            except TypeError:
+                ticks = self.provider.fetch_quotes(symbols)
             ticks_now = self.now_fn()
             self._emit_invalid_keys(now)
             self.backoff.reset()
@@ -230,6 +237,13 @@ class Scheduler(threading.Thread):
             self.out.put(("error", kind, text, now))
             # Multi-key slot rotation pauses until the next slot when all keys fail;
             # single-key retains exponential backoff compatibility.
+            if kind == "server":
+                delay = float(self.backoff.next_delay())
+                if not active:
+                    return max(_calc_nominal(), delay)
+                if num_keys > 1:
+                    return max(delay, _next_delay_after_attempt())
+                return delay
             if num_keys > 1:
                 if adaptive and active:
                     usable_fn = getattr(self.provider, "usable_key_count", None)
@@ -237,7 +251,7 @@ class Scheduler(threading.Thread):
                         return max(15.0, _next_delay_after_attempt())
                 return _next_delay_after_attempt()
             delay = float(self.backoff.next_delay())
-            return min(_calc_nominal(), delay) if not active else delay
+            return max(_calc_nominal(), delay) if not active else delay
         except NetworkFailure as exc:
             self._emit_partial(exc, self.now_fn())
             cap = max(15.0, float(self.effective_poll_seconds(len(symbols), session))) if (adaptive and active) else _calc_nominal()
@@ -254,6 +268,9 @@ class Scheduler(threading.Thread):
             self._emit_partial(exc, self.now_fn())
             self.out.put(("error", "auth", str(exc), now))
             if num_keys > 1:
+                usable_fn = getattr(self.provider, "usable_key_count", None)
+                if callable(usable_fn) and usable_fn() == 0:
+                    return max(_calc_nominal(), 300.0)
                 return _next_delay_after_attempt()
             return max(_calc_nominal(), 300.0)          # do not hammer with a rejected key
         except Exception as exc:                # never let the worker die
@@ -275,6 +292,8 @@ class Scheduler(threading.Thread):
                     st = self.provider.fetch_market_status()
                     if st is not None:
                         self._last_status_at = ticks_now
+                        self.provider_status = st
+                        self.provider_status_at = ticks_now
                         self.out.put(("status", st, ticks_now))
                 except Exception as exc:
                     log.info("market status unavailable: %s", type(exc).__name__)

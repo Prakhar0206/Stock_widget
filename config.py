@@ -293,6 +293,20 @@ def load_config(path: Path, num_env_keys: int = 0, *, env_keys: Optional[list[st
             f"config.json is invalid ({exc}); using built-in defaults."
         ]
     try:
+        from store import register_keys_for_redaction
+        raw_keys = data.get("api_keys") if isinstance(data, dict) else None
+        reg: list[str] = list(env_keys or [])
+        if isinstance(raw_keys, str):
+            reg.extend(_split_keys(raw_keys))
+        elif isinstance(raw_keys, list):
+            for item in raw_keys:
+                if isinstance(item, str):
+                    reg.extend(_split_keys(item))
+        if reg:
+            register_keys_for_redaction(reg)
+    except Exception:
+        pass
+    try:
         return parse_config(data, num_env_keys=num_env_keys, env_keys=env_keys), []
     except Exception as exc:
         if isinstance(data, dict):
@@ -334,8 +348,11 @@ def dump_config(cfg: Config) -> dict:
 
 def save_config(path: Path, cfg: Config, *, env_keys: Optional[list[str]] = None) -> None:
     """Validate and atomically write Config to `path`."""
-    from store import atomic_write_json
+    from store import atomic_write_json, register_keys_for_redaction
 
+    to_redact = list(cfg.api_keys or []) + list(env_keys or [])
+    if to_redact:
+        register_keys_for_redaction(to_redact)
     data = dump_config(cfg)
     parse_config(data, num_env_keys=len(env_keys or []), env_keys=env_keys)
     atomic_write_json(Path(path), data)

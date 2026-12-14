@@ -80,12 +80,13 @@ def merge_events(events: list) -> Optional[Notification]:
 
 
 def _safe_dec(v) -> Optional[Decimal]:
-    if v is None:
+    if v is None or isinstance(v, bool):
         return None
     try:
-        return v if isinstance(v, Decimal) else Decimal(str(v))
+        d = v if isinstance(v, Decimal) else Decimal(str(v))
     except Exception:
         return None
+    return d if d.is_finite() else None
 
 
 def _parse_iso_utc(raw: Optional[object], fallback_tz=timezone.utc) -> Optional[datetime]:
@@ -213,7 +214,10 @@ class _Runtime:
     def __init__(self):
         self.filter = PriceFilter()
         self.prev_price: Optional[Decimal] = None
+        self.prev_price_by_scope: dict[str, Optional[Decimal]] = {}
+        self._scopes_seeded: bool = False
         self.history: deque[tuple[datetime, Decimal]] = deque(maxlen=30000)
+        self.history_sessions: deque[Session] = deque(maxlen=30000)
         self.confirm: dict[str, int] = {}
 
     @property
@@ -267,11 +271,46 @@ class AlertEngine:
         self.runtime(symbol).confirm.pop(alert_id, None)
 
     @staticmethod
-    def _record_history(rt: _Runtime, ts: datetime, price: Decimal) -> None:
+    def _record_history(rt: _Runtime, ts: datetime, price: Decimal, session: Session = Session.REGULAR) -> None:
         rt.history.append((ts, price))
+        rt.history_sessions.append(session)
         cutoff = ts - timedelta(hours=24)
         while rt.history and rt.history[0][0] < cutoff:
             rt.history.popleft()
+            if rt.history_sessions:
+                rt.history_sessions.popleft()
+
+    @staticmethod
+    def _seed_prev_scopes(rt: _Runtime, ss: dict) -> None:
+        if not rt._scopes_seeded:
+            base = rt.prev_price if rt.prev_price is not None else _safe_dec(ss.get("last_price"))
+            if base is not None and base > 0:
+                rt.prev_price = base
+                for sc in ("all", "regular", "extended"):
+                    rt.prev_price_by_scope.setdefault(sc, base)
+            rt._scopes_seeded = True
+        elif rt.prev_price is not None:
+            for sc in ("all", "regular", "extended"):
+                rt.prev_price_by_scope.setdefault(sc, rt.prev_price)
+
+    def effective_prev_close(
+        self, symbol: str, tick_prev_close: Optional[Decimal], when: datetime
+    ) -> Optional[Decimal]:
+        pc = _safe_dec(tick_prev_close)
+        if pc is not None and pc > 0:
+            return pc
+        ss = self.sym_state(symbol)
+        saved = _safe_dec(ss.get("prev_close"))
+        if saved is None or saved <= 0:
+            return None
+        when_utc = when.replace(tzinfo=timezone.utc) if when.tzinfo is None else when.astimezone(timezone.utc)
+        et_date = when_utc.astimezone(ET).strftime("%Y-%m-%d")
+        pc_date = ss.get("prev_close_date")
+        if pc_date is not None:
+            return saved if pc_date == et_date else None
+        if ss.get("session_date") not in (None, et_date):
+            return None
+        return saved
 
     # ---- main entry ------------------------------------------------------------------------
     def process_tick(self, stock: StockConfig, tick: PriceTick, now: datetime, session: Session) -> list:
@@ -279,32 +318,38 @@ class AlertEngine:
                 or not tick.price.is_finite() or tick.price <= 0):
             return []
         rt = self.runtime(stock.symbol)
+        ss = self.sym_state(stock.symbol)
+        if rt.filter.last_trusted is None and not rt.filter.paused:
+            saved_lp = _safe_dec(ss.get("last_price"))
+            if saved_lp is not None and saved_lp > 0:
+                rt.filter.last_trusted = saved_lp
         status = rt.filter.submit(tick.price)
         if status in (IGNORED, PAUSED):
             rt.confirm.clear()
             return []
 
+        now_utc = now.replace(tzinfo=timezone.utc) if now.tzinfo is None else now.astimezone(timezone.utc)
+        et_date = now_utc.astimezone(ET).strftime("%Y-%m-%d")
         price = tick.price
-        ss = self.sym_state(stock.symbol)
-        if rt.prev_price is None:
-            rt.prev_price = _safe_dec(ss.get("last_price"))
+        self._seed_prev_scopes(rt, ss)
         ss["last_price"] = str(price)
-        if tick.prev_close is not None and tick.prev_close > 0:
-            ss["prev_close"] = str(tick.prev_close)
-        if tick.pre_price is not None:
+        tick_pc = _safe_dec(tick.prev_close)
+        if tick_pc is not None and tick_pc > 0:
+            ss["prev_close"] = str(tick_pc)
+            ss["prev_close_date"] = et_date
+        if tick.pre_price is not None and _safe_dec(tick.pre_price) is not None:
             ss["pre_price"] = str(tick.pre_price)
         elif session == Session.PRE:
             ss["pre_price"] = str(price)
-        if tick.reg_price is not None:
+        if tick.reg_price is not None and _safe_dec(tick.reg_price) is not None:
             ss["reg_price"] = str(tick.reg_price)
         elif session == Session.REGULAR:
             ss["reg_price"] = str(price)
-        if tick.ah_price is not None:
+        if tick.ah_price is not None and _safe_dec(tick.ah_price) is not None:
             ss["ah_price"] = str(tick.ah_price)
         elif session == Session.AFTER:
             ss["ah_price"] = str(price)
 
-        now_utc = now.replace(tzinfo=timezone.utc) if now.tzinfo is None else now.astimezone(timezone.utc)
         for a in stock.alerts:
             st = self.alert_state(stock.symbol, a.id)
             if not a.enabled:
@@ -318,10 +363,28 @@ class AlertEngine:
                 st["cooldown_until"] = None
                 rt.confirm.pop(a.id, None)
 
-        if session == Session.CLOSED:
+        if session == Session.CLOSED or (not self.cfg.extended_hours and session != Session.REGULAR):
             return []
 
-        self._record_history(rt, now_utc, price)
+        self._record_history(rt, now_utc, price, session)
+        eff_pc = self.effective_prev_close(stock.symbol, tick_pc, now_utc)
+        tick_for_eval = tick if eff_pc == tick.prev_close else PriceTick(
+            symbol=tick.symbol,
+            price=tick.price,
+            prev_close=eff_pc,
+            change=tick.change,
+            change_pct=tick.change_pct,
+            day_high=tick.day_high,
+            day_low=tick.day_low,
+            provider_time=tick.provider_time,
+            fetched_at=tick.fetched_at,
+            source=tick.source,
+            pre_price=tick.pre_price,
+            reg_price=tick.reg_price,
+            ah_price=tick.ah_price,
+            session_kind=tick.session_kind,
+            company_name=tick.company_name,
+        )
 
         events = []
         for a in stock.alerts:
@@ -332,11 +395,14 @@ class AlertEngine:
             if not session_matches_scope(session, a.session_scope, self.cfg.extended_hours):
                 continue
 
-            ev = self._eval_alert(stock, a, st, rt, tick, now_utc, session)
+            ev = self._eval_alert(stock, a, st, rt, tick_for_eval, now_utc, session)
             if ev is not None:
                 events.append(ev)
 
         rt.prev_price = price
+        for sc in ("all", "regular", "extended"):
+            if session_matches_scope(session, sc, self.cfg.extended_hours):
+                rt.prev_price_by_scope[sc] = price
         return sort_by_priority(events)
 
     def evaluate_offline_bars(
@@ -354,19 +420,19 @@ class AlertEngine:
         now_utc = now.replace(tzinfo=timezone.utc) if now.tzinfo is None else now.astimezone(timezone.utc)
         rt = self.runtime(stock.symbol)
         ss = self.sym_state(stock.symbol)
-        if rt.prev_price is None:
-            rt.prev_price = _safe_dec(ss.get("last_price"))
+        self._seed_prev_scopes(rt, ss)
 
         dedup: dict[str, AlertEvent] = {}
-        fallback_pc = _safe_dec(ss.get("prev_close"))
         alert_by_id = {a.id: a for a in stock.alerts}
+        valid_bars = [
+            b for b in bars
+            if (b.close is not None and b.close.is_finite() and b.close > 0
+                and b.high is not None and b.high.is_finite() and b.high > 0
+                and b.low is not None and b.low.is_finite() and b.low > 0
+                and b.open is not None and b.open.is_finite() and b.open > 0)
+        ]
 
-        for bar in bars:
-            if (bar.close is None or not bar.close.is_finite() or bar.close <= 0
-                    or bar.high is None or not bar.high.is_finite() or bar.high <= 0
-                    or bar.low is None or not bar.low.is_finite() or bar.low <= 0
-                    or bar.open is None or not bar.open.is_finite() or bar.open <= 0):
-                continue
+        for b_idx, bar in enumerate(valid_bars):
             bar_utc = bar.time.replace(tzinfo=timezone.utc) if bar.time.tzinfo is None else bar.time.astimezone(timezone.utc)
             session = calendar.session_at(bar_utc)
             for a in stock.alerts:
@@ -381,24 +447,44 @@ class AlertEngine:
                     st["state"] = EXPIRED
                     st["cooldown_until"] = None
                     rt.confirm.pop(a.id, None)
-            if session == Session.CLOSED:
-                rt.prev_price = bar.close
+            if session == Session.CLOSED or (not self.cfg.extended_hours and session != Session.REGULAR):
                 rt.filter.last_trusted = bar.close
                 rt.filter.suspicious = None
                 ss["last_price"] = str(bar.close)
                 continue
 
-            cutoff = bar_utc - timedelta(hours=24)
+            # Reject isolated single-bar print glitches in multi-bar sequences while allowing real gap bars
+            ref_px = rt.prev_price or rt.filter.last_trusted
+            if (
+                ref_px is not None
+                and ref_px > 0
+                and b_idx + 1 < len(valid_bars)
+                and abs(bar.close - ref_px) / ref_px > Decimal("0.25")
+            ):
+                nxt = valid_bars[b_idx + 1]
+                nxt_ok = (
+                    abs(nxt.open - ref_px) / ref_px <= Decimal("0.25")
+                    or abs(nxt.close - ref_px) / ref_px <= Decimal("0.25")
+                )
+                glitch_away = abs(bar.close - nxt.open) / nxt.open > Decimal("0.25")
+                if nxt_ok and glitch_away:
+                    continue
+
+            # Clamp extreme unconfirmed intra-bar wick spikes (>25% beyond bar body)
+            body_hi = max(bar.open, bar.close)
+            body_lo = min(bar.open, bar.close)
+            eff_high = body_hi if bar.high > body_hi * Decimal("1.25") else bar.high
+            eff_low = body_lo if bar.low < body_lo * Decimal("0.75") else bar.low
             if bar.close >= bar.open:
-                raw_probes = (bar.open, bar.low, bar.high, bar.close)
+                raw_probes = (bar.open, eff_low, eff_high, bar.close)
             else:
-                raw_probes = (bar.open, bar.high, bar.low, bar.close)
+                raw_probes = (bar.open, eff_high, eff_low, bar.close)
             probes: list[Decimal] = []
             for p in raw_probes:
                 if not probes or probes[-1] != p:
                     probes.append(p)
 
-            pc = bar.prev_close or fallback_pc
+            pc = self.effective_prev_close(stock.symbol, bar.prev_close, bar_utc)
             channel_mids: list[tuple[Decimal, Decimal, Decimal]] = []
             for a in stock.alerts:
                 if a.operator not in ("entering_channel", "inside_channel"):
@@ -433,7 +519,7 @@ class AlertEngine:
             for probe_idx, (p, is_synthetic) in enumerate(probe_items):
                 is_bar_close = (probe_idx == last_probe_idx)
                 if not is_synthetic:
-                    self._record_history(rt, bar_utc, p)
+                    self._record_history(rt, bar_utc, p, session)
                 for aid, ev in dedup.items():
                     alert_obj = alert_by_id.get(aid)
                     if alert_obj is not None and session_matches_scope(
@@ -446,13 +532,15 @@ class AlertEngine:
                     prev_close=pc,
                     change=None,
                     change_pct=None,
-                    day_high=bar.high,
-                    day_low=bar.low,
+                    day_high=eff_high,
+                    day_low=eff_low,
                     provider_time=bar_utc,
                     fetched_at=now_utc,
                     source=bar.source or "yahoo_1m",
                 )
                 for a in stock.alerts:
+                    if is_synthetic and a.operator not in ("entering_channel", "inside_channel"):
+                        continue
                     st = self.alert_state(stock.symbol, a.id)
                     if not a.enabled or st["state"] in (DONE, EXPIRED, DISABLED):
                         continue
@@ -470,8 +558,9 @@ class AlertEngine:
                         if not rearm_ok:
                             continue
                         st["state"] = ARMED
+                        prev_for_scope = rt.prev_price_by_scope.get(a.session_scope, rt.prev_price)
                         if a.operator == "crossing" and not self._crossing_prev_outside_band(
-                            stock, a, rt.prev_price, pc
+                            stock, a, prev_for_scope, pc
                         ):
                             continue
                     if st["state"] == COOLDOWN:
@@ -495,10 +584,17 @@ class AlertEngine:
                         ev = self._make_event(stock, a, probe_tick, bar_utc, session, tgt_txt, offline=True)
                         ev.peak_price = p
                         dedup[a.id] = ev
-                rt.prev_price = p
+                if not is_synthetic:
+                    rt.prev_price = p
+                    for sc in ("all", "regular", "extended"):
+                        if session_matches_scope(session, sc, self.cfg.extended_hours):
+                            rt.prev_price_by_scope[sc] = p
 
             if prev_before_bar is None:
                 rt.prev_price = bar.close
+                for sc in ("all", "regular", "extended"):
+                    if session_matches_scope(session, sc, self.cfg.extended_hours):
+                        rt.prev_price_by_scope[sc] = bar.close
             rt.filter.last_trusted = bar.close
             rt.filter.suspicious = None
             ss["last_price"] = str(bar.close)
@@ -535,14 +631,19 @@ class AlertEngine:
         """Returns (cond_met, rearm_ok, needs_confirm, target_text).
         `needs_confirm` is True for state/moving conditions when `noisy=True`."""
         op = a.operator
-        prev = rt.prev_price
+        prev = rt.prev_price_by_scope.get(a.session_scope, rt.prev_price)
         band = self.cfg.level_rearm_band_pct / Decimal("100")
 
         if op in MOVING_OPERATORS:
             if a.value is None or a.value <= 0:
                 return False, False, False, ""
             win_start = now_utc - timedelta(minutes=a.window_min)
-            prices = [p for t, p in rt.history if t >= win_start]
+            prices = [
+                p
+                for (t, p), hist_sess in zip(rt.history, rt.history_sessions)
+                if win_start <= t <= now_utc
+                and session_matches_scope(hist_sess, a.session_scope, self.cfg.extended_hours)
+            ]
             if len(prices) < 2:
                 pre_s = "$" if op in ("moving_up", "moving_down") else ""
                 suf_s = "%" if op in ("moving_up_pct", "moving_down_pct") else ""
@@ -582,10 +683,11 @@ class AlertEngine:
                 rearm_ok = price <= lo * (1 - band) or price >= hi * (1 + band) if band > 0 else (not inside_now)
                 return cond, rearm_ok, False, tgt_txt
             mid = (lo + hi) / Decimal("2")
-            rearm_inside = (
-                min(lo * (1 + band), mid) <= price <= max(hi * (1 - band), mid)
-                if band > 0 else inside_now
-            )
+            width = hi - lo
+            max_inset = width * Decimal("0.4")
+            lo_in = min(lo + min(lo * band, max_inset), mid)
+            hi_in = max(hi - min(hi * band, max_inset), mid)
+            rearm_inside = (lo_in <= price <= hi_in) if band > 0 else inside_now
             if op == "exiting_channel":
                 cond = bool(inside_prev is True and not inside_now)
                 return cond, rearm_inside, False, tgt_txt
@@ -659,8 +761,9 @@ class AlertEngine:
             if not rearm_ok:
                 return None
             st["state"] = state = ARMED
+            prev_for_scope = rt.prev_price_by_scope.get(a.session_scope, rt.prev_price)
             if a.operator == "crossing" and not self._crossing_prev_outside_band(
-                stock, a, rt.prev_price, tick.prev_close
+                stock, a, prev_for_scope, tick.prev_close
             ):
                 return None
 
@@ -746,9 +849,11 @@ class AlertEngine:
         st.update({"state": ARMED, "cooldown_until": None})
         self.runtime(stock.symbol).confirm.pop(alert.id, None)
 
-        if tick is None or tick.price <= 0:
+        p = _safe_dec(getattr(tick, "price", None)) if tick is not None else None
+        if tick is None or p is None or p <= 0:
             return []
-        if not self.would_fire_now(stock, alert, tick.price, tick.prev_close):
+        eff_pc = self.effective_prev_close(stock.symbol, tick.prev_close, now_utc)
+        if not self.would_fire_now(stock, alert, p, eff_pc):
             return []
         if choice == "wait_cross":
             st["state"] = WAIT_CROSS
@@ -757,9 +862,26 @@ class AlertEngine:
             raise ValueError("This condition is already met: choose Fire now or Wait for next cross.")
         if not session_matches_scope(session, alert.session_scope, self.cfg.extended_hours):
             return []
-        _, _, tgt_txt, _ = resolve_alert_targets(stock, alert, tick.prev_close)
+        _, _, tgt_txt, _ = resolve_alert_targets(stock, alert, eff_pc)
         self._after_fire(alert, st, now_utc)
-        return [self._make_event(stock, alert, tick, now_utc, session, tgt_txt)]
+        tick_ev = tick if eff_pc == tick.prev_close else PriceTick(
+            symbol=tick.symbol,
+            price=tick.price,
+            prev_close=eff_pc,
+            change=tick.change,
+            change_pct=tick.change_pct,
+            day_high=tick.day_high,
+            day_low=tick.day_low,
+            provider_time=tick.provider_time,
+            fetched_at=tick.fetched_at,
+            source=tick.source,
+            pre_price=tick.pre_price,
+            reg_price=tick.reg_price,
+            ah_price=tick.ah_price,
+            session_kind=tick.session_kind,
+            company_name=tick.company_name,
+        )
+        return [self._make_event(stock, alert, tick_ev, now_utc, session, tgt_txt)]
 
     # ---- event factory ---------------------------------------------------------------------
     def _make_event(
@@ -773,9 +895,10 @@ class AlertEngine:
         offline: bool = False,
     ) -> AlertEvent:
         sess_code = _SESSION_SHORT.get(session, "")
-        chg_pct = tick.change_pct
-        if chg_pct is None and tick.prev_close and tick.prev_close > 0:
-            chg_pct = pct_distance_2dp(tick.price, tick.prev_close)
+        chg_pct = _safe_dec(tick.change_pct)
+        t_pc = _safe_dec(tick.prev_close)
+        if chg_pct is None and t_pc and t_pc > 0:
+            chg_pct = pct_distance_2dp(tick.price, t_pc)
         if chg_pct is not None:
             chg_val = q2(chg_pct)
             chg_str = f"{'+' if chg_val >= 0 else ''}{chg_val:.2f}%"

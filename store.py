@@ -45,27 +45,27 @@ def _parse_log_time(value) -> datetime:
     return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
 
 
-def atomic_write_text(path: Path, text: str) -> None:
+def atomic_write_bytes(path: Path, data: bytes) -> None:
     """Temp file in the same folder, flush + fsync, then replace. A crash never leaves half a file."""
     path = Path(path)
     fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=path.name + ".", suffix=".tmp")
     try:
-        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
-            f.write(text)
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
             f.flush()
             try:
                 os.fsync(f.fileno())
             except (OSError, AttributeError):
                 pass
-        for attempt in range(5):
+        for attempt in range(10):
             try:
                 os.replace(tmp, path)
                 break
             except PermissionError:
-                if attempt == 4:
+                if attempt == 9:
                     raise
                 import time
-                time.sleep(0.02)
+                time.sleep(0.02 * (attempt + 1))
         _fsync_dir(path.parent)
     except BaseException:
         try:
@@ -75,8 +75,16 @@ def atomic_write_text(path: Path, text: str) -> None:
         raise
 
 
+def atomic_write_text(path: Path, text: str) -> None:
+    """Temp file in the same folder, flush + fsync, then replace. A crash never leaves half a file."""
+    atomic_write_bytes(path, text.replace("\r\n", "\n").encode("utf-8"))
+
+
 def atomic_write_json(path: Path, data) -> None:
-    atomic_write_text(path, json.dumps(data, indent=2, default=_default, ensure_ascii=False) + "\n")
+    atomic_write_text(
+        path,
+        json.dumps(data, indent=2, default=_default, ensure_ascii=False, allow_nan=False) + "\n",
+    )
 
 
 class Store:
@@ -119,28 +127,30 @@ class Store:
 
     def _refresh_last_good(self, wl: Watchlist):
         try:
-            text = json.dumps(dump_watchlist(wl), indent=2, default=_default, ensure_ascii=False) + "\n"
+            text = json.dumps(
+                dump_watchlist(wl), indent=2, default=_default, ensure_ascii=False, allow_nan=False
+            ) + "\n"
             try:
                 if self.last_good_path.read_text(encoding="utf-8") == text:
                     return                       # unchanged: skip a pointless write + fsync
-            except OSError:
+            except (OSError, UnicodeDecodeError, ValueError):
                 pass
             atomic_write_text(self.last_good_path, text)
-        except OSError as exc:
+        except (OSError, ValueError) as exc:
             log.warning("could not refresh last good copy: %s", exc)
 
     def save_watchlist(self, wl: Watchlist, cfg: Config) -> None:
         """Validate then write atomically. On failure nothing is written and the error propagates."""
         data = dump_watchlist(wl)
-        parse_watchlist(json.loads(json.dumps(data)), cfg)
-        prev_wl = self.watchlist_path.read_text(encoding="utf-8") if self.watchlist_path.exists() else None
+        parse_watchlist(json.loads(json.dumps(data, allow_nan=False)), cfg)
+        prev_wl = self.watchlist_path.read_bytes() if self.watchlist_path.exists() else None
         atomic_write_json(self.watchlist_path, data)
         try:
             atomic_write_json(self.last_good_path, data)
         except BaseException:
             try:
                 if prev_wl is not None:
-                    atomic_write_text(self.watchlist_path, prev_wl)
+                    atomic_write_bytes(self.watchlist_path, prev_wl)
                 elif self.watchlist_path.exists():
                     self.watchlist_path.unlink()
             except OSError:
@@ -152,6 +162,22 @@ class Store:
         try:
             st = json.loads(self.state_path.read_text(encoding="utf-8"))
             if isinstance(st, dict) and isinstance(st.get("symbols"), dict):
+                st["symbols"] = {
+                    k: (v if isinstance(v, dict) else {})
+                    for k, v in st["symbols"].items()
+                }
+                for key in (
+                    "last_regular",
+                    "mini_tracker",
+                    "main_filter",
+                    "session_alerts",
+                    "proximity_alerts",
+                    "widget_position",
+                ):
+                    if key in st and not isinstance(st[key], dict):
+                        st.pop(key, None)
+                if "unacked_alerts" in st and not isinstance(st["unacked_alerts"], list):
+                    st["unacked_alerts"] = []
                 return st
         except FileNotFoundError:
             pass
@@ -168,12 +194,15 @@ class Store:
                "symbol": ev.symbol, "alert_id": ev.alert_id, "label": ev.label,
                "priority": ev.priority, "price": str(ev.price),
                "condition": ev.condition or ev.kind, "source": ev.source}
-        line = json.dumps(rec, ensure_ascii=False) + "\n"
+        line = json.dumps(rec, ensure_ascii=False, allow_nan=False) + "\n"
         with self._log_lock:
             with open(self.alert_log_path, "a", encoding="utf-8", newline="\n") as f:
                 f.write(line)
                 f.flush()
-                os.fsync(f.fileno())
+                try:
+                    os.fsync(f.fileno())
+                except (OSError, AttributeError):
+                    pass
 
     def read_alert_log(self, since: datetime | None = None) -> list:
         """Parsed records, oldest first. Streams the file line by line and skips corrupt lines
@@ -183,7 +212,7 @@ class Store:
         if since is not None and since.tzinfo is None:
             since = since.replace(tzinfo=timezone.utc)
         out = []
-        with self._log_lock, open(self.alert_log_path, encoding="utf-8") as f:
+        with self._log_lock, open(self.alert_log_path, encoding="utf-8", errors="replace") as f:
             for n, line in enumerate(f, 1):
                 if not line.strip():
                     continue
@@ -214,7 +243,7 @@ class Store:
             if not self.alert_log_path.exists():
                 return 0
             keep, old, bad = [], [], 0
-            with open(self.alert_log_path, encoding="utf-8") as f:
+            with open(self.alert_log_path, encoding="utf-8", errors="replace") as f:
                 for line in f:
                     line = line.rstrip("\r\n")
                     if not line.strip():
@@ -246,28 +275,36 @@ class Store:
                       encoding="utf-8", newline="\n") as f:
                 f.write("".join(l + "\n" for l in lines))
                 f.flush()
-                os.fsync(f.fileno())
+                try:
+                    os.fsync(f.fileno())
+                except (OSError, AttributeError):
+                    pass
 
 
 _SENSITIVE_FIELD = re.compile(
-    r"""(["']?)\b(avg_price|actual_buy_fee|total_cost_basis|cost_basis|shares|buy_price|sell_price|fees|live_pnl|target_pnl|cost_total|cost_per_share)\1(\s*[:=]\s*)[^\s,;}\]]+""",
+    r"""(["']?)\b(avg_price|actual_buy_fee|total_cost_basis|cost_basis|shares|buy_price|sell_price|fees|live_pnl|target_pnl|cost_total|cost_per_share|sell_total)\1(\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,;}\]]+)""",
     re.IGNORECASE)
 _TOKEN_HEADER = re.compile(r"(X-Finnhub-Token\W+)[^\s,;}'\"]+", re.IGNORECASE)
 _TOKEN_QUERY = re.compile(r"([?&]token=)[^&\s'\"]+", re.IGNORECASE)
 
 
 _EXTRA_KEYS_TO_REDACT: set[str] = set()
+_REDACT_LOCK = threading.Lock()
 
 
 def register_keys_for_redaction(keys: list[str]) -> None:
     """Register keys (e.g. from config.json) so they are masked in app.log."""
     if not keys:
         return
+    clean_items: list[str] = []
     for k in keys:
         if isinstance(k, str):
             k_clean = k.strip().strip('"\'').strip()
             if len(k_clean) >= 4:
-                _EXTRA_KEYS_TO_REDACT.add(k_clean)
+                clean_items.append(k_clean)
+    if clean_items:
+        with _REDACT_LOCK:
+            _EXTRA_KEYS_TO_REDACT.update(clean_items)
 
 
 def redact(text: str) -> str:
@@ -275,7 +312,8 @@ def redact(text: str) -> str:
     (or an exception text) it is masked before it reaches app.log."""
     if not text:
         return text
-    all_keys = set(_EXTRA_KEYS_TO_REDACT)
+    with _REDACT_LOCK:
+        all_keys = set(_EXTRA_KEYS_TO_REDACT)
     try:
         from config import get_api_keys
         for k in get_api_keys():
@@ -285,7 +323,7 @@ def redact(text: str) -> str:
                     all_keys.add(clean_k)
     except Exception:
         pass
-    for env_var in ("FINNHUB_API_KEY", "FINNHUB_API_KEYS"):
+    for env_var in ("FINNHUB_API_KEY", "FINNHUB_API_KEYS", *(f"FINNHUB_API_KEY_{i}" for i in range(1, 11))):
         raw = os.environ.get(env_var, "")
         if raw:
             for part in re.split(r"[,;\s]+", raw):
@@ -313,8 +351,14 @@ class PrivacyLogFilter(logging.Filter):
                 record.exc_text = redact(record.exc_text)
             if record.stack_info:
                 record.stack_info = redact(record.stack_info)
-        except Exception:               # a logging filter must never raise
-            pass
+        except Exception:               # fail closed: a logging filter must never leak unredacted text
+            record.msg = "[REDACTION_FAILED]"
+            record.args = ()
+            if record.exc_info or record.exc_text:
+                record.exc_info = None
+                record.exc_text = "[REDACTION_FAILED]"
+            if record.stack_info:
+                record.stack_info = "[REDACTION_FAILED]"
         return True
 
 

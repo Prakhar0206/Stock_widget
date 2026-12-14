@@ -398,6 +398,24 @@ def run(argv=None) -> None:
     try:
         setup_logging(folder)
         logging_ready = True
+        try:
+            from store import register_keys_for_redaction
+            pre_keys = list(get_api_keys())
+            cfg_file = Path(folder) / "config.json"
+            if cfg_file.exists():
+                raw_cfg = json.loads(cfg_file.read_text(encoding="utf-8"))
+                if isinstance(raw_cfg, dict):
+                    raw_ak = raw_cfg.get("api_keys")
+                    if isinstance(raw_ak, str):
+                        pre_keys.append(raw_ak)
+                    elif isinstance(raw_ak, list):
+                        for item in raw_ak:
+                            if isinstance(item, str):
+                                pre_keys.append(item)
+            if pre_keys:
+                register_keys_for_redaction(pre_keys)
+        except Exception:
+            pass
         if early_stderr is not None:
             captured = early_stderr.getvalue().strip()
             if captured:
@@ -530,12 +548,15 @@ def run(argv=None) -> None:
                     except Exception:
                         pass
             else:
+                sched.set_paused(True)
                 if isinstance(ctrl.provider, _FP):
                     ctrl.provider.set_keys([])
                     ctrl.provider.key_source = "none"
+                ctrl.server_down = False
+                ctrl._using_yahoo_fallback = False
+                ctrl._notified_invalid_keys.clear()
                 ctrl.polling_enabled = False
                 ctrl.feed_kind = "nokey"
-                sched.set_paused(True)
                 ws = res["ws"]
                 if ws is not None:
                     try:
@@ -636,15 +657,8 @@ def run(argv=None) -> None:
                 if not q.empty():
                     ctrl.drain(q)
                     if rt.session_override is None:
-                        st = ctrl.provider_status
-                        now_utc = utcnow()
-                        if (st and ctrl.provider_status_at
-                                and timedelta(0) <= (now_utc - ctrl.provider_status_at) < timedelta(minutes=30)
-                                and ctrl.provider_status_at.astimezone(ET).date() == now_utc.astimezone(ET).date()
-                                and st.get("holiday")):
-                            sched.provider_session = Session.CLOSED
-                        else:
-                            sched.provider_session = None
+                        sched.provider_status = ctrl.provider_status
+                        sched.provider_status_at = ctrl.provider_status_at
                     view.refresh(force=False)
             except Exception:
                 log.exception("drain failure")
