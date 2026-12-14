@@ -171,8 +171,12 @@ class MarketCalendar:
         w = self.regular_window(d)
         return None if w is None else (w[0].astimezone(IST), w[1].astimezone(IST))
 
+    @staticmethod
+    def _to_et(when: datetime) -> datetime:
+        return (when.replace(tzinfo=timezone.utc) if when.tzinfo is None else when).astimezone(ET)
+
     def session_at(self, when: datetime) -> Session:
-        et = when.astimezone(ET)
+        et = self._to_et(when)
         d, t = et.date(), et.time()
         if not self.is_trading_day(d):
             return Session.CLOSED
@@ -188,7 +192,7 @@ class MarketCalendar:
 
     def next_regular_open(self, when: datetime) -> Optional[datetime]:
         """The first regular open strictly after `when` (aware ET), or None."""
-        et = when.astimezone(ET)
+        et = self._to_et(when)
         for i in range(_SEARCH_DAYS):
             w = self.regular_window(et.date() + timedelta(days=i))
             if w and w[0] > et:
@@ -199,7 +203,7 @@ class MarketCalendar:
         """The first active session open strictly after `when` (aware ET), or None."""
         if not extended_hours:
             return self.next_regular_open(when)
-        et = when.astimezone(ET)
+        et = self._to_et(when)
         for i in range(_SEARCH_DAYS):
             d = et.date() + timedelta(days=i)
             if self.is_trading_day(d):
@@ -210,7 +214,7 @@ class MarketCalendar:
 
     def next_close(self, when: datetime) -> Optional[datetime]:
         """The first regular close strictly after `when` (aware ET), or None."""
-        et = when.astimezone(ET)
+        et = self._to_et(when)
         for i in range(_SEARCH_DAYS):
             w = self.regular_window(et.date() + timedelta(days=i))
             if w and w[1] > et:
@@ -219,7 +223,7 @@ class MarketCalendar:
 
     def last_close_before(self, when: datetime) -> Optional[datetime]:
         """The most recent regular close at or before `when` (aware ET), or None."""
-        et = when.astimezone(ET)
+        et = self._to_et(when)
         for i in range(_SEARCH_DAYS):
             w = self.regular_window(et.date() - timedelta(days=i))
             if w and w[1] <= et:

@@ -58,7 +58,23 @@ def resolve_data_dir(args, environ=os.environ) -> Path:
 def relaunch_self(argv=None, executable: Optional[str] = None) -> subprocess.Popen:
     """Spawn a detached replacement process using sys.executable and CLI args."""
     exe = executable or sys.executable
-    args = list(sys.argv[1:] if argv is None else argv)
+    raw_args = list(sys.argv[1:] if argv is None else argv)
+    args: list[str] = []
+    i = 0
+    while i < len(raw_args):
+        tok = raw_args[i]
+        if tok == "--data-dir" and i + 1 < len(raw_args):
+            args.append(tok)
+            args.append(str(Path(raw_args[i + 1]).resolve()))
+            i += 2
+            continue
+        if isinstance(tok, str) and tok.startswith("--data-dir="):
+            raw_val = tok.split("=", 1)[1]
+            args.append(f"--data-dir={Path(raw_val).resolve()}")
+            i += 1
+            continue
+        args.append(tok)
+        i += 1
     script = str(Path(__file__).resolve())
     flags = 0
     if sys.platform == "win32":
@@ -469,14 +485,10 @@ def run(argv=None) -> None:
             from providers.finnhub_ws import FinnhubWebSocketStream
 
             def _ws_keys():
-                all_keys = list(getattr(ctrl.provider, "_keys", []) or [])
-                pool_fn = getattr(ctrl.provider, "pool_status", None)
-                if callable(pool_fn):
-                    bad = {k["num"] for k in pool_fn() if k.get("state") == "rejected"}
-                    healthy = [key for idx, key in enumerate(all_keys, start=1) if idx not in bad]
-                    if healthy:
-                        return healthy
-                return all_keys
+                snap_fn = getattr(ctrl.provider, "get_healthy_keys_snapshot", None)
+                if callable(snap_fn):
+                    return list(snap_fn())
+                return [(idx, key) for idx, key in enumerate(getattr(ctrl.provider, "_keys", []) or [], start=1)]
 
             def _is_rh_active():
                 return bool(ctrl.session(utcnow()) == Session.REGULAR)
@@ -489,6 +501,7 @@ def run(argv=None) -> None:
                 q,
                 enabled=ctrl.get_ws_streaming_enabled(),
                 on_disconnect=sched.request_now,
+                on_key_rejected=getattr(ctrl.provider, "mark_key_rejected_by_value", None),
             )
             res["ws"] = ws_stream
             ctrl.ws_stream = ws_stream
@@ -559,15 +572,17 @@ def run(argv=None) -> None:
                 ctrl.feed_kind = "nokey"
                 ws = res["ws"]
                 if ws is not None:
-                    try:
-                        ws.close()
-                    except Exception:
-                        pass
                     res["ws"] = None
                     ctrl.ws_stream = None
                     sched.ws_live_fn = None
                     ctrl.on_ws_setting_changed = None
                     ctrl.on_symbols_changed = None
+                    def _stop_ws_async(target=ws):
+                        try:
+                            target.close()
+                        except Exception:
+                            pass
+                    threading.Thread(target=_stop_ws_async, name="ws-stop", daemon=True).start()
             v = holder.get("view")
             if v is not None:
                 v.refresh(force=False)
@@ -589,7 +604,9 @@ def run(argv=None) -> None:
         holder["view"] = view
         res["view"] = view
         w, h = view.render()
-        layer.attach(w, h, hook=cfg.hotkeys_enabled)
+        bw = 0 if view.transparent else 1
+        layer.on_session_end = ctrl.mark_shutdown
+        layer.attach(w + 2 * bw, h + 2 * bw, hook=cfg.hotkeys_enabled)
         if cfg.hotkeys_enabled:
             failed = layer.register_hotkeys({
                 HK_EDIT: (dl.MOD_ALT | dl.MOD_SHIFT, "W"),
@@ -652,8 +669,21 @@ def run(argv=None) -> None:
                 log.exception("pump failure")
             rearm(PUMP_MS, pump)
 
+        def _handle_wake():
+            layer.wake_pending = False
+            ctrl.on_wake(utcnow())
+            on_wake_fn = getattr(sched, "on_wake", None)
+            if callable(on_wake_fn):
+                on_wake_fn()
+            if res["ws"] is not None:
+                res["ws"].on_wake()
+
         def drain():                                # everything from the poller thread
             try:
+                now_m = time.monotonic()
+                if layer.wake_pending or now_m - last_beat[0] > WAKE_GAP_S:
+                    last_beat[0] = now_m
+                    _handle_wake()
                 if not q.empty():
                     ctrl.drain(q)
                     if rt.session_override is None:
@@ -668,10 +698,7 @@ def run(argv=None) -> None:
             try:
                 now = time.monotonic()
                 if layer.wake_pending or now - last_beat[0] > WAKE_GAP_S:
-                    layer.wake_pending = False
-                    ctrl.on_wake(utcnow())
-                    if res["ws"] is not None:
-                        res["ws"].on_wake()
+                    _handle_wake()
                 last_beat[0] = now
                 ctrl.housekeeping(utcnow())
                 forward_pool_notices(ctrl.provider, ctrl.warnings)

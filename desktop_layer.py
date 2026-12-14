@@ -63,7 +63,6 @@ SystemParametersInfoW = _proto(user32.SystemParametersInfoW, wintypes.BOOL,
                                wintypes.UINT, wintypes.UINT, ctypes.c_void_p, wintypes.UINT)
 SetLayeredWindowAttributes = _proto(user32.SetLayeredWindowAttributes, wintypes.BOOL,
                                     HWND, wintypes.DWORD, wintypes.BYTE, wintypes.DWORD)
-GetWindowRect = _proto(user32.GetWindowRect, wintypes.BOOL, HWND, ctypes.POINTER(wintypes.RECT))
 GetCursorPos = _proto(user32.GetCursorPos, wintypes.BOOL, ctypes.POINTER(wintypes.POINT))
 # Multi-monitor APIs. HMONITOR is a pointer-sized handle: declare it as c_void_p so it is never
 # truncated to 32 bits on 64-bit Python (the ctypes default return type is c_int).
@@ -119,17 +118,17 @@ LWA_ALPHA = 0x2
 GW_HWNDPREV = 3
 SW_SHOWNOACTIVATE = 4
 
-WM_CLOSE, WM_MOUSEACTIVATE, WM_WINDOWPOSCHANGING = 0x0010, 0x0021, 0x0046
+WM_CLOSE, WM_ENDSESSION, WM_MOUSEACTIVATE, WM_WINDOWPOSCHANGING = 0x0010, 0x0016, 0x0021, 0x0046
 WM_SETTINGCHANGE, WM_DISPLAYCHANGE, WM_NCHITTEST = 0x001A, 0x007E, 0x0084
 WM_SYSCOMMAND, WM_QUIT = 0x0112, 0x0012
 PM_NOREMOVE = 0x0000
 WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP = 0x100, 0x101, 0x104, 0x105
-MA_NOACTIVATE, HTCLIENT, HTTRANSPARENT = 3, 1, -1
+MA_NOACTIVATE, HTCLIENT = 3, 1
 SC_SIZE, SC_MOVE, SC_MINIMIZE, SC_MAXIMIZE = 0xF000, 0xF010, 0xF020, 0xF030
 SC_CLOSE, SC_RESTORE = 0xF060, 0xF120
 BLOCKED_SYSCOMMANDS = {SC_SIZE, SC_MOVE, SC_MINIMIZE, SC_MAXIMIZE, SC_CLOSE, SC_RESTORE}
 SPI_SETWORKAREA, SPI_GETWORKAREA = 0x002F, 0x0030
-MONITOR_DEFAULTTONULL, MONITOR_DEFAULTTOPRIMARY, MONITOR_DEFAULTTONEAREST = 0, 1, 2
+MONITOR_DEFAULTTOPRIMARY, MONITOR_DEFAULTTONEAREST = 1, 2
 MONITORINFOF_PRIMARY = 0x1
 SM_CXSCREEN, SM_CYSCREEN = 0, 1
 
@@ -203,14 +202,40 @@ class HotkeyListener(threading.Thread):
 
     def __init__(self):
         super().__init__(daemon=True)
-        self.peek_key_down = False
-        self.quit_requested = False
+        self._state_lock = threading.Lock()
+        self._peek_key_down = False
+        self._quit_requested = False
         self._swallowing = False
         self._peek_vk = ord(PEEK_KEY.upper())
         self._quit_vk = ord(QUIT_KEY.upper()) if QUIT_KEY else None
         self._proc = HOOKPROC(self._hook)   # keep a reference so it isn't GC'd
         self._thread_id = None
         self._ready = threading.Event()     # set once _thread_id is valid
+
+    @property
+    def peek_key_down(self) -> bool:
+        with self._state_lock:
+            return self._peek_key_down
+
+    @peek_key_down.setter
+    def peek_key_down(self, value: bool) -> None:
+        with self._state_lock:
+            self._peek_key_down = bool(value)
+
+    @property
+    def quit_requested(self) -> bool:
+        with self._state_lock:
+            return self._quit_requested
+
+    @quit_requested.setter
+    def quit_requested(self, value: bool) -> None:
+        with self._state_lock:
+            self._quit_requested = bool(value)
+
+    def clear_peek(self) -> None:
+        with self._state_lock:
+            self._swallowing = False
+            self._peek_key_down = False
 
     def run(self):
         self._thread_id = GetCurrentThreadId()
@@ -232,8 +257,8 @@ class HotkeyListener(threading.Thread):
     def stop(self):
         if self.is_alive():
             self._ready.wait(1.0)           # stop() right after start() must not be lost
-        if self._thread_id:
-            PostThreadMessageW(self._thread_id, WM_QUIT, 0, 0)
+            if self._thread_id:
+                PostThreadMessageW(self._thread_id, WM_QUIT, 0, 0)
         if self.is_alive() and threading.current_thread() is not self:
             self.join(timeout=0.5)
 
@@ -252,24 +277,33 @@ class HotkeyListener(threading.Thread):
                     down = w_param in (WM_KEYDOWN, WM_SYSKEYDOWN)
                     alt, ctrl = key_down(VK_MENU), key_down(VK_CONTROL)
                     shift = key_down(VK_SHIFT)
-                    if not alt and (self._swallowing or self.peek_key_down):
-                        self._swallowing = False
-                        self.peek_key_down = False
+                    if not alt:
+                        with self._state_lock:
+                            if self._swallowing or self._peek_key_down:
+                                self._swallowing = False
+                                self._peek_key_down = False
                     if kb.vkCode == self._peek_vk:
                         if peek_starts(kb.vkCode, down, alt, ctrl, shift):
-                            if not self._swallowing:
+                            with self._state_lock:
+                                need_mask = not self._swallowing
+                                self._swallowing = True
+                                self._peek_key_down = True
+                            if need_mask:
                                 self._mask_alt()
-                            self._swallowing = True
-                            self.peek_key_down = True
                             return 1                       # swallow
                         if not down:
-                            self.peek_key_down = False
-                            if self._swallowing:
-                                self._swallowing = False
+                            swallowed = False
+                            with self._state_lock:
+                                self._peek_key_down = False
+                                if self._swallowing:
+                                    self._swallowing = False
+                                    swallowed = True
+                            if swallowed:
                                 return 1                   # swallow matching key-up
                     elif (self._quit_vk and kb.vkCode == self._quit_vk and down
                           and alt and ctrl and shift):
-                        self.quit_requested = True
+                        with self._state_lock:
+                            self._quit_requested = True
                         self._mask_alt()
                         return 1
         except Exception:
@@ -365,9 +399,13 @@ def set_dpi_aware():
 def single_instance(name: str = "Local\\StockAlertWidget_SingleInstance"):
     """Returns a handle to keep alive, or None when another copy is already running."""
     handle = CreateMutexW(None, False, name)
-    if ctypes.get_last_error() == ERROR_ALREADY_EXISTS:
+    err = ctypes.get_last_error()
+    if err == ERROR_ALREADY_EXISTS or (not handle and err == 5):
         if handle:
             CloseHandle(handle)
+        return None
+    if not handle:
+        log.warning("CreateMutexW failed unexpectedly (err=%s)", err)
         return None
     return handle
 
@@ -514,6 +552,7 @@ class DesktopLayer:
         self.reposition_pending = False
         self.dpi_changed_pending = False
         self.on_dpi_change = None     # optional callback() invoked after WM_DPICHANGED
+        self.on_session_end = None    # optional callback() invoked on WM_ENDSESSION
         self.wake_pending = False     # lock/unlock, resume, remote-desktop reconnect
         self.pending_hotkeys = []
         self.hwnd = None
@@ -531,16 +570,22 @@ class DesktopLayer:
             return 0.92
 
     def apply_look(self, look: dict) -> None:
-        """Apply updated look/opacity live onto the desktop window."""
+        """Apply updated look/opacity/click_through live onto the desktop window."""
+        prev_ct = self.click_through
         if isinstance(look, dict):
             self.look.update(look)
+            if "click_through" in look:
+                self.click_through = bool(look["click_through"])
         alpha = self._opacity()
         try:
             self.root.attributes("-alpha", alpha)
         except Exception:
             pass
-        if (self.hwnd and not self.interactive and self.click_through
-                and alpha >= 1.0 and self.look.get("background_mode") != "transparent"):
+        need_styles = (self.click_through != prev_ct) or (
+            not self.interactive and self.click_through
+            and alpha >= 1.0 and self.look.get("background_mode") != "transparent"
+        )
+        if self.hwnd and need_styles:
             try:
                 self._apply_window_styles()
             except Exception:
@@ -803,6 +848,15 @@ class DesktopLayer:
                 return 0                             # no move/size/min/max/close
             elif msg == WM_CLOSE:
                 return 0                             # ignore close requests
+            elif msg == WM_ENDSESSION:
+                if wparam:
+                    self.hotkeys.quit_requested = True
+                    if callable(self.on_session_end):
+                        try:
+                            self.on_session_end()
+                        except Exception:
+                            pass
+                return 0
             elif msg == WM_NCHITTEST:
                 return HTCLIENT                      # no draggable/resizable edges
             elif msg == WM_HOTKEY:
@@ -821,6 +875,8 @@ class DesktopLayer:
                 self.reposition_pending = True
         except Exception:
             pass
+        if not self._old_wndproc:
+            return 0
         return CallWindowProcW(self._old_wndproc, hwnd, msg, wparam, lparam)
 
     def _on_windowpos_changing(self, lparam):
@@ -1067,8 +1123,7 @@ class DesktopLayer:
     def poll(self):
         """Call every KEY_POLL_MS from the Tk loop."""
         if self.interactive or not key_down(VK_MENU):
-            self.hotkeys.peek_key_down = False
-            self.hotkeys._swallowing = False
+            self.hotkeys.clear_peek()
         if not self.interactive:
             want_peek = (self.hotkeys.peek_key_down and key_down(VK_MENU)
                          and not key_down(VK_CONTROL) and not key_down(VK_SHIFT))

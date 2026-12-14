@@ -190,7 +190,8 @@ class Store:
 
     # ---- alert log (no shares, prices paid, fees or P/L) -------------------------------------
     def log_alert(self, ev: AlertEvent) -> None:
-        rec = {"time": ev.time.astimezone(timezone.utc).isoformat(timespec="seconds"),
+        ev_t = ev.time.replace(tzinfo=timezone.utc) if ev.time.tzinfo is None else ev.time.astimezone(timezone.utc)
+        rec = {"time": ev_t.isoformat(timespec="seconds"),
                "symbol": ev.symbol, "alert_id": ev.alert_id, "label": ev.label,
                "priority": ev.priority, "price": str(ev.price),
                "condition": ev.condition or ev.kind, "source": ev.source}

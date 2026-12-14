@@ -6,7 +6,7 @@ import math
 import os
 import re
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timezone
 from decimal import Decimal
 from pathlib import Path
 from typing import Optional
@@ -16,7 +16,6 @@ from models import PRIORITIES
 
 IST = ZoneInfo("Asia/Kolkata")
 MAX_CALLS_PER_MIN = 48          # 80% of the 60/min free-tier limit, PER API KEY
-SLOT_POLL_S = 15                # 15-second slot cadence during regular market hours with 4-key rotation
 ADAPTIVE_MIN_POLL_S = 3         # fastest Regular Hours (RH) adaptive REST cadence
 EXTENDED_MIN_POLL_S = 12        # matches YAHOO_EXT_TTL_S=12s in PH/AH so extended quotes never churn quota
 STATUS_RESERVE_CALLS_PER_MIN = 2  # reserve budget for 60s /stock/market-status & ad-hoc ticker checks
@@ -364,6 +363,8 @@ def in_quiet_hours(cfg: Config, now_utc: datetime) -> bool:
     if cfg.quiet_hours_ist is None:
         return False
     s, e = cfg.quiet_hours_ist
+    if now_utc.tzinfo is None:
+        now_utc = now_utc.replace(tzinfo=timezone.utc)
     t = now_utc.astimezone(IST).time()
     return (s <= t < e) if s <= e else (t >= s or t < e)
 

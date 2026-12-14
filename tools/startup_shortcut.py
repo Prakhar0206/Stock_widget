@@ -1,4 +1,4 @@
-"""Create or remove a Startup-folder shortcut that starts the widget at login (no console window).
+"""Create or remove a Startup-folder or Ctrl+Alt+S Start Menu shortcut (no console window).
     python tools\\startup_shortcut.py create     (alias: --install)
     python tools\\startup_shortcut.py remove     (alias: --remove)
     python tools\\startup_shortcut.py status     (alias: --status)
@@ -45,7 +45,8 @@ def _create_lnk(lnk: Path, *, hotkey: str = "") -> Path:
         raise FileNotFoundError(f"pythonw.exe not found next to {sys.executable}")
     lnk.parent.mkdir(parents=True, exist_ok=True)
     # paths go through the environment, not into the PowerShell text, so apostrophes in a path are safe
-    ps = ("$s=(New-Object -ComObject WScript.Shell).CreateShortcut($env:SAW_LNK);"
+    ps = ("$ErrorActionPreference='Stop';"
+          "$s=(New-Object -ComObject WScript.Shell).CreateShortcut($env:SAW_LNK);"
           "$s.TargetPath=$env:SAW_TARGET;$s.Arguments=$env:SAW_ARGS;$s.WorkingDirectory=$env:SAW_DIR;"
           "if($env:SAW_HOTKEY){$s.Hotkey=$env:SAW_HOTKEY};"
           "$s.Description='Stock Alert Widget';$s.Save()")
@@ -62,13 +63,24 @@ def _create_lnk(lnk: Path, *, hotkey: str = "") -> Path:
         "env": env,
         "timeout": 30,
         "capture_output": True,
+        "text": True,
     }
     if sys.platform == "win32":
         run_kw["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
-    subprocess.run(
-        ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps],
-        **run_kw,
-    )
+    try:
+        subprocess.run(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps],
+            **run_kw,
+        )
+    except subprocess.CalledProcessError as exc:
+        raw_err = (exc.stderr or exc.stdout or "").strip()
+        first_line = next((ln.strip() for ln in raw_err.splitlines() if ln.strip()), "")
+        detail = first_line[:160] if first_line else f"exit code {exc.returncode}"
+        raise RuntimeError(f"Could not create shortcut: {detail}") from None
+    except subprocess.TimeoutExpired:
+        raise RuntimeError("Could not create shortcut: timed out waiting for PowerShell") from None
+    except OSError as exc:
+        raise RuntimeError(f"Could not create shortcut: {exc}") from None
     return lnk
 
 
@@ -100,7 +112,7 @@ def ensure_default_shortcuts(hotkey: str = LAUNCH_HOTKEY) -> dict[str, bool]:
 def create() -> Path:
     try:
         return create_startup_shortcut()
-    except FileNotFoundError as exc:
+    except (FileNotFoundError, RuntimeError) as exc:
         sys.exit(str(exc))
 
 

@@ -7,6 +7,7 @@ import queue
 import random
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from typing import Callable, Optional
 
@@ -63,6 +64,7 @@ class Scheduler(threading.Thread):
         self._last_session: Optional[Session] = None
         self._completed_polls: int = 0
         self.current_poll_seconds: int = int(cfg.poll_seconds)
+        self._call_pool: Optional[ThreadPoolExecutor] = None
 
     def _ws_reconcile_active(self, session: Session) -> bool:
         if self._completed_polls < 1 or session != Session.REGULAR or not callable(self.ws_live_fn):
@@ -103,6 +105,11 @@ class Scheduler(threading.Thread):
         """Wake, unlock, stock added: poll immediately."""
         self._wake.set()
 
+    def on_wake(self):
+        """Reset exponential outage backoff and wake poller immediately after OS resume."""
+        self.backoff.reset()
+        self._wake.set()
+
     def stop(self):
         self._stop_evt.set()
         self._wake.set()
@@ -110,6 +117,13 @@ class Scheduler(threading.Thread):
     def close(self):
         """Stop polling and release the provider's HTTP session. Idempotent; never raises."""
         self.stop()
+        pool = getattr(self, "_call_pool", None)
+        if pool is not None:
+            self._call_pool = None
+            try:
+                pool.shutdown(wait=False, cancel_futures=True)
+            except Exception:
+                pass
         closer = getattr(self.provider, "close", None)
         if callable(closer):
             try:
@@ -140,7 +154,14 @@ class Scheduler(threading.Thread):
                 self.out.put(("call", callback, fn(), None))
             except Exception as exc:
                 self.out.put(("call", callback, None, exc))
-        threading.Thread(target=work, daemon=True, name="call").start()
+        if self._stop_evt.is_set():
+            return
+        if self._call_pool is None:
+            self._call_pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="call")
+        try:
+            self._call_pool.submit(work)
+        except RuntimeError:
+            threading.Thread(target=work, daemon=True, name="call").start()
 
     def _emit_invalid_keys(self, now: datetime) -> None:
         pop_fn = getattr(self.provider, "pop_invalid_key_events", None)
@@ -179,7 +200,8 @@ class Scheduler(threading.Thread):
                     t_open = nxt_open(cur_now) if callable(nxt_open) else None
                 if t_open is not None:
                     sec_to_open = (t_open - cur_now).total_seconds()
-            return next_delay(active, self.epoch_fn(), self.cfg.poll_seconds, self.jitter_fn(),
+            poll_s = WS_REST_RECONCILE_S if (not adaptive and self._ws_reconcile_active(session)) else self.cfg.poll_seconds
+            return next_delay(active, self.epoch_fn(), poll_s, self.jitter_fn(),
                               seconds_to_open=sec_to_open)
 
         symbols = list(self.get_symbols())
@@ -216,8 +238,11 @@ class Scheduler(threading.Thread):
             return d
 
         def _next_delay_after_attempt() -> float:
-            if adaptive and active:
-                return _adaptive_wait()
+            if (adaptive and active) or (not adaptive and self._ws_reconcile_active(session)):
+                if adaptive and active:
+                    return _adaptive_wait()
+                self.current_poll_seconds = WS_REST_RECONCILE_S
+                return _calc_nominal()
             return _widened_delay()
 
         try:

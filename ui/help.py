@@ -102,12 +102,26 @@ class HelpDialog(tk.Toplevel):
 
         self._tab_body = tk.Frame(self, bg=BG)
         self._tab_body.pack(fill="both", expand=True, padx=14, pady=(0, 6))
+        self._tab_canvas = tk.Canvas(self._tab_body, bg=BG, highlightthickness=0, bd=0)
+        self._tab_sb = tk.Scrollbar(self._tab_body, orient="vertical", command=self._tab_canvas.yview)
+        self._tab_canvas.configure(yscrollcommand=self._tab_sb.set)
+        self._tab_canvas.pack(side="left", fill="both", expand=True)
+        self._tab_inner = tk.Frame(self._tab_canvas, bg=BG)
+        self._tab_win_id = self._tab_canvas.create_window((0, 0), window=self._tab_inner, anchor="nw")
+        self._tab_canvas.bind("<Configure>", self._on_canvas_configure)
+        self.bind("<MouseWheel>", self._on_mousewheel)
         for key, _title in _TAB_ORDER:
-            self._tab_frames[key] = tk.Frame(self._tab_body, bg=BG)
+            self._tab_frames[key] = tk.Frame(self._tab_inner, bg=BG)
 
         self._build_basics_tab()
         self._build_controls_tab()
         self._build_sessions_tab()
+
+        self._tab_inner.update_idletasks()
+        base_w = max((f.winfo_reqwidth() for f in self._tab_frames.values()), default=600)
+        self._tab_base_w = max(560, base_w)
+        self._tab_canvas.config(width=self._tab_base_w)
+        self._tab_canvas.itemconfigure(self._tab_win_id, width=self._tab_base_w)
 
         # ---- Footer ----
         foot = tk.Frame(self, bg=BG)
@@ -424,6 +438,54 @@ class HelpDialog(tk.Toplevel):
         )
 
     # ---- Tab Switching, Positioning & Actions ----------------------------------------------
+    def _on_canvas_configure(self, e) -> None:
+        if hasattr(self, "_tab_canvas") and hasattr(self, "_tab_win_id"):
+            cw = max(1, int(e.width))
+            self._tab_canvas.itemconfigure(self._tab_win_id, width=cw)
+
+    def _on_mousewheel(self, e) -> None:
+        if not getattr(e, "delta", 0) or not hasattr(self, "_tab_canvas"):
+            return
+        try:
+            if not self._tab_sb.winfo_manager():
+                return
+            steps = int(-e.delta / 120) or (-1 if e.delta > 0 else 1)
+            self._tab_canvas.yview_scroll(steps, "units")
+        except tk.TclError:
+            pass
+
+    def _sync_scroll_viewport(self) -> None:
+        if not hasattr(self, "_tab_canvas") or not self._tab_canvas.winfo_exists():
+            return
+        try:
+            self._tab_inner.update_idletasks()
+            active = self._tab_frames.get(self._active_tab)
+            req_w = max(getattr(self, "_tab_base_w", 580), self._tab_inner.winfo_reqwidth())
+            req_h = max(1, (active.winfo_reqheight() if active is not None else self._tab_inner.winfo_reqheight()))
+            l, t, r, b = 0, 0, self.winfo_screenwidth(), self.winfo_screenheight()
+            if work_area_for_point is not None:
+                try:
+                    x = int(self.winfo_x())
+                    y = int(self.winfo_y())
+                    wl, wt, wr, wb = work_area_for_point(x + req_w // 2, y + 200)
+                    if wr > wl and wb > wt:
+                        l, t, r, b = wl, wt, wr, wb
+                except Exception:
+                    pass
+            max_body_h = max(200, (b - t) - 180)
+            vis_h = min(req_h, max_body_h)
+            self._tab_canvas.config(width=req_w, height=vis_h, scrollregion=(0, 0, req_w, req_h))
+            self._tab_canvas.itemconfigure(self._tab_win_id, width=req_w)
+            if req_h > vis_h:
+                if not self._tab_sb.winfo_manager():
+                    self._tab_sb.pack(side="right", fill="y")
+            else:
+                if self._tab_sb.winfo_manager():
+                    self._tab_sb.pack_forget()
+                self._tab_canvas.yview_moveto(0)
+        except tk.TclError:
+            pass
+
     def _clamp_to_work_area(self) -> None:
         if not self.winfo_exists():
             return
@@ -431,18 +493,23 @@ class HelpDialog(tk.Toplevel):
             w, h = self.winfo_reqwidth(), self.winfo_reqheight()
             x, y = int(self.winfo_x()), int(self.winfo_y())
             sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
+            rx, ry = int(self.winfo_rootx()), int(self.winfo_rooty())
+            border_w = (rx - x) if rx > x else (8 if os.name == "nt" else 4)
+            title_h = (ry - y) if ry > y else (32 if os.name == "nt" else 28)
         except Exception:
             return
+        tot_w = w + 2 * border_w
+        tot_h = h + title_h + border_w
         l, t, r, b = 0, 0, sw, sh
         if work_area_for_point is not None:
             try:
-                wl, wt, wr, wb = work_area_for_point(x + w // 2, y + h // 2)
+                wl, wt, wr, wb = work_area_for_point(x + tot_w // 2, y + tot_h // 2)
                 if wr > wl and wb > wt:
                     l, t, r, b = wl, wt, wr, wb
             except Exception:
                 pass
-        cx = max(l, min(x, r - w))
-        cy = max(t, min(y, b - h))
+        cx = max(l, min(x, r - tot_w))
+        cy = max(t, min(y, b - tot_h))
         if (cx, cy) != (x, y):
             try:
                 self.geometry(f"+{cx}+{cy}")
@@ -462,6 +529,7 @@ class HelpDialog(tk.Toplevel):
                 frame.pack_forget()
                 btn.config(bg=BG2, fg=MUTED)
                 bar.config(bg=BG2)
+        self._sync_scroll_viewport()
         if getattr(self, "_ready", False):
             self.update_idletasks()
             self._clamp_to_work_area()

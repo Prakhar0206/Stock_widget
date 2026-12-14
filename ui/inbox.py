@@ -83,6 +83,7 @@ class AlertInboxDialog(tk.Toplevel):
         self._on_change = on_change
         self._on_open_chart = on_open_chart or getattr(ctrl, "open_chart", None)
         self.cards: list[dict] = []
+        self._price_refresh_job: Optional[str] = None
 
         self.title("Alerts Inbox — Unacknowledged")
         self.configure(bg=BG)
@@ -178,10 +179,28 @@ class AlertInboxDialog(tk.Toplevel):
             pass
 
     def _close(self) -> None:
+        if getattr(self, "_price_refresh_job", None) is not None:
+            try:
+                self.after_cancel(self._price_refresh_job)
+            except tk.TclError:
+                pass
+            self._price_refresh_job = None
         try:
             self.destroy()
         except tk.TclError:
             pass
+
+    def schedule_refresh_prices(self) -> None:
+        if getattr(self, "_price_refresh_job", None) is not None or not self.winfo_exists():
+            return
+        try:
+            self._price_refresh_job = self.after(0, self._run_scheduled_refresh_prices)
+        except tk.TclError:
+            self._price_refresh_job = None
+
+    def _run_scheduled_refresh_prices(self) -> None:
+        self._price_refresh_job = None
+        self.refresh_prices()
 
     def _notify_parent(self) -> None:
         if callable(self._on_change):

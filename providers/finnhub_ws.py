@@ -98,7 +98,7 @@ class FinnhubWebSocketStream:
 
     def __init__(
         self,
-        get_keys: Callable[[], list[str]],
+        get_keys: Callable[[], list],
         get_symbols: Callable[[], list[str]],
         get_seed: Callable[[str], Optional[PriceTick]],
         is_rh_active: Callable[[], bool],
@@ -109,6 +109,7 @@ class FinnhubWebSocketStream:
         now_fn: Callable[[], datetime] = utcnow,
         clock_fn: Callable[[], float] = time.monotonic,
         on_disconnect: Optional[Callable[[], None]] = None,
+        on_key_rejected: Optional[Callable[[str, int], None]] = None,
         ws_factory: Optional[Callable] = None,
     ):
         self._get_keys = get_keys
@@ -121,6 +122,7 @@ class FinnhubWebSocketStream:
         self._now = now_fn
         self._clock = clock_fn
         self._on_disconnect = on_disconnect
+        self._on_key_rejected = on_key_rejected
         self._ws_factory = ws_factory
 
         self._lock = threading.RLock()
@@ -128,14 +130,15 @@ class FinnhubWebSocketStream:
         self._stop_evt = threading.Event()
         self._wake_evt = threading.Event()
         self._connected = False
+        self._intentional_close = False
         self._ws = None
         self._subscribed: set[str] = set()
         self._pending: dict[str, dict] = {}
+        self._pending_ts: dict[str, datetime] = {}
         self._last_prices: dict[str, Decimal] = {}
         self._key_idx = 0
         self._active_key_num: Optional[int] = None
         self._backoff_step = 0
-        self._last_activity_mono: float = 0.0
         self._recv_thread: Optional[threading.Thread] = None
         self._flush_thread: Optional[threading.Thread] = None
 
@@ -195,6 +198,7 @@ class FinnhubWebSocketStream:
                 self._connected = False
                 self._subscribed.clear()
                 self._pending.clear()
+                self._pending_ts.clear()
                 self._last_prices.clear()
             else:
                 self._backoff_step = 0
@@ -266,7 +270,9 @@ class FinnhubWebSocketStream:
     def on_wake(self) -> None:
         with self._lock:
             self._backoff_step = 0
+            self._intentional_close = True
             self._pending.clear()
+            self._pending_ts.clear()
             self._last_prices.clear()
             ws_to_close = self._ws
         if ws_to_close is not None:
@@ -278,7 +284,9 @@ class FinnhubWebSocketStream:
         with self._lock:
             self._backoff_step = 0
             self._key_idx = 0
+            self._intentional_close = True
             self._pending.clear()
+            self._pending_ts.clear()
             self._last_prices.clear()
             ws_to_close = self._ws
         if ws_to_close is not None:
@@ -359,6 +367,7 @@ class FinnhubWebSocketStream:
             ptime = _parse_ts_ms(item.get("t")) or now_dt
             with self._lock:
                 rec = self._pending.get(sym)
+                prev_pt = self._pending_ts.get(sym)
                 if rec is None:
                     self._pending[sym] = {
                         "price": price,
@@ -366,15 +375,18 @@ class FinnhubWebSocketStream:
                         "max_price": price,
                         "provider_time": ptime,
                     }
+                    self._pending_ts[sym] = ptime
+                    self._last_prices[sym] = price
                 else:
-                    rec["price"] = price
                     if price < rec["min_price"]:
                         rec["min_price"] = price
                     if price > rec["max_price"]:
                         rec["max_price"] = price
-                    rec["provider_time"] = ptime
-                self._last_prices[sym] = price
-                self._last_activity_mono = self._clock()
+                    if prev_pt is None or ptime >= prev_pt:
+                        rec["price"] = price
+                        rec["provider_time"] = ptime
+                        self._pending_ts[sym] = ptime
+                        self._last_prices[sym] = price
             accepted += 1
         return accepted
 
@@ -385,6 +397,7 @@ class FinnhubWebSocketStream:
                 return []
             snapshot = self._pending
             self._pending = {}
+            self._pending_ts.clear()
 
         now_dt = self._now()
         batch: list[PriceTick] = []
@@ -452,7 +465,14 @@ class FinnhubWebSocketStream:
 
     def _run_manager(self) -> None:
         while not self._stop_evt.is_set():
-            keys = [k for k in (self._get_keys() or []) if k]
+            self._wake_evt.clear()
+            raw_keys = self._get_keys() or []
+            key_pairs: list[tuple[int, str]] = []
+            for i, item in enumerate(raw_keys, start=1):
+                if isinstance(item, (tuple, list)) and len(item) == 2 and item[1]:
+                    key_pairs.append((int(item[0]), str(item[1])))
+                elif isinstance(item, str) and item:
+                    key_pairs.append((i, item))
             desired = self._desired_symbols()
             try:
                 rh_active = bool(self._is_rh_active())
@@ -460,15 +480,14 @@ class FinnhubWebSocketStream:
                 rh_active = False
             lib_ok = self._ws_factory is not None or ws_library_available()
 
-            if not (self._enabled and rh_active and keys and desired and lib_ok):
+            if not (self._enabled and rh_active and key_pairs and desired and lib_ok):
                 self._wake_evt.wait(timeout=2.0)
-                self._wake_evt.clear()
                 continue
 
             with self._lock:
-                idx = self._key_idx % len(keys)
-                key = keys[idx]
-                key_num = idx + 1
+                idx = self._key_idx % len(key_pairs)
+                key_num, key = key_pairs[idx]
+                self._intentional_close = False
 
             url = f"{WS_URL}?token={key}"
             conn_box = {"was_connected": False}
@@ -489,8 +508,17 @@ class FinnhubWebSocketStream:
 
             def _on_error(_ws, err):
                 code = getattr(err, "status_code", None)
+                if code == 1000:
+                    return
                 with self._lock:
-                    self._key_idx = (idx + 1) % max(1, len(keys))
+                    intentional = self._intentional_close
+                    if not intentional:
+                        self._key_idx = (idx + 1) % max(1, len(key_pairs))
+                if code in (401, 403) and callable(self._on_key_rejected):
+                    try:
+                        self._on_key_rejected(key, int(code))
+                    except Exception:
+                        pass
                 if code is not None:
                     log.warning("WebSocket error on key #%d (HTTP %s)", key_num, code)
                 else:
@@ -506,6 +534,7 @@ class FinnhubWebSocketStream:
                     self._active_key_num = None
                     self._subscribed.clear()
                     self._pending.clear()
+                    self._pending_ts.clear()
                     self._last_prices.clear()
                 if was_conn and not self._stop_evt.is_set() and callable(self._on_disconnect):
                     try:
@@ -550,10 +579,13 @@ class FinnhubWebSocketStream:
             if not (self._enabled and still_rh):
                 continue
             with self._lock:
+                if self._intentional_close:
+                    self._intentional_close = False
+                    self._backoff_step = 0
+                    continue
                 delay = WS_BACKOFFS_S[min(self._backoff_step, len(WS_BACKOFFS_S) - 1)]
                 self._backoff_step += 1
             self._wake_evt.wait(timeout=delay)
-            self._wake_evt.clear()
 
     def _run_flusher(self) -> None:
         while not self._stop_evt.wait(timeout=self._flush_interval_s):

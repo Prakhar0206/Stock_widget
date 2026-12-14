@@ -3,6 +3,7 @@ Alert creation/editing/toggling/deleting persist immediately via AppController (
 """
 from __future__ import annotations
 
+import os
 import uuid
 import tkinter as tk
 from datetime import datetime, timezone
@@ -72,6 +73,19 @@ _PRIO_CHOICES = {
     "CUSTOM": "CUSTOM...",
 }
 _PRIO_BY_TEXT = {v: k for k, v in _PRIO_CHOICES.items()}
+
+
+def prio_choices(escalation_seconds: int = 120) -> dict[str, str]:
+    try:
+        sec = max(10, int(escalation_seconds or 120))
+    except (TypeError, ValueError):
+        sec = 120
+    if sec == 120:
+        return dict(_PRIO_CHOICES)
+    esc_lbl = f"{sec // 60}m" if sec % 60 == 0 else f"{sec}s"
+    out = dict(_PRIO_CHOICES)
+    out["HIGH"] = f"HIGH (Popup + {esc_lbl} repeat alarm)"
+    return out
 _MODE_CHOICES = {"price": "Price ($)", "pct": "Percent (%)"}
 _MODE_BY_TEXT = {v: k for k, v in _MODE_CHOICES.items()}
 _DUR_LABELS = {0: "Once", 5: "5 seconds", 10: "10 seconds", 30: "30 seconds"}
@@ -120,12 +134,21 @@ def alert_summary(a: Alert, stock: StockConfig, prev_close: Optional[Decimal] = 
     return " · ".join(parts)
 
 
-def watchlist_full_message(count: int, cap: int) -> str:
+def watchlist_full_message(count: int, cap: int, num_keys: int = 1) -> str:
+    keys = max(1, int(num_keys or 1))
+    if keys <= 1:
+        return (
+            f"The watchlist already has {count} stocks (max_symbols = {cap}).\n\n"
+            "To add more: raise max_symbols in config.json and keep the polling budget at or below "
+            "48 calls per minute, where calls per minute = (stocks + 1) x 60 / poll_seconds "
+            "(30 stocks at 60 s is 31 calls; 30 stocks at 30 s is 62 and is refused). Then restart the app."
+        )
+    budget = 48 * keys
     return (
         f"The watchlist already has {count} stocks (max_symbols = {cap}).\n\n"
-        "To add more: raise max_symbols in config.json and keep the polling budget at or below "
-        "48 calls per minute, where calls per minute = (stocks + 1) x 60 / poll_seconds "
-        "(30 stocks at 60 s is 31 calls; 30 stocks at 30 s is 62 and is refused). Then restart the app."
+        f"To add more: raise max_symbols in config.json and keep the polling budget at or below "
+        f"{budget} calls per minute ({keys} keys × 48 calls/min), where calls per minute = (stocks + 1) x 60 / poll_seconds. "
+        "Then restart the app."
     )
 
 
@@ -133,6 +156,17 @@ def place_near_widget(win: tk.Toplevel, anchor: tk.Misc) -> None:
     """Position `win` centered near `anchor` and clamped inside `anchor`'s monitor work area."""
     win.update_idletasks()
     w, h = win.winfo_reqwidth(), win.winfo_reqheight()
+    border_w = title_h = 0
+    try:
+        if not bool(win.overrideredirect()):
+            rx, ry = int(win.winfo_rootx()), int(win.winfo_rooty())
+            wx, wy = int(win.winfo_x()), int(win.winfo_y())
+            border_w = (rx - wx) if rx > wx else (8 if os.name == "nt" else 4)
+            title_h = (ry - wy) if ry > wy else (32 if os.name == "nt" else 28)
+    except Exception:
+        border_w = title_h = 0
+    tot_w = w + 2 * border_w
+    tot_h = h + title_h + border_w
     try:
         sw, sh = win.winfo_screenwidth(), win.winfo_screenheight()
     except Exception:
@@ -156,13 +190,13 @@ def place_near_widget(win: tk.Toplevel, anchor: tk.Misc) -> None:
         except Exception:
             pass
     if anchor_ok and aw > 1 and ah > 1:
-        x = ax + (aw - w) // 2
-        y = ay + (ah - h) // 2
+        x = ax + (aw - tot_w) // 2
+        y = ay + (ah - tot_h) // 2
     else:
-        x = l + (r - l - w) // 2
-        y = t + (b - t - h) // 2
-    x = max(l, min(x, r - w))
-    y = max(t, min(y, b - h))
+        x = l + (r - l - tot_w) // 2
+        y = t + (b - t - tot_h) // 2
+    x = max(l, min(x, r - tot_w))
+    y = max(t, min(y, b - tot_h))
     win.geometry(f"+{x}+{y}")
 
 
@@ -279,7 +313,9 @@ class AlertDialog(tk.Toplevel):
         init_prio = a.priority if a else ctrl.cfg.default_priority
         if init_prio not in PRIORITIES:
             init_prio = "MEDIUM"
-        self.v_prio = tk.StringVar(value=_PRIO_CHOICES[init_prio])
+        self._prio_choices = prio_choices(getattr(getattr(ctrl, "cfg", None), "escalation_seconds", 120))
+        self._prio_by_text = {v: k for k, v in self._prio_choices.items()}
+        self.v_prio = tk.StringVar(value=self._prio_choices[init_prio])
         self._last_prio_choice: str = self.v_prio.get()
         self._msg_snapshot: Optional[str] = None
         self._notif_snapshot: Optional[dict] = None
@@ -381,7 +417,10 @@ class AlertDialog(tk.Toplevel):
         return "all"
 
     def _prio_key(self) -> str:
-        return _PRIO_BY_TEXT.get(self.v_prio.get(), "MEDIUM")
+        val = self.v_prio.get()
+        if hasattr(self, "_prio_by_text") and val in self._prio_by_text:
+            return self._prio_by_text[val]
+        return _PRIO_BY_TEXT.get(val, "MEDIUM")
 
     def _show_view(self, target: tk.Frame) -> None:
         for fr in (self.f_main, self.f_msg, self.f_notif):
@@ -519,7 +558,7 @@ class AlertDialog(tk.Toplevel):
         notif_box.grid(row=r, column=1, columnspan=3, sticky="ew", pady=2)
         prio_row = tk.Frame(notif_box, bg=BG)
         prio_row.pack(fill="x")
-        menu(prio_row, self.v_prio, list(_PRIO_CHOICES.values()), self._on_prio_changed, width=26).pack(side="left")
+        menu(prio_row, self.v_prio, list(self._prio_choices.values()), self._on_prio_changed, width=26).pack(side="left")
         b_notif = button(prio_row, "Custom ›", self._open_notif_subview, bg=BG2)
         b_notif.config(padx=8, pady=2)
         b_notif.pack(side="left", padx=(6, 0))
@@ -844,7 +883,7 @@ class AlertDialog(tk.Toplevel):
 
     def _apply_notif_subview(self) -> None:
         self._notif_snapshot = None
-        self.v_prio.set(_PRIO_CHOICES["CUSTOM"])
+        self.v_prio.set(self._prio_choices["CUSTOM"])
         self._last_prio_choice = self.v_prio.get()
         self._refresh_layout()
         self._show_view(self.f_main)
@@ -1536,10 +1575,12 @@ class AddStockDialog(tk.Toplevel):
         super().__init__(master, bg=BG)
         self.ctrl, self.on_added = ctrl, on_added
         self._checked: Optional[str] = None
+        self._checking: bool = False
         self._closed = False
         n, cap = len(ctrl.symbols()), ctrl.cfg.max_symbols
         if n >= cap:
-            messagebox.showerror("Watchlist full", watchlist_full_message(n, cap), parent=master)
+            nkeys = int(getattr(getattr(ctrl, "provider", None), "key_count", 1) or 1)
+            messagebox.showerror("Watchlist full", watchlist_full_message(n, cap, nkeys), parent=master)
             self._closed = True
             self.destroy()
             return
@@ -1599,15 +1640,19 @@ class AddStockDialog(tk.Toplevel):
             self.lbl_status.config(text="", fg=MUTED)
 
     def _check(self):
+        if self._checking:
+            return
         sym = self.v_sym.get().strip().upper()
         self.v_sym.set(sym)
         if not sym:
             self.lbl_status.config(text="Enter a ticker.", fg=RED)
             return
+        self._checking = True
         self.lbl_status.config(text="Checking…", fg=MUTED)
         self.ctrl.check_symbol(sym, lambda tick, exc, sym=sym: self._checked_cb(sym, tick, exc))
 
     def _checked_cb(self, sym, tick, exc):
+        self._checking = False
         if self._closed or not self.winfo_exists():
             return
         if self.v_sym.get().strip().upper() != sym:

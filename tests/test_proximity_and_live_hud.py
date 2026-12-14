@@ -17,7 +17,7 @@ from notifier import Notifier, NullBackends
 from providers.mock import MockProvider
 from store import Store
 from test_config_store import EXAMPLE, write
-from ui.common import DayRangeTooltip, TkTimers, format_day_range_info
+from ui.common import TkTimers, format_day_range_info
 from ui.settings import SettingsDialog
 from ui.widget import TICK_FLASH_DOWN, TICK_FLASH_UP, WidgetView
 

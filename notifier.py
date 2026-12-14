@@ -4,6 +4,7 @@ Backends and timers are injected so rules are testable without Windows.
 from __future__ import annotations
 
 import logging
+import queue
 import threading
 from datetime import datetime
 from typing import Callable, Optional
@@ -35,6 +36,8 @@ class WindowsBackends(NullBackends):
         self._popup, self._flash = popup, flash_cb
         self._toaster = None
         self._lock = threading.Lock()
+        self._toast_q: Optional[queue.Queue] = None
+        self._toast_thread: Optional[threading.Thread] = None
         self._mode = None
         try:
             import windows_toasts  # noqa: F401
@@ -46,15 +49,38 @@ class WindowsBackends(NullBackends):
             except Exception:
                 log.warning("no toast library available; toasts disabled")
 
+    def _ensure_toast_worker(self) -> queue.Queue:
+        with self._lock:
+            if self._toast_q is None:
+                self._toast_q = queue.Queue(maxsize=32)
+            if self._toast_thread is None or not self._toast_thread.is_alive():
+                def _run():
+                    q_ref = self._toast_q
+                    while True:
+                        item = q_ref.get()
+                        if item is None:
+                            return
+                        t_txt, t_stay, t_silent = item
+                        self._toast_blocking(t_txt, t_stay, t_silent)
+                self._toast_thread = threading.Thread(target=_run, daemon=True, name="toast-worker")
+                self._toast_thread.start()
+            return self._toast_q
+
     def toast(self, text, stay, silent=True):
         if self._mode is None:
             return
-        threading.Thread(
-            target=self._toast_blocking,
-            args=(text, stay, bool(silent)),
-            daemon=True,
-            name="toast",
-        ).start()
+        q_ref = self._ensure_toast_worker()
+        try:
+            q_ref.put_nowait((text, stay, bool(silent)))
+        except queue.Full:
+            try:
+                q_ref.get_nowait()
+            except queue.Empty:
+                pass
+            try:
+                q_ref.put_nowait((text, stay, bool(silent)))
+            except queue.Full:
+                pass
 
     def _send_winotify(self, text: str, stay: bool, silent: bool) -> None:
         import winotify
@@ -92,6 +118,7 @@ class WindowsBackends(NullBackends):
                     log.warning("windows-toasts failed (%s); falling back to winotify", type(exc).__name__)
                     try:
                         self._send_winotify(text, bool(stay), bool(silent))
+                        self._mode = "wn"
                     except Exception as wn_exc:
                         log.warning("toast failed: %s", type(wn_exc).__name__)
                     return
@@ -149,6 +176,8 @@ def _merge_specs(events: list) -> CustomNotification:
 
 
 class Notifier:
+    NOTIFY_SUPPORTS_NOW = True
+
     def __init__(self, cfg: Config, backends, timers, now_fn: Callable[[], datetime]):
         """timers: object with schedule(ms, fn) -> handle and cancel(handle)."""
         self.cfg, self.b, self.t, self.now_fn = cfg, backends, timers, now_fn
@@ -172,12 +201,6 @@ class Notifier:
     def add_ack_listener(self, fn: Callable[[list[str]], None]) -> None:
         if fn not in self._ack_listeners:
             self._ack_listeners.append(fn)
-
-    def remove_ack_listener(self, fn: Callable[[list[str]], None]) -> None:
-        try:
-            self._ack_listeners.remove(fn)
-        except ValueError:
-            pass
 
     def _notify_listeners(self) -> None:
         for fn in list(self._listeners):
@@ -268,9 +291,11 @@ class Notifier:
         is_offline_summary = bool(note.events) and all(
             getattr(ev, "kind", None) == "offline_summary" for ev in note.events
         )
-        has_system_events = any(
-            getattr(ev, "kind", None) in ("feed_stale", "key_invalid") for ev in note.events
-        )
+        sys_events = [
+            ev for ev in note.events if getattr(ev, "kind", None) in ("feed_stale", "key_invalid")
+        ]
+        has_system_events = bool(sys_events)
+        cur_sys_count = len(sys_events)
 
         def _ev_prio(ev) -> str:
             ev_spec = getattr(ev, "notification", None) or resolve_notification_spec(ev.priority)
@@ -316,6 +341,7 @@ class Notifier:
                 total_count = (prev.get("count", 1) if unacked_prev and prev else 1) + new_count
                 preserved_spec = active_high.get("spec") or spec
                 preserved_text = active_high.get("text") or text
+                prev_sys_cnt = int(active_high.get("system_event_count", 1 if prev_sys else 0))
                 self._latest = {
                     "text": preserved_text,
                     "priority": "HIGH",
@@ -328,6 +354,7 @@ class Notifier:
                     "has_offline_summary": True,
                     "offline_summary_prio": merged_off_prio,
                     "has_system_events": prev_sys,
+                    "system_event_count": prev_sys_cnt,
                     "system_event_prio": prev_sys_prio,
                 }
                 self._pending_high = active_high
@@ -342,6 +369,7 @@ class Notifier:
                     self.t.cancel(self._esc_h)
                     self._esc_h = None
                 total_count = (prev.get("count", 1) if unacked_prev and prev else 1) + new_count
+                prev_sys_cnt = int(active_high.get("system_event_count", 1 if prev_sys else 0))
                 self._latest = {
                     "text": text,
                     "priority": "HIGH",
@@ -354,6 +382,7 @@ class Notifier:
                     "has_offline_summary": True,
                     "offline_summary_prio": "HIGH",
                     "has_system_events": prev_sys,
+                    "system_event_count": prev_sys_cnt,
                     "system_event_prio": prev_sys_prio,
                 }
                 self._pending_high = self._latest
@@ -377,6 +406,7 @@ class Notifier:
                     "has_offline_summary": True,
                     "offline_summary_prio": eff_prio,
                     "has_system_events": False,
+                    "system_event_count": 0,
                     "system_event_prio": None,
                 }
                 self._pending_high = self._latest if eff_prio == "HIGH" else None
@@ -409,6 +439,8 @@ class Notifier:
                 )
                 preserved_spec = active_high_ref.get("spec") or spec
                 preserved_text = active_high_ref.get("text") or text
+                prev_sys_cnt = int(prev.get("system_event_count", 1 if prev_sys else 0)) if (unacked_prev and prev) else 0
+                merged_sys_cnt = prev_sys_cnt + cur_sys_count
                 self._latest = {
                     "text": preserved_text,
                     "priority": "HIGH",
@@ -421,6 +453,7 @@ class Notifier:
                     "has_offline_summary": prev_has_summary,
                     "offline_summary_prio": prev_summary_prio,
                     "has_system_events": merged_sys,
+                    "system_event_count": merged_sys_cnt,
                     "system_event_prio": merged_sys_prio,
                 }
                 if self._pending_high is None:
@@ -428,10 +461,15 @@ class Notifier:
             else:
                 prev_prio = prev.get("priority", "LOW") if (unacked_prev and prev) else "LOW"
                 merged_prio = max((prev_prio, eff_prio), key=lambda p: rank.get(p, 0)) if unacked_prev else eff_prio
+                prev_sys_cnt = int(prev.get("system_event_count", 1 if prev_sys else 0)) if unacked_prev and prev else 0
+                merged_sys_cnt = prev_sys_cnt + cur_sys_count
+                any_custom = any(getattr(ev, "priority", None) == "CUSTOM" for ev in note.events)
+                popup_prio = "CUSTOM" if (any_custom and merged_prio != "HIGH" and spec.popup) else merged_prio
                 total_count = (prev.get("count", 1) + new_count) if unacked_prev else new_count
                 self._latest = {
                     "text": text,
                     "priority": merged_prio,
+                    "popup_priority": popup_prio,
                     "acked": False,
                     "count": total_count,
                     "spec": spec,
@@ -441,6 +479,7 @@ class Notifier:
                     "has_offline_summary": prev_has_summary,
                     "offline_summary_prio": prev_summary_prio,
                     "has_system_events": merged_sys,
+                    "system_event_count": merged_sys_cnt,
                     "system_event_prio": merged_sys_prio,
                 }
                 if merged_prio == "HIGH":
@@ -475,7 +514,7 @@ class Notifier:
             if self._end_h is not None:
                 self.t.cancel(self._end_h)
                 self._end_h = None
-            self.b.popup_show(cur["text"], cur["priority"], self.cfg.pop_seconds, self.acknowledge_latest)
+            self.b.popup_show(cur["text"], cur.get("popup_priority") or cur["priority"], self.cfg.pop_seconds, self.acknowledge_latest)
             self._end_h = self.t.schedule(self.cfg.pop_seconds * 1000, self._end_popup)
         if not quiet and spec.sound_tone != "none":
             if spec.sound_seconds <= 0:
@@ -558,7 +597,10 @@ class Notifier:
             cand_prios.append(cur.get("system_event_prio") or "MEDIUM")
         new_prio = max(cand_prios, key=lambda p: rank.get(p, 1)) if cand_prios else "LOW"
         cur["priority"] = new_prio
-        cur["count"] = len(active_live) + (1 if active_summary else 0) + (1 if active_sys else 0)
+        if new_prio != "CUSTOM":
+            cur["popup_priority"] = new_prio
+        sys_cnt = int(cur.get("system_event_count", 1 if active_sys else 0)) if active_sys else 0
+        cur["count"] = len(active_live) + (1 if active_summary else 0) + sys_cnt
         if new_prio != "HIGH":
             if self._esc_h is not None:
                 self.t.cancel(self._esc_h)

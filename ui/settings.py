@@ -34,18 +34,29 @@ _TAB_ORDER = (
 
 
 def _format_cadence_text(cadence: dict | None, total_keys: int) -> str:
+    if isinstance(cadence, dict) and cadence.get("is_demo"):
+        return "Poll cadence: Demo mode (simulated prices every 2s)"
     if total_keys <= 0 or not isinstance(cadence, dict):
         return "Poll cadence: Waiting for API key"
     rh_s = int(cadence.get("rh_seconds", 15))
     ext_s = int(cadence.get("ext_seconds", rh_s))
+    ext_on = bool(cadence.get("extended_hours", True))
     n_stocks = int(cadence.get("stocks", 0))
     stock_lbl = f"{n_stocks} stock{'s' if n_stocks != 1 else ''}"
     if cadence.get("ws_streaming_live"):
+        if not ext_on:
+            return f"Poll cadence: Live ~1s WebSocket (RH) · Extended Hours off · {rh_s}s REST fallback"
         return f"Poll cadence: Live ~1s WebSocket (RH) · {ext_s}s PH/AH · {rh_s}s REST fallback"
     if cadence.get("ws_enabled") and cadence.get("ws_available"):
+        if not ext_on:
+            return f"Poll cadence: Hybrid (~1s WS in RH · ~{rh_s}s RH REST · Extended Hours off)"
         return f"Poll cadence: Hybrid (~1s WS in RH · ~{rh_s}s RH / {ext_s}s PH/AH REST)"
     if cadence.get("adaptive"):
+        if not ext_on:
+            return f"Poll cadence: Adaptive (~{rh_s}s RH · Extended Hours off for {stock_lbl})"
         return f"Poll cadence: Adaptive (~{rh_s}s RH · {ext_s}s PH/AH for {stock_lbl})"
+    if not ext_on:
+        return f"Poll cadence: Fixed ({rh_s}s · Extended Hours off)"
     return f"Poll cadence: Fixed ({rh_s}s)"
 
 
@@ -72,6 +83,8 @@ class SettingsDialog(tk.Toplevel):
         self._on_test_alert_cb = on_test_alert
         self._key_validator = key_validator
         self._adding_keys = False
+        self._shortcut_busy = False
+        self._custom_font_size: Optional[int] = None
         self._ready = False
         self._opacity_dirty = False
         self._keys_poll_job: Optional[str] = None
@@ -173,18 +186,24 @@ class SettingsDialog(tk.Toplevel):
             w, h = self.winfo_reqwidth(), self.winfo_reqheight()
             x, y = int(self.winfo_x()), int(self.winfo_y())
             sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
+            rx = int(self.winfo_rootx())
+            ry = int(self.winfo_rooty())
+            border_w = max(0, rx - x) if rx > x else 8
+            title_h = max(0, ry - y) if ry > y else 32
         except Exception:
             return
+        tot_w = w + 2 * border_w
+        tot_h = h + title_h + border_w
         l, t, r, b = 0, 0, sw, sh
         if work_area_for_point is not None:
             try:
-                wl, wt, wr, wb = work_area_for_point(x + w // 2, y + h // 2)
+                wl, wt, wr, wb = work_area_for_point(x + tot_w // 2, y + tot_h // 2)
                 if wr > wl and wb > wt:
                     l, t, r, b = wl, wt, wr, wb
             except Exception:
                 pass
-        cx = max(l, min(x, r - w))
-        cy = max(t, min(y, b - h))
+        cx = max(l, min(x, r - tot_w))
+        cy = max(t, min(y, b - tot_h))
         if (cx, cy) != (x, y):
             try:
                 self.geometry(f"+{cx}+{cy}")
@@ -402,7 +421,7 @@ class SettingsDialog(tk.Toplevel):
 
         self.cb_quiet = tk.Checkbutton(
             sec_q,
-            text="Silence chimes & alarm sounds during Quiet Hours (IST)",
+            text="Silence chimes, alarms & approaching alerts during Quiet Hours (IST)",
             variable=self.v_quiet_enabled,
             command=self._on_toggle_quiet_hours,
             **cb_kw,
@@ -666,7 +685,7 @@ class SettingsDialog(tk.Toplevel):
 
         sec_a = tk.Frame(tab, bg=BG2, highlightthickness=1, highlightbackground="#383838")
         sec_a.pack(fill="x", pady=(0, 8))
-        label(sec_a, "Desktop HUD & Mini Tracker Style", fg=FG, bold=True, bg=BG2).pack(
+        label(sec_a, "Desktop HUD Style (Opacity also applies to Mini Tracker)", fg=FG, bold=True, bg=BG2).pack(
             anchor="w", padx=12, pady=(10, 6)
         )
 
@@ -724,9 +743,12 @@ class SettingsDialog(tk.Toplevel):
             sz = int(look.get("size", 11))
         except (TypeError, ValueError):
             sz = 11
-        if sz not in (9, 11, 13):
-            sz = 11
-        self.v_font_size = tk.IntVar(value=sz)
+        if sz in (9, 11, 13):
+            self._custom_font_size = None
+            self.v_font_size = tk.IntVar(value=sz)
+        else:
+            self._custom_font_size = max(7, min(20, sz))
+            self.v_font_size = tk.IntVar(value=0)
         sz_row = tk.Frame(sec_a, bg=BG2)
         sz_row.pack(fill="x", padx=12, pady=(0, 8))
         label(sz_row, "Text size", fg=FG, bg=BG2).pack(side="left", padx=(0, 14))
@@ -779,36 +801,79 @@ class SettingsDialog(tk.Toplevel):
         for w in (self.ent_quiet_start, self.ent_quiet_end, self.btn_save_quiet):
             w.config(state=st)
 
+    def _show_state_saved_status(self) -> None:
+        if getattr(self.ctrl, "_state_dirty", False):
+            self.lbl_status.config(text="Updated in memory (could not write state file).", fg=AMBER)
+        else:
+            self.lbl_status.config(text="Saved", fg=GREEN)
+
+    def _run_shortcut_toggle(
+        self,
+        var: tk.BooleanVar,
+        want: bool,
+        work_fn: Callable[[], None],
+        fallback_err: str,
+    ) -> None:
+        if self._shortcut_busy:
+            var.set(not want)
+            return
+        self._shortcut_busy = True
+        for cb in (getattr(self, "cb_startup", None), getattr(self, "cb_hotkey", None)):
+            if cb is not None and cb.winfo_exists():
+                cb.config(state="disabled")
+        self.lbl_status.config(text="Updating Windows shortcut...", fg=MUTED)
+
+        def work():
+            work_fn()
+            return True
+
+        def done(_res, exc):
+            if not self.winfo_exists():
+                return
+            self._shortcut_busy = False
+            for cb in (getattr(self, "cb_startup", None), getattr(self, "cb_hotkey", None)):
+                if cb is not None and cb.winfo_exists():
+                    cb.config(state="normal")
+            if exc is not None:
+                var.set(not want)
+                self.lbl_status.config(text=str(exc) or fallback_err, fg=RED)
+                return
+            mark_fn = getattr(self.ctrl, "mark_shortcuts_bootstrapped", None)
+            if callable(mark_fn):
+                mark_fn()
+            self.lbl_status.config(text="Saved", fg=GREEN)
+
+        run_call = getattr(self.ctrl, "run_call", None)
+        if callable(run_call):
+            run_call(work, done)
+        else:
+            try:
+                done(work(), None)
+            except Exception as exc:
+                done(None, exc)
+
     def _on_toggle_startup(self) -> None:
         want = bool(self.v_startup.get())
-        try:
+
+        def _work():
             if want:
                 self._ops.create_startup_shortcut()
             else:
                 self._ops.remove()
-            mark_fn = getattr(self.ctrl, "mark_shortcuts_bootstrapped", None)
-            if callable(mark_fn):
-                mark_fn()
-            self.lbl_status.config(text="Saved", fg=GREEN)
-        except Exception as exc:
-            self.v_startup.set(not want)
-            self.lbl_status.config(text=str(exc) or "Could not update startup shortcut.", fg=RED)
+
+        self._run_shortcut_toggle(self.v_startup, want, _work, "Could not update startup shortcut.")
 
     def _on_toggle_hotkey(self) -> None:
         want = bool(self.v_hotkey.get())
-        try:
+        hotkey = getattr(self._ops, "LAUNCH_HOTKEY", "Ctrl+Alt+S")
+
+        def _work():
             if want:
-                hotkey = getattr(self._ops, "LAUNCH_HOTKEY", "Ctrl+Alt+S")
                 self._ops.create_launch_shortcut(hotkey=hotkey)
             else:
                 self._ops.remove_launch_shortcut()
-            mark_fn = getattr(self.ctrl, "mark_shortcuts_bootstrapped", None)
-            if callable(mark_fn):
-                mark_fn()
-            self.lbl_status.config(text="Saved", fg=GREEN)
-        except Exception as exc:
-            self.v_hotkey.set(not want)
-            self.lbl_status.config(text=str(exc) or "Could not update launch shortcut.", fg=RED)
+
+        self._run_shortcut_toggle(self.v_hotkey, want, _work, "Could not update launch shortcut.")
 
     def _open_data_folder(self) -> None:
         try:
@@ -829,7 +894,7 @@ class SettingsDialog(tk.Toplevel):
                 chime=bool(self.v_chime.get()),
                 notification=bool(self.v_notif.get()),
             )
-            self.lbl_status.config(text="Saved", fg=GREEN)
+            self._show_state_saved_status()
         except Exception as exc:
             prefs = self.ctrl.get_session_alert_settings()
             self.v_sess_enabled.set(bool(prefs.get("enabled", False)))
@@ -861,7 +926,7 @@ class SettingsDialog(tk.Toplevel):
                 self._sync_proximity_controls()
                 self.lbl_status.config(text=str(exc) or "Could not save proximity settings.", fg=RED)
                 return
-        self.lbl_status.config(text="Saved", fg=GREEN)
+        self._show_state_saved_status()
 
     def _rollback_quiet_ui(self) -> None:
         qh = getattr(self.ctrl.cfg, "quiet_hours_ist", None)
@@ -947,7 +1012,7 @@ class SettingsDialog(tk.Toplevel):
                 self.lbl_status.config(text=str(exc) or "Could not update WebSocket setting.", fg=RED)
                 return
         self.refresh_keys_list()
-        self.lbl_status.config(text="Saved", fg=GREEN)
+        self._show_state_saved_status()
 
     def _on_toggle_extended_hours(self) -> None:
         upd = getattr(self.ctrl, "update_config", None)
@@ -971,7 +1036,7 @@ class SettingsDialog(tk.Toplevel):
                 self.v_tick_flash.set(bool(get_fn()) if callable(get_fn) else True)
                 self.lbl_status.config(text=str(exc) or "Could not save Tick Flash setting.", fg=RED)
                 return
-        self.lbl_status.config(text="Saved", fg=GREEN)
+        self._show_state_saved_status()
 
     def _on_opacity_slide(self, val=None) -> None:
         if not getattr(self, "_ready", False) or not hasattr(self, "lbl_opacity_val"):
@@ -989,13 +1054,21 @@ class SettingsDialog(tk.Toplevel):
     def _on_appearance_commit(self, _event=None) -> None:
         pct = max(50, min(100, int(self.v_opacity.get())))
         self.lbl_opacity_val.config(text=f"{pct}%")
+        raw_sz = int(self.v_font_size.get())
+        if raw_sz in (9, 11, 13):
+            self._custom_font_size = None
+            commit_sz = raw_sz
+        elif self._custom_font_size is not None:
+            commit_sz = self._custom_font_size
+        else:
+            commit_sz = 11
         upd = getattr(self.ctrl, "update_config", None)
         if callable(upd):
             try:
                 upd(look={
                     "opacity": round(pct / 100.0, 2),
                     "background_mode": self.v_bg_mode.get(),
-                    "size": int(self.v_font_size.get()),
+                    "size": commit_sz,
                 })
                 self._opacity_dirty = False
                 self.lbl_status.config(text="Saved", fg=GREEN)
@@ -1013,7 +1086,11 @@ class SettingsDialog(tk.Toplevel):
                 try:
                     old_sz = int(look.get("size", 11))
                     if old_sz in (9, 11, 13):
+                        self._custom_font_size = None
                         self.v_font_size.set(old_sz)
+                    else:
+                        self._custom_font_size = max(7, min(20, old_sz))
+                        self.v_font_size.set(0)
                 except (TypeError, ValueError):
                     pass
                 self._opacity_dirty = False

@@ -14,8 +14,7 @@ from config import Config
 from market_clock import Session
 from models import Alert, StockConfig, Watchlist
 from providers.base import MalformedResponse, NetworkFailure, ProviderError, RateLimited
-from providers.finnhub import (MIN_GAP_S, RATE_LIMIT_QUARANTINE_S, REJECTED_RETRY_S, FinnhubProvider,
-                               normalize_keys)
+from providers.finnhub import MIN_GAP_S, REJECTED_RETRY_S, FinnhubProvider, normalize_keys
 from scheduler import CLOSED_POLL_S, Scheduler
 from store import Store
 

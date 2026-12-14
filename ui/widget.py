@@ -35,7 +35,6 @@ CLOSED_FG = "#B8BFC9"                           # uniform crisp silver for close
 CLOSED_GREEN = "#5A9E74"                        # muted off-hours gain color when market is closed
 CLOSED_RED = "#B56A6A"                          # muted off-hours loss color when market is closed
 DIM_DOT_COLORS = {"green": "#1E5631", "amber": "#785116", "red": "#6E1D1D"}
-PULSE_DOT_COLORS = {"green": "#86EFAC", "amber": "#FCD34D", "red": "#FCA5A5"}
 FLASH_BG = "#4B5563"
 TICK_FLASH_MS = 700
 TICK_FLASH_UP = "#4ADE80"
@@ -64,7 +63,6 @@ _EDIT_DIALOG_TYPES = (
     HelpDialog,
     SettingsDialog,
 )
-MAX_NICKNAME_CHARS = 16
 _STATIC_TOOLTIP_TAGS = (
     "status_sun_moon",
     "status_heartbeat",
@@ -85,13 +83,6 @@ def merged_look(cfg_look: dict) -> dict:
         for k in ("background_mode", "panel_color", "shadow_offset", "padding"):
             look[k] = DEFAULT_LOOK[k]
     return look
-
-
-def _cap_nickname(nick: str, max_len: int = MAX_NICKNAME_CHARS) -> str:
-    s = str(nick or "")
-    if len(s) <= max_len:
-        return s
-    return s[: max(1, max_len - 1)] + "…"
 
 
 def _create_grip_canvas(parent, bg: str, dot_color: str) -> tk.Canvas:
@@ -751,23 +742,26 @@ class EditPanel(tk.Frame):
         self._add_dlg = None
         self.open_symbol = symbol                  # open it so alerts can be added (blueprint 9.6 step 4)
         self.rebuild()
+        self._scroll_to_symbol(symbol)
+
+    def _scroll_to_symbol(self, symbol: str) -> None:
+        if not symbol or symbol not in self._rows or not self.winfo_exists():
+            return
+        try:
+            self.update_idletasks()
+            ih = int(self.inner.winfo_reqheight() or 0)
+            ch = int(self.canvas.winfo_height() or 0)
+            if ih <= ch or ih <= 0:
+                return
+            box, _ = self._rows[symbol]
+            frac = max(0.0, min(1.0, float(box.winfo_y()) / float(ih)))
+            self.canvas.yview_moveto(frac)
+        except (tk.TclError, ZeroDivisionError, ValueError):
+            pass
 
     def _mute(self):
         self.ctrl.notifier.toggle_mute()
         self.refresh()
-
-    def _open_keys_status(self):
-        if self._keys_dlg is not None:
-            try:
-                if self._keys_dlg.winfo_exists():
-                    self._keys_dlg.lift()
-                    self._keys_dlg.focus_force()
-                    return
-            except tk.TclError:
-                pass
-        dlg = ApiKeysStatusDialog(self.view.root, self.ctrl)
-        if dlg.winfo_exists():
-            self._keys_dlg = dlg
 
     def _open_settings(self, initial_tab: str = "general"):
         if self._settings_dlg is not None:
@@ -851,7 +845,15 @@ class EditPanel(tk.Frame):
             bg="#92400E" if unacked_n > 0 else BTN,
         )
         flashing = self.view.flashing()
-        for rv in self.ctrl.row_views(now):
+        rvs = list(self.ctrl.row_views(now))
+        px_w = max(
+            [7] + [
+                len(str(getattr(rv, k, "—")))
+                for rv in rvs
+                for k in ("ph_price_text", "rh_price_text", "ah_price_text")
+            ]
+        )
+        for rv in rvs:
             if rv.symbol not in self._rows:
                 continue
             _, head = self._rows[rv.symbol]
@@ -862,7 +864,7 @@ class EditPanel(tk.Frame):
             disp_name = (getattr(rv, "company_name", "") or rv.nickname)[:12]
             warn_part = f" {rv.warning[:18]:<18}" if rv.warning else ""
             text = (f"{sel} {rv.symbol:<6} {disp_name:<12} "
-                    f"PH {ph:>7}  RH {rh:>7}  AH {ah:>7}  {rv.arrow} {rv.change_text:<17} "
+                    f"PH {ph:>{px_w}}  RH {rh:>{px_w}}  AH {ah:>{px_w}}  {rv.arrow} {rv.change_text:<17} "
                     f"{rv.category:<5}{warn_part}  {rv.alerts} alert{'s' if rv.alerts != 1 else ''}")
             head.config(text=text, fg=COLORS.get(rv.color, FG))
             self._style_row(rv.symbol, flashing)
@@ -975,7 +977,11 @@ class WidgetView:
         self._dragging: bool = False
         self._drag_origin: tuple[int, int] | None = None
         self._drag_pos: tuple[int, int] | None = None
+        self._drag_start_pos: tuple[int, int] | None = None
         self._pending_move_refresh: bool = False
+        self._quote_refresh_pending: bool = False
+        self._inbox_refresh_pending: bool = False
+        self._mini_refresh_pending: bool = False
         self._bind_static_tags()
         try:
             self.layer.on_peek_change = self._on_peek_change
@@ -1011,27 +1017,34 @@ class WidgetView:
             return False
 
     def _schedule_quote_refresh(self) -> None:
-        if not self._cleaned_up and self._root_exists():
-            try:
-                self.root.after(0, self._on_quote_changed)
-            except tk.TclError:
-                pass
+        if self._quote_refresh_pending or self._cleaned_up or not self._root_exists():
+            return
+        self._quote_refresh_pending = True
+        try:
+            self.root.after(0, self._on_quote_changed)
+        except tk.TclError:
+            self._quote_refresh_pending = False
 
     def _schedule_inbox_refresh(self) -> None:
-        if not self._cleaned_up and self._root_exists():
-            try:
-                self.root.after(0, self._on_inbox_changed)
-            except tk.TclError:
-                pass
+        if self._inbox_refresh_pending or self._cleaned_up or not self._root_exists():
+            return
+        self._inbox_refresh_pending = True
+        try:
+            self.root.after(0, self._on_inbox_changed)
+        except tk.TclError:
+            self._inbox_refresh_pending = False
 
     def _schedule_mini_refresh(self) -> None:
-        if not self._cleaned_up and self._root_exists():
-            try:
-                self.root.after(0, self._safe_refresh_mini)
-            except tk.TclError:
-                pass
+        if self._mini_refresh_pending or self._cleaned_up or not self._root_exists():
+            return
+        self._mini_refresh_pending = True
+        try:
+            self.root.after(0, self._safe_refresh_mini)
+        except tk.TclError:
+            self._mini_refresh_pending = False
 
     def _on_quote_changed(self) -> None:
+        self._quote_refresh_pending = False
         if self._cleaned_up or not self._root_exists():
             return
         self._sync_filter_dialog()
@@ -1039,6 +1052,7 @@ class WidgetView:
         self._refresh_inbox_prices()
 
     def _safe_refresh_mini(self) -> None:
+        self._mini_refresh_pending = False
         if self._cleaned_up or not self._root_exists():
             return
         self._refresh_mini()
@@ -1944,7 +1958,8 @@ class WidgetView:
             hdr_div_y = y - 1
             hdr_div = c.create_line(card_x1 + 2, hdr_div_y, card_x1 + 3, hdr_div_y, fill="#2A2A2A", width=1)
             y += 4
-        _, wt, _, wb = self._widget_work_area()
+        wl, wt, wr, wb = self._widget_work_area()
+        max_w = max(360, wr - wl)
         max_h = max(160, wb - wt)
         shadow_pad = lk["shadow_offset"] if (lk["shadow_color"] and lk["shadow_offset"]) else 0
         warn_lh = self.fs.metrics("linespace") + 6
@@ -2034,13 +2049,14 @@ class WidgetView:
             item = self._t(content_x1, y, empty_msg, GREY, f)
             table_w = max(table_w, c.bbox(item)[2] - content_x1)
             y += lh
-        inner_w = max(360, table_w, hx_end - content_x1)
+        max_inner_w = max(360, max_w - 2 * card_pad - 2 * inner_pad - shadow_pad)
+        inner_w = min(max_inner_w, max(360, table_w, hx_end - content_x1))
         for msg in warns:
             if y + warn_lh + card_pad + shadow_pad > max_h:
                 break
             item = self._t(content_x1, y + 4, msg, AMBER, self.fs, width=inner_w)
             y = min(max_h - card_pad - shadow_pad, c.bbox(item)[3] + 2)
-        total_w = card_pad + inner_pad + inner_w + inner_pad + card_pad + shadow_pad
+        total_w = min(max_w, card_pad + inner_pad + inner_w + inner_pad + card_pad + shadow_pad)
         if drawn_rows and not truncated_rows and not warns:
             y -= row_gap
         total_h = min(max_h, y + card_pad + shadow_pad)
@@ -2101,6 +2117,7 @@ class WidgetView:
         return 0
 
     def _on_inbox_changed(self) -> None:
+        self._inbox_refresh_pending = False
         if self._cleaned_up or not self._root_exists():
             return
         if not self.hidden:
@@ -2223,6 +2240,7 @@ class WidgetView:
         self.transparent = lk["background_mode"] == "transparent"
         self.bg = TRANSPARENT_KEY if self.transparent else lk["panel_color"]
         sz = int(lk.get("size", 11))
+        fam = str(lk.get("font") or "").strip()
         for font_obj, new_sz in (
             (self.f, sz),
             (self.fb, sz),
@@ -2230,7 +2248,10 @@ class WidgetView:
             (self.fbadge, max(7, sz - 3)),
         ):
             try:
-                font_obj.config(size=new_sz)
+                if fam:
+                    font_obj.config(family=fam, size=new_sz)
+                else:
+                    font_obj.config(size=new_sz)
             except tk.TclError:
                 pass
         try:
@@ -2261,8 +2282,11 @@ class WidgetView:
                 self.root.attributes("-alpha", float(lk.get("opacity", 0.92)))
             except tk.TclError:
                 pass
-        if self.mini_open and callable(getattr(self.mini, "set_opacity", None)):
-            self.mini.set_opacity(float(lk.get("opacity", 0.92)))
+        if self.mini_open:
+            if callable(getattr(self.mini, "apply_look", None)):
+                self.mini.apply_look(lk)
+            elif callable(getattr(self.mini, "set_opacity", None)):
+                self.mini.set_opacity(float(lk.get("opacity", 0.92)))
         if self._filter_dlg is not None:
             try:
                 if self._filter_dlg.winfo_exists():
@@ -2716,6 +2740,7 @@ class WidgetView:
         self._dragging = False
         self._drag_origin = None
         self._drag_pos = None
+        self._drag_start_pos = None
         self._pending_move_refresh = False
         move_bg = BG if self.transparent else self.bg
         self.root.configure(bg=move_bg)
@@ -2852,6 +2877,7 @@ class WidgetView:
         except tk.TclError:
             return None
         self._dragging = True
+        self._drag_start_pos = (rx, ry)
         self._drag_origin = (int(e.x_root) - rx, int(e.y_root) - ry)
         self._drag_pos = None
         self._touch()
@@ -2875,6 +2901,7 @@ class WidgetView:
         pos = self._drag_pos
         self._drag_origin = None
         self._drag_pos = None
+        self._drag_start_pos = None
         if pos is not None:
             cx, cy = self._commit_widget_position(pos[0], pos[1])
             self._position_move_bar(cx, cy)
@@ -2918,6 +2945,7 @@ class WidgetView:
         self._dragging = False
         self._drag_origin = None
         self._drag_pos = None
+        self._drag_start_pos = None
         self._pending_move_refresh = False
         if self._move_bar is not None:
             try:
@@ -2952,6 +2980,14 @@ class WidgetView:
         except (tk.TclError, AttributeError, KeyError):
             return
         if self.moving and top in (self.root, self._move_bar):
+            if self._dragging and self._drag_start_pos is not None:
+                sx, sy = self._drag_start_pos
+                self._dragging = False
+                self._drag_origin = None
+                self._drag_pos = None
+                self._drag_start_pos = None
+                self._commit_widget_position(sx, sy)
+                self._position_move_bar(sx, sy)
             self.exit_move_mode()
             return
         if self.editing and top is self.root:

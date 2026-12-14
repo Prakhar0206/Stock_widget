@@ -357,7 +357,7 @@ class AlertEngine:
                 continue
             if st["state"] == DISABLED:
                 st["state"] = ARMED
-            exp_dt = _parse_iso_utc(a.expires_at)
+            exp_dt = None if a.expiration == "open_ended" else _parse_iso_utc(a.expires_at)
             if exp_dt is not None and now_utc >= exp_dt:
                 st["state"] = EXPIRED
                 st["cooldown_until"] = None
@@ -614,11 +614,6 @@ class AlertEngine:
             if abs(price - ev.price) > abs(cur - ev.price):
                 ev.peak_price = price
 
-    @staticmethod
-    def _update_offline_peak(ev: AlertEvent, bar: OHLCBar) -> None:
-        AlertEngine._update_offline_peak_price(ev, bar.high)
-        AlertEngine._update_offline_peak_price(ev, bar.low)
-
     def _eval_condition(
         self,
         stock: StockConfig,
@@ -638,12 +633,15 @@ class AlertEngine:
             if a.value is None or a.value <= 0:
                 return False, False, False, ""
             win_start = now_utc - timedelta(minutes=a.window_min)
-            prices = [
-                p
-                for (t, p), hist_sess in zip(rt.history, rt.history_sessions)
-                if win_start <= t <= now_utc
-                and session_matches_scope(hist_sess, a.session_scope, self.cfg.extended_hours)
-            ]
+            prices_rev = []
+            for (t, p), hist_sess in zip(reversed(rt.history), reversed(rt.history_sessions)):
+                if t > now_utc:
+                    continue
+                if t < win_start:
+                    break
+                if session_matches_scope(hist_sess, a.session_scope, self.cfg.extended_hours):
+                    prices_rev.append(p)
+            prices = list(reversed(prices_rev))
             if len(prices) < 2:
                 pre_s = "$" if op in ("moving_up", "moving_down") else ""
                 suf_s = "%" if op in ("moving_up_pct", "moving_down_pct") else ""
@@ -676,6 +674,8 @@ class AlertEngine:
             if bounds is None:
                 return False, False, False, ""
             lo, hi = bounds
+            if lo <= 0 or hi <= 0 or lo >= hi:
+                return False, False, False, ""
             inside_now = lo <= price <= hi
             inside_prev = (lo <= prev <= hi) if prev is not None else None
             if op == "entering_channel":

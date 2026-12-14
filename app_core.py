@@ -681,6 +681,7 @@ class AppController:
         self._pre_catchup_prev_prices.clear()
 
     def on_ticks(self, ticks: list, now: datetime) -> None:
+        now = _to_utc(now)
         with self._state_lock:
             if self._catchup_in_flight and not self._replaying_buffer:
                 if ticks:
@@ -898,17 +899,19 @@ class AppController:
                             ss["day_low"] = str(t_lo)
                             ss["day_range_session"] = "REGULAR"
                         elif session == Session.CLOSED and row.day_low is None:
-                            prev_lo = _safe_dec(ss.get("day_low"))
-                            if prev_lo is not None and prev_lo > 0:
-                                row.day_low = prev_lo
+                            if ss.get("day_range_session") != "PRE":
+                                prev_lo = _safe_dec(ss.get("day_low"))
+                                if prev_lo is not None and prev_lo > 0:
+                                    row.day_low = prev_lo
                         if t_hi is not None and t_hi > 0:
                             row.day_high = t_hi
                             ss["day_high"] = str(t_hi)
                             ss["day_range_session"] = "REGULAR"
                         elif session == Session.CLOSED and row.day_high is None:
-                            prev_hi = _safe_dec(ss.get("day_high"))
-                            if prev_hi is not None and prev_hi > 0:
-                                row.day_high = prev_hi
+                            if ss.get("day_range_session") != "PRE":
+                                prev_hi = _safe_dec(ss.get("day_high"))
+                                if prev_hi is not None and prev_hi > 0:
+                                    row.day_high = prev_hi
                     if t_pre is not None:
                         row.pre_price = t_pre
                         ss["pre_price"] = str(t_pre)
@@ -1036,7 +1039,11 @@ class AppController:
             self._save_state(now)
             self._notify_inbox_listeners()
         try:
-            self.notifier.notify(merge_events(events))
+            note = merge_events(events)
+            if getattr(self.notifier, "NOTIFY_SUPPORTS_NOW", False):
+                self.notifier.notify(note, now=now or self.now_fn())
+            else:
+                self.notifier.notify(note)
         except Exception:
             log.exception("notification failed")      # a broken backend never stops evaluation
         return added_inbox
@@ -1369,8 +1376,8 @@ class AppController:
                 self.dispatch([AlertEvent("FEED", "feed-stale", "feed_stale", "RISK", "MEDIUM", Decimal(0), now,
                                           feed_src, condition="Feed offline: price data is stale",
                                           note="Feed offline: price data is stale")])
-        now_utc = now.replace(tzinfo=timezone.utc) if now.tzinfo is None else now.astimezone(timezone.utc)
-        if not self._catchup_in_flight and self._pending_catchup_since is None:
+        now_utc = _to_utc(now)
+        if self.polling_enabled and not self._catchup_in_flight and self._pending_catchup_since is None:
             if self._last_active_saved_at is None or (now_utc - self._last_active_saved_at).total_seconds() >= 25:
                 self._touch_active(now_utc)
                 self._save_state(now_utc, active_touched=True)
@@ -1401,6 +1408,8 @@ class AppController:
     def start_offline_catchup(self, now: Optional[datetime] = None, since: Optional[datetime] = None) -> bool:
         """Fetch missed 1m OHLC bars since `last_active_at` on background thread and evaluate alerts."""
         with self._state_lock:
+            if not self.polling_enabled:
+                return False
             t_now = now or self.now_fn()
             now_utc = _to_utc(t_now)
             if self._catchup_in_flight:
@@ -1574,7 +1583,7 @@ class AppController:
                 log.exception("could not write offline alert log")
             self._record_unacked_event(ev)
         self._sync_proximity_state()
-        self._save_state()
+        self._save_state(now)
         self._notify_inbox_listeners()
         self._notify_quote_listeners()
 
@@ -1604,7 +1613,11 @@ class AppController:
             offline=False,
         )
         try:
-            self.notifier.notify(Notification([summary_ev]))
+            note = Notification([summary_ev])
+            if getattr(self.notifier, "NOTIFY_SUPPORTS_NOW", False):
+                self.notifier.notify(note, now=now)
+            else:
+                self.notifier.notify(note)
         except Exception:
             log.exception("offline summary notification failed")
         return offline_events
@@ -1839,6 +1852,7 @@ class AppController:
         try:
             self.store.save_state(self.engine.state)
         except OSError:
+            self._state_dirty = True
             log.exception("could not save state.json")
         else:
             t_now = _to_utc(now) if now is not None else _to_utc(self.now_fn())
@@ -1851,7 +1865,9 @@ class AppController:
         raw = self.engine.state.get("mini_tracker")
         if isinstance(raw, dict):
             raw.pop("pinned", None)
-            return dict(raw)
+            out = dict(raw)
+            out.update(self._normalize_filter_state(raw))
+            return out
         return {}
 
     def set_mini_tracker_state(self, patch: dict) -> None:
@@ -2042,6 +2058,8 @@ class AppController:
         ws_st = self.get_ws_status()
         return {
             "adaptive": adaptive,
+            "extended_hours": bool(getattr(self.cfg, "extended_hours", True)),
+            "is_demo": bool(getattr(self, "is_demo", False)) or getattr(self.provider, "name", "") in ("demo", "mock"),
             "stocks": stocks,
             "usable_keys": usable_keys,
             "rh_seconds": rh_s,
@@ -2440,8 +2458,9 @@ class AppController:
         return problems
 
     def status_strip(self, now: datetime) -> StatusStripView:
+        now = _to_utc(now)
         sess = self.session(now)
-        self._check_session_transition(sess)
+        self._check_session_transition(sess, now)
         extended = getattr(self.cfg, "extended_hours", True)
         active = is_active_session(sess, extended)
         _session_meta = {
@@ -2551,6 +2570,7 @@ class AppController:
         )
 
     def header(self, now: datetime) -> HeaderView:
+        now = _to_utc(now)
         sess = self.session(now)
         strip = self.status_strip(now)
         stale = self.feed.stale
@@ -2607,9 +2627,10 @@ class AppController:
         return ""
 
     def row_views(self, now: datetime) -> list:
+        now = _to_utc(now)
         sess = self.session(now)
         active_sess = is_active_session(sess, getattr(self.cfg, "extended_hours", True))
-        et_date = _to_utc(now).astimezone(ET).strftime("%Y-%m-%d")
+        et_date = now.astimezone(ET).strftime("%Y-%m-%d")
         out = []
         for s in self.wl.symbols:
             row = self.rows.get(s.symbol) or RowState()
@@ -2619,12 +2640,17 @@ class AppController:
                 if a.enabled and self.engine.alert_state(s.symbol, a.id)["state"] not in (DONE, EXPIRED, DISABLED)
             )
             ss = self.engine.state.get("symbols", {}).get(s.symbol, {})
-            pre = row.pre_price if row.pre_price is not None else _safe_dec(ss.get("pre_price"))
+            has_session_date = bool(ss.get("session_date"))
+            same_day = (ss.get("session_date") == et_date)
+            pre_ok = (same_day if has_session_date else True) if sess == Session.PRE else True
+            pre = (
+                (row.pre_price if row.pre_price is not None else _safe_dec(ss.get("pre_price")))
+                if pre_ok
+                else None
+            )
             reg = (row.reg_price if row.reg_price is not None else
                    (_safe_dec(ss.get("reg_price")) or
                     _safe_dec((self.engine.state.get("last_regular", {}).get(s.symbol) or {}).get("price"))))
-            has_session_date = bool(ss.get("session_date"))
-            same_day = (ss.get("session_date") == et_date)
             ah_ok = (same_day if has_session_date else True) if sess in (Session.PRE, Session.REGULAR) else True
             ah = (
                 (row.ah_price if row.ah_price is not None else _safe_dec(ss.get("ah_price")))
@@ -2665,10 +2691,10 @@ class AppController:
                     ctext = f"{'+' if chg >= 0 else '-'}{abs(q2(chg)):.2f} ({'+' if pct >= 0 else '-'}{abs(q2(pct)):.2f}%)"
                 else:
                     ctext = f"{'+' if chg >= 0 else '-'}{abs(q2(chg)):.2f}"
-            age = int((now - row.last_ok).total_seconds()) if row.last_ok else None
+            age = int((now - _to_utc(row.last_ok)).total_seconds()) if row.last_ok else None
             row_ref = max(
-                (t for t in (row.last_ok, self.feed.regular_since) if t is not None),
-                default=row.last_ok,
+                (_to_utc(t) for t in (row.last_ok, self.feed.regular_since) if t is not None),
+                default=None,
             )
             stale_age = int((now - row_ref).total_seconds()) if row_ref else None
             warn = ""

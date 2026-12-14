@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 import time
 from datetime import datetime, timedelta, timezone
@@ -11,6 +12,8 @@ from types import SimpleNamespace
 import tkinter as tk
 
 import pytest
+
+pytestmark = pytest.mark.skipif(not os.environ.get("DISPLAY") and os.name != "nt", reason="needs a display (xvfb-run)")
 
 from app_core import AppController
 from config import Config, parse_config

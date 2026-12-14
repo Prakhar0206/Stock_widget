@@ -52,12 +52,14 @@ _LEGACY_TRIGGER_MAP = {
 def _dec(v, what: str) -> Decimal:
     if isinstance(v, bool) or not isinstance(v, (int, float, str, Decimal)):
         raise ValidationError(f"{what} must be a number.")
+    if isinstance(v, str) and len(v.strip()) > 64:
+        raise ValidationError(f"{what} number is too large.")
     try:
         d = v if isinstance(v, Decimal) else Decimal(str(v))
     except Exception:
         raise ValidationError(f"{what} must be a number.")
-    if not d.is_finite():
-        raise ValidationError(f"{what} must be a finite number.")
+    if not d.is_finite() or d.adjusted() > 15:
+        raise ValidationError(f"{what} must be a reasonable finite number.")
     return d
 
 
@@ -75,14 +77,22 @@ def _nonneg(v, what: str) -> Decimal:
     return d
 
 
+def _bool_field(v, what: str) -> bool:
+    if not isinstance(v, bool):
+        raise ValidationError(f"{what} must be true or false.")
+    return v
+
+
 def _whole_int(v, what: str, lo: int, hi: int) -> int:
-    if isinstance(v, bool):
+    if isinstance(v, bool) or not isinstance(v, (int, float, str, Decimal)):
+        raise ValidationError(f"{what} must be a whole number ({lo} to {hi}).")
+    if isinstance(v, str) and len(v.strip()) > 32:
         raise ValidationError(f"{what} must be a whole number ({lo} to {hi}).")
     try:
         d = v if isinstance(v, Decimal) else Decimal(str(v))
     except Exception:
         raise ValidationError(f"{what} must be a whole number ({lo} to {hi}).")
-    if not d.is_finite() or d != int(d) or not (lo <= int(d) <= hi):
+    if not d.is_finite() or d.adjusted() > 12 or d != d.to_integral_value() or not (lo <= int(d) <= hi):
         raise ValidationError(f"{what} must be a whole number ({lo} to {hi}).")
     return int(d)
 
@@ -99,11 +109,11 @@ def _parse_custom_notif(raw, prefix: str) -> Optional[CustomNotification]:
     if sec not in SOUND_DURATIONS:
         raise ValidationError(f"{prefix}: sound_seconds must be 0, 5, 10 or 30.")
     return CustomNotification(
-        popup=bool(raw.get("popup", True)),
-        toast=bool(raw.get("toast", True)),
+        popup=_bool_field(raw.get("popup", True), f"{prefix} popup"),
+        toast=_bool_field(raw.get("toast", True), f"{prefix} toast"),
         sound_tone=tone,
         sound_seconds=sec,
-        repeat_until_ack=bool(raw.get("repeat_until_ack", False)),
+        repeat_until_ack=_bool_field(raw.get("repeat_until_ack", False), f"{prefix} repeat_until_ack"),
     )
 
 
@@ -232,7 +242,9 @@ def parse_alert(a: dict, stock: StockConfig, cfg: Config) -> Alert:
     if exp not in EXPIRATION_PRESETS:
         raise ValidationError(f"{stock.symbol}/{aid}: invalid expiration {exp!r}.")
     exp_at = a.get("expires_at")
-    if exp == "custom" and (not isinstance(exp_at, str) or not exp_at.strip()):
+    if exp == "open_ended":
+        exp_at = None
+    elif exp == "custom" and (not isinstance(exp_at, str) or not exp_at.strip()):
         raise ValidationError(f"{stock.symbol}/{aid}: custom expiration requires an ISO expires_at timestamp.")
     if exp_at is not None:
         if not isinstance(exp_at, str) or not exp_at.strip():
@@ -270,11 +282,11 @@ def parse_alert(a: dict, stock: StockConfig, cfg: Config) -> Alert:
         expiration=exp,
         expires_at=exp_at,
         session_scope=scope,
-        name=str(a.get("name", "") or ""),
-        message=str(a.get("message", "") or ""),
+        name="" if a.get("name") is None else str(a.get("name", "")),
+        message="" if a.get("message") is None else str(a.get("message", "")),
         priority=prio,
         custom_notification=custom_notif,
-        enabled=bool(a.get("enabled", True)),
+        enabled=_bool_field(a.get("enabled", True), f"{stock.symbol}/{aid} enabled"),
         label=label,
     )
 
@@ -317,18 +329,22 @@ def _parse_trade(d: dict, sym: str) -> Optional[TradeInfo]:
 def parse_stock(d: dict, cfg: Config) -> StockConfig:
     if not isinstance(d, dict):
         raise ValidationError("A stock entry is not an object.")
-    sym = str(d.get("symbol", "")).strip().upper()
+    raw_sym = d.get("symbol")
+    if not isinstance(raw_sym, str):
+        raise ValidationError(f"Bad ticker {raw_sym!r}.")
+    sym = raw_sym.strip().upper()
     if not SYMBOL_RE.match(sym):
-        raise ValidationError(f"Bad ticker {d.get('symbol')!r}.")
+        raise ValidationError(f"Bad ticker {raw_sym!r}.")
     cat = d.get("category", "WATCH")
     if cat not in CATEGORIES:
         raise ValidationError(f"{sym}: category must be BUY, HOLD, SELL or WATCH.")
     trade = _parse_trade(d, sym)
+    raw_nick = d.get("nickname")
     st = StockConfig(
         symbol=sym,
         category=cat,
-        nickname=str(d.get("nickname", "")),
-        noisy=bool(d.get("noisy", False)),
+        nickname="" if raw_nick is None else str(raw_nick),
+        noisy=_bool_field(d.get("noisy", False), f"{sym} noisy"),
         trade=trade,
     )
     alerts_raw = d.get("alerts")

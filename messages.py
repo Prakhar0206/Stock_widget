@@ -10,6 +10,7 @@ from positions import q2
 
 SOURCE_NAMES = {
     "finnhub": "Finnhub",
+    "finnhub_ws": "Finnhub (Live)",
     "mock": "Mock feed",
     "test": "Test",
     "yahoo_1m": "Yahoo 1m (Offline)",

@@ -12,6 +12,7 @@ import random
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Optional
+from zoneinfo import ZoneInfo
 
 DEFAULT_SEED = 20261014
 DEFAULT_OUTPUT = Path(__file__).resolve().parent.parent / "tests" / "data" / "sample_day.json"
@@ -85,10 +86,10 @@ def build_extended_hours_day(
     base = build_sample_day(seed=seed)
     rng = random.Random(seed + 1)
     y, m, d = day_start_et_date
-    # 2026-10-14 is EDT (UTC-4): 04:00 ET = 08:00 UTC, 09:30 ET = 13:30 UTC, 16:00 ET = 20:00 UTC
-    ph_start = datetime(y, m, d, 8, 0, tzinfo=timezone.utc)
-    rh_start = datetime(y, m, d, 13, 30, tzinfo=timezone.utc)
-    ah_start = datetime(y, m, d, 20, 0, tzinfo=timezone.utc)
+    et_tz = ZoneInfo("America/New_York")
+    ph_start = datetime(y, m, d, 4, 0, tzinfo=et_tz).astimezone(timezone.utc)
+    rh_start = datetime(y, m, d, 9, 30, tzinfo=et_tz).astimezone(timezone.utc)
+    ah_start = datetime(y, m, d, 16, 0, tzinfo=et_tz).astimezone(timezone.utc)
 
     extended = {}
     for sym, prev_c in base["prev_close"].items():

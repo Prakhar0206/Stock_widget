@@ -8,7 +8,7 @@ from decimal import Decimal
 from typing import Optional
 
 _CORP_SUFFIX_RE = re.compile(
-    r"(?:,|\s+-\s+|\s+)\s*"
+    r"(?:,|\s+&\s+|\s+-\s+|\s+)\s*"
     r"(?:"
     r"Incorporated|Inc\.?|Corporation|Corp\.?|Company|Co\.?|Limited|Ltd\.?|"
     r"P\.?L\.?C\.?|N\.?V\.?|S\.?A\.?|AG|SE|L\.?L\.?C\.?|L\.?P\.?|"
@@ -17,6 +17,7 @@ _CORP_SUFFIX_RE = re.compile(
     r")\.?$",
     re.IGNORECASE,
 )
+_TRAILING_CONJ_RE = re.compile(r"(?:\s+(?:&|and))\s*$", re.IGNORECASE)
 
 
 def clean_company_name(raw: Optional[str]) -> str:
@@ -29,6 +30,8 @@ def clean_company_name(raw: Optional[str]) -> str:
     cur = orig
     for _ in range(4):
         nxt = _CORP_SUFFIX_RE.sub("", cur).strip(" ,.-")
+        if nxt != cur:
+            nxt = _TRAILING_CONJ_RE.sub("", nxt).strip(" ,.-")
         if not nxt or nxt == cur:
             break
         cur = nxt
@@ -39,7 +42,6 @@ LABELS = ("BUY", "HOLD", "SELL", "WATCH", "RISK")
 DEFAULT_LABEL_BY_CATEGORY = {"BUY": "BUY", "HOLD": "HOLD", "SELL": "SELL", "WATCH": "WATCH"}
 
 PRIORITIES = ("LOW", "MEDIUM", "HIGH", "CUSTOM")
-PRIORITY_RANK = {"LOW": 0, "MEDIUM": 1, "HIGH": 2, "CUSTOM": 1}
 
 PRIMARY_OPERATORS = ("crossing", "crossing_up", "crossing_down", "greater_than", "less_than")
 CHANNEL_OPERATORS = ("entering_channel", "exiting_channel", "inside_channel", "outside_channel")

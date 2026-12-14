@@ -334,7 +334,7 @@ class MiniTrackerWindow(tk.Toplevel):
         self.inbox_btn.pack(side="left", fill="y")
         _bind_icon_button(self.inbox_btn, self._open_inbox)
 
-        self.center = tk.Label(self.header, text="Mini Tracker", font=FONT_UI,
+        self.center = tk.Label(self.header, text="Mini Tracker", font=self._ui_font,
                                bg=BG2, fg=FG)
         self.center.pack(side="left", expand=True)
 
@@ -641,7 +641,13 @@ class MiniTrackerWindow(tk.Toplevel):
             if not self._visible:
                 chip = self._chip(2 * self._row_h, bg=BG2)
                 chip.pack(fill="x")
-                tk.Label(chip, text="No stocks matching filter", font=("Segoe UI", 8),
+                if not rows:
+                    empty_txt = "No stocks in watchlist"
+                elif self._empty_by_deletion:
+                    empty_txt = "Selected stocks removed (click ⚙ Filter)"
+                else:
+                    empty_txt = "No stocks matching filter"
+                tk.Label(chip, text=empty_txt, font=("Segoe UI", 8),
                          bg=BG2, fg=MUTED).pack(fill="both", expand=True)
                 for it in (chip, *chip.winfo_children()):
                     _bind_drag(it, self._drag_start, self._drag_move, self._drag_end)
@@ -663,13 +669,13 @@ class MiniTrackerWindow(tk.Toplevel):
                     self._badges.append(badge_lbl)
                 price = _fmt_price(r.get("price"))
                 pct_padx_r = 10 if not has_any_badge else (0 if badge_lbl else badge_reserve)
-                pct_lbl = tk.Label(row, text=f"{arrow} {pct}", font=FONT_ROW, bg=row_bg,
+                pct_lbl = tk.Label(row, text=f"{arrow} {pct}", font=self._row_font, bg=row_bg,
                                    fg=pct_fg, width=pct_chars, anchor="e", bd=0, padx=0)
                 pct_lbl.pack(side="right", padx=(14, pct_padx_r))
-                sym_lbl = tk.Label(row, text=r["symbol"], font=FONT_ROW, bg=row_bg,
+                sym_lbl = tk.Label(row, text=r["symbol"], font=self._row_font, bg=row_bg,
                                    fg=FG, width=sym_chars, anchor="w", bd=0, padx=0)
                 sym_lbl.pack(side="left", padx=(10, 0))
-                price_lbl = tk.Label(row, text=price, font=FONT_ROW, bg=row_bg,
+                price_lbl = tk.Label(row, text=price, font=self._row_font, bg=row_bg,
                                      fg=price_fg, anchor="e", bd=0, padx=0)
                 price_lbl.pack(side="left", fill="x", expand=True, padx=(14, 0))
                 entry = {
@@ -931,12 +937,63 @@ class MiniTrackerWindow(tk.Toplevel):
 
         self._settings = MiniTrackerSettingsDialog(
             self, self._state(), self._get_rows,
-            on_apply=_apply)
+            on_apply=_apply,
+            alpha=min(0.96, max(0.85, float(self._alpha))))
 
     def set_opacity(self, alpha: float) -> None:
         self._alpha = max(0.5, min(1.0, float(alpha)))
         if not self._privacy_hidden and self.winfo_exists():
             apply_panel_style(self, self._alpha)
+        if self._settings and self._settings.winfo_exists():
+            try:
+                self._settings.set_opacity(min(0.96, max(0.85, float(self._alpha))))
+            except tk.TclError:
+                pass
+
+    def apply_look(self, look: dict) -> None:
+        """Apply opacity, font family, and font size updates live to Mini Tracker & open filter."""
+        if not isinstance(look, dict):
+            return
+        if "opacity" in look:
+            try:
+                self.set_opacity(float(look["opacity"]))
+            except (TypeError, ValueError):
+                pass
+        font_changed = False
+        raw_sz = look.get("size")
+        if raw_sz is not None:
+            try:
+                base_sz = int(raw_sz)
+                row_sz = max(8, min(14, base_sz - 2))
+                ui_sz = max(8, min(14, base_sz - 2))
+                pill_sz = max(7, min(13, base_sz - 3))
+                self._row_font.config(size=row_sz)
+                self._ui_font.config(size=ui_sz)
+                self._pill_font.config(size=pill_sz)
+                font_changed = True
+            except (TypeError, ValueError, tk.TclError):
+                pass
+        raw_fam = str(look.get("font") or "").strip()
+        if raw_fam:
+            try:
+                self._ui_font.config(family=raw_fam)
+                self._pill_font.config(family=raw_fam)
+                font_changed = True
+            except tk.TclError:
+                pass
+        if font_changed and self.winfo_exists():
+            self._header_h = max(HEADER_H, self._ui_font.metrics("linespace") + 12)
+            self._row_h = max(ROW_H, self._row_font.metrics("linespace") + 8)
+            try:
+                self.header.config(height=self._header_h)
+                self.body.config(yscrollincrement=self._row_h + ROW_GAP)
+                for w in self._row_widgets:
+                    w["frame"].config(height=self._row_h)
+            except tk.TclError:
+                pass
+            self._rendered_sig = None
+            if not self._privacy_hidden:
+                self.refresh()
 
     def _close(self):
         self.hide()
@@ -1195,7 +1252,13 @@ class MiniTrackerSettingsDialog(tk.Toplevel):
 
     def _update_count(self):
         n = sum(1 for v in self.vars.values() if v.get())
-        self.count_lbl.config(text=f"{n} of {len(self.vars)} selected" + (" (none = show all)" if n == 0 else ""))
+        total = len(self.vars)
+        if total == 0:
+            self.count_lbl.config(text="0 stocks in watchlist")
+        elif n == 0:
+            self.count_lbl.config(text=f"0 of {total} selected (Clear = show all)")
+        else:
+            self.count_lbl.config(text=f"{n} of {total} selected")
 
     def _toggle(self, *_):
         self._push()
