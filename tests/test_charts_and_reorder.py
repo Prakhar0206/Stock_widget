@@ -64,7 +64,10 @@ def _new_tk_root():
 # ---------------------------------------------------------------------------
 def test_charts_builtin_providers_and_dotted_tickers():
     assert charts.build_chart_url("aapl", "tradingview") == "https://www.tradingview.com/chart/?symbol=AAPL"
-    assert charts.build_chart_url("BRK.B", "yahoo") == "https://finance.yahoo.com/quote/BRK.B/chart"
+    assert charts.build_chart_url("BRK.B", "tradingview") == "https://www.tradingview.com/chart/?symbol=BRK.B"
+    assert charts.build_chart_url("BRK.B", "yahoo") == "https://finance.yahoo.com/quote/BRK-B/chart"
+    assert charts.build_chart_url("BRK.B", "finviz") == "https://finviz.com/quote.ashx?t=BRK-B"
+    assert charts.build_chart_url("KEY", "tradingview") == "https://www.tradingview.com/chart/?symbol=KEY"
     assert charts.build_chart_url("NVDA", "finviz") == "https://finviz.com/quote.ashx?t=NVDA"
     assert charts.build_chart_url("MSFT", "google") == "https://www.google.com/finance/?q=MSFT"
     # Unknown provider falls back to TradingView
@@ -88,7 +91,7 @@ def test_charts_custom_url_validation_and_blocked_symbols():
         with pytest.raises(ValueError):
             charts.validate_custom_chart_url(bad_tpl)
 
-    for bad_sym in ("", "FEED", "KEY", "TEST", "ALERTS", "AAPL; rm -rf", "AAPL/../../etc"):
+    for bad_sym in ("", "FEED", "TEST", "ALERTS", "..", "...", "AAPL; rm -rf", "AAPL/../../etc"):
         assert charts.build_chart_url(bad_sym, "tradingview") is None
 
 

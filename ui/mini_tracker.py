@@ -13,6 +13,7 @@ Always interactive and draggable; scrolls on long watchlists.
 """
 from __future__ import annotations
 
+import math
 import time
 import tkinter as tk
 import tkinter.font as tkfont
@@ -80,14 +81,32 @@ def _clamp_to_work_area(x, y, w, h):
     return max(l, min(x, r - w)), max(t, min(y, b - h))
 
 
+def _fmt_price(price) -> str:
+    if price is None:
+        return "--"
+    try:
+        p = float(price)
+    except (TypeError, ValueError):
+        return "--"
+    if not math.isfinite(p) or p <= 0:
+        return "--"
+    return f"{p:.2f}"
+
+
 def _fmt_row(price, pct):
     if pct is None:
         return "―", FLAT, "  --.--%"
-    if pct > 0:
-        return "▲", UP, f"{pct:+.2f}%"
-    if pct < 0:
-        return "▼", DOWN, f"{pct:+.2f}%"
-    return "―", FLAT, f"{0:.2f}%"
+    try:
+        pv = float(pct)
+    except (TypeError, ValueError):
+        return "―", FLAT, "  --.--%"
+    if not math.isfinite(pv):
+        return "―", FLAT, "  --.--%"
+    if abs(pv) < 0.005:
+        return "―", FLAT, "0.00%"
+    if pv > 0:
+        return "▲", UP, f"{pv:+.2f}%"
+    return "▼", DOWN, f"{pv:+.2f}%"
 
 
 def rounded_rect_points(x1, y1, x2, y2, r):
@@ -240,8 +259,11 @@ class MiniTrackerWindow(tk.Toplevel):
         self._privacy_hidden = bool(hidden)
         self._placed = False
         self._body_h = self._content_h = 0
+        self._ui_font = tkfont.Font(self, family=FONT_UI[0], size=FONT_UI[1], weight="bold")
         self._row_font = tkfont.Font(self, family=FONT_ROW[0], size=FONT_ROW[1])
         self._pill_font = tkfont.Font(self, family=FONT_PILL[0], size=FONT_PILL[1], weight="bold")
+        self._header_h = max(HEADER_H, self._ui_font.metrics("linespace") + 12)
+        self._row_h = max(ROW_H, self._row_font.metrics("linespace") + 8)
         self._current_width: int = WIDTH
         self._sym_chars: int = 5
         self._pct_chars: int = 9
@@ -265,7 +287,7 @@ class MiniTrackerWindow(tk.Toplevel):
         self.shell.pack(fill="both", expand=True)
         self._build_header()
         self.body = tk.Canvas(self.shell, bg=BG, highlightthickness=0, bd=0,
-                              yscrollincrement=ROW_H + ROW_GAP, width=WIDTH - 2 - 2 * PAD, height=ROW_H)
+                              yscrollincrement=self._row_h + ROW_GAP, width=WIDTH - 2 - 2 * PAD, height=self._row_h)
         self.body.pack(fill="x", padx=PAD, pady=(0, PAD))
         self.rows_frame = tk.Frame(self.body, bg=BG)
         self._rows_win = self.body.create_window((0, 0), window=self.rows_frame, anchor="nw",
@@ -299,7 +321,7 @@ class MiniTrackerWindow(tk.Toplevel):
 
     # -- header
     def _build_header(self):
-        self.header = tk.Frame(self.shell, bg=BG2, height=HEADER_H, highlightthickness=1,
+        self.header = tk.Frame(self.shell, bg=BG2, height=self._header_h, highlightthickness=1,
                                highlightbackground=BORDER, highlightcolor=BORDER)
         self.header.pack(fill="x", padx=PAD, pady=(PAD, ROW_GAP))
         self.header.pack_propagate(False)
@@ -366,7 +388,7 @@ class MiniTrackerWindow(tk.Toplevel):
     # -- sizing / positioning
     def _layout_metrics(self, visible: list[dict], overflow: bool = False) -> tuple[int, int, int, int]:
         sym_chars = max(5, max((len(str(r.get("symbol") or "")) for r in visible), default=5))
-        prices = [f"{r['price']:.2f}" if r.get("price") is not None else "--" for r in visible]
+        prices = [_fmt_price(r.get("price")) for r in visible]
         price_chars = max(6, max((len(p) for p in prices), default=6))
         pct_strs = [
             f"{arrow} {pct}"
@@ -385,17 +407,21 @@ class MiniTrackerWindow(tk.Toplevel):
 
         row_inner = 10 + sym_w + 14 + price_w + 14 + pct_w + (badge_reserve if badges else 10)
         chrome = 2 + 2 * PAD + 2 + (INDICATOR_W if overflow else 0)
-        win_w = max(MIN_WIDTH + (INDICATOR_W if overflow else 0), row_inner + chrome)
+        hdr_min = self._ui_font.measure("Mini Tracker") + self._ui_font.measure("🔔⚙✕") + 52
+        base_min = max(MIN_WIDTH, hdr_min)
+        win_w = max(base_min + (INDICATOR_W if overflow else 0), row_inner + chrome)
         return int(win_w), sym_chars, pct_chars, badge_reserve
 
     def _measure(self, x, y, width=None):
         """-> (body_h, content_h, total_h); body is capped to the monitor's work area."""
         n = len(self._visible)
         w = int(width or self._current_width or WIDTH)
-        content_h = n * (ROW_H + ROW_GAP) - ROW_GAP if n else 2 * ROW_H
-        chrome = 2 + PAD + HEADER_H + ROW_GAP + PAD
-        l, t, r, b = _work_area_for_rect(x, y, w, chrome + min(content_h, 2 * ROW_H))
-        max_body = max(2 * ROW_H, (b - t) - 8 - chrome)
+        row_h = self._row_h
+        hdr_h = self._header_h
+        content_h = n * (row_h + ROW_GAP) - ROW_GAP if n else 2 * row_h
+        chrome = 2 + PAD + hdr_h + ROW_GAP + PAD
+        l, t, r, b = _work_area_for_rect(x, y, w, chrome + min(content_h, 2 * row_h))
+        max_body = max(2 * row_h, (b - t) - 8 - chrome)
         body_h = min(content_h, max_body)
         return body_h, content_h, chrome + body_h
 
@@ -481,8 +507,9 @@ class MiniTrackerWindow(tk.Toplevel):
             rows = [r for r in rows if (r.get("category") or "").upper() == cat]
         return rows                                   # no cap: show everything that matches
 
-    def _chip(self, height=ROW_H, bg=BG2):
-        f = tk.Frame(self.rows_frame, bg=bg, height=height, highlightthickness=1,
+    def _chip(self, height=None, bg=BG2):
+        h = self._row_h if height is None else height
+        f = tk.Frame(self.rows_frame, bg=bg, height=h, highlightthickness=1,
                      highlightbackground=BORDER, highlightcolor=BORDER)
         f.pack_propagate(False)
         return f
@@ -514,6 +541,7 @@ class MiniTrackerWindow(tk.Toplevel):
             self._last_prices.clear()
         elif any_disabled:
             self._tick_flash.clear()
+            self._last_prices.clear()
         else:
             for sym in list(self._last_prices):
                 if sym not in live_syms:
@@ -592,14 +620,16 @@ class MiniTrackerWindow(tk.Toplevel):
             for w, r in zip(self._row_widgets, self._visible):
                 arrow, color, pct = _fmt_row(r.get("price"), r.get("change_pct"))
                 row_bg = FLASH_BG if r.get("flashing") else BG2
-                tf_dir = None if r.get("flashing") else active_tfs.get(r["symbol"])
-                price_fg = TICK_FLASH_UP if tf_dir == "up" else (TICK_FLASH_DOWN if tf_dir == "down" else FG)
-                price = f"{r['price']:.2f}" if r.get("price") is not None else "--"
+                is_stale = bool(r.get("stale") or r.get("color") == "amber")
+                tf_dir = None if (r.get("flashing") or is_stale) else active_tfs.get(r["symbol"])
+                price_fg = AMBER if is_stale else (TICK_FLASH_UP if tf_dir == "up" else (TICK_FLASH_DOWN if tf_dir == "down" else FG))
+                pct_fg = AMBER if (is_stale and color != FLAT) else color
+                price = _fmt_price(r.get("price"))
                 w["symbol"] = r["symbol"]
                 w["frame"].config(bg=row_bg)
                 w["sym_lbl"].config(text=r["symbol"], width=sym_chars, bg=row_bg, fg=FG)
                 w["price_lbl"].config(text=price, bg=row_bg, fg=price_fg)
-                w["pct_lbl"].config(text=f"{arrow} {pct}", width=pct_chars, bg=row_bg, fg=color)
+                w["pct_lbl"].config(text=f"{arrow} {pct}", width=pct_chars, bg=row_bg, fg=pct_fg)
                 if w["badge_lbl"] is not None:
                     w["badge_lbl"].config(text=f"[{r['alert']}]", bg=row_bg, fg=AMBER)
                     self._badges.append(w["badge_lbl"])
@@ -609,7 +639,7 @@ class MiniTrackerWindow(tk.Toplevel):
             self._badges = []
             self._row_widgets = []
             if not self._visible:
-                chip = self._chip(2 * ROW_H, bg=BG2)
+                chip = self._chip(2 * self._row_h, bg=BG2)
                 chip.pack(fill="x")
                 tk.Label(chip, text="No stocks matching filter", font=("Segoe UI", 8),
                          bg=BG2, fg=MUTED).pack(fill="both", expand=True)
@@ -618,8 +648,10 @@ class MiniTrackerWindow(tk.Toplevel):
             for i, r in enumerate(self._visible):
                 arrow, color, pct = _fmt_row(r.get("price"), r.get("change_pct"))
                 row_bg = FLASH_BG if r.get("flashing") else BG2
-                tf_dir = None if r.get("flashing") else active_tfs.get(r["symbol"])
-                price_fg = TICK_FLASH_UP if tf_dir == "up" else (TICK_FLASH_DOWN if tf_dir == "down" else FG)
+                is_stale = bool(r.get("stale") or r.get("color") == "amber")
+                tf_dir = None if (r.get("flashing") or is_stale) else active_tfs.get(r["symbol"])
+                price_fg = AMBER if is_stale else (TICK_FLASH_UP if tf_dir == "up" else (TICK_FLASH_DOWN if tf_dir == "down" else FG))
+                pct_fg = AMBER if (is_stale and color != FLAT) else color
                 row = self._chip(bg=row_bg)
                 row.pack(fill="x", pady=(ROW_GAP if i else 0, 0))
                 badge_lbl = None
@@ -629,10 +661,10 @@ class MiniTrackerWindow(tk.Toplevel):
                                          bg=row_bg, fg=AMBER, bd=0, padx=2)
                     badge_lbl.pack(side="right", padx=(8, 10))
                     self._badges.append(badge_lbl)
-                price = f"{r['price']:.2f}" if r.get("price") is not None else "--"
+                price = _fmt_price(r.get("price"))
                 pct_padx_r = 10 if not has_any_badge else (0 if badge_lbl else badge_reserve)
                 pct_lbl = tk.Label(row, text=f"{arrow} {pct}", font=FONT_ROW, bg=row_bg,
-                                   fg=color, width=pct_chars, anchor="e", bd=0, padx=0)
+                                   fg=pct_fg, width=pct_chars, anchor="e", bd=0, padx=0)
                 pct_lbl.pack(side="right", padx=(14, pct_padx_r))
                 sym_lbl = tk.Label(row, text=r["symbol"], font=FONT_ROW, bg=row_bg,
                                    fg=FG, width=sym_chars, anchor="w", bd=0, padx=0)
@@ -843,6 +875,14 @@ class MiniTrackerWindow(tk.Toplevel):
         if hidden:
             self._drag = None
             self._dragging = False
+            self._tick_flash.clear()
+            self._last_prices.clear()
+            if self._tick_flash_job is not None:
+                try:
+                    self.after_cancel(self._tick_flash_job)
+                except Exception:
+                    pass
+                self._tick_flash_job = None
             self._hide_row_popover()
             self._hide_alert_tooltip()
             self._sync_flash_timer()
@@ -957,7 +997,9 @@ class MiniTrackerSettingsDialog(tk.Toplevel):
         sel = set(state.get("selected_symbols") or [])
         rows = get_rows() or []
 
-        hdr = tk.Frame(card, bg=BG2, height=HEADER_H, highlightthickness=1,
+        ui_f = tkfont.Font(self, family=FONT_UI[0], size=FONT_UI[1], weight="bold")
+        hdr_h = max(HEADER_H, ui_f.metrics("linespace") + 12)
+        hdr = tk.Frame(card, bg=BG2, height=hdr_h, highlightthickness=1,
                        highlightbackground=BORDER, highlightcolor=BORDER)
         hdr.pack(fill="x", padx=PAD, pady=(PAD, 6))
         hdr.pack_propagate(False)

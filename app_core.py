@@ -185,6 +185,7 @@ class AppController:
         self._queued_wake_since: Optional[datetime] = None
         self._buffered_ticks: list[tuple[list, datetime]] = []
         self._replaying_buffer: bool = False
+        self._skip_proximity_replay: bool = False
         self._syncing_ack: bool = False
         self._state_lock = threading.RLock()
         if not isinstance(self.engine.state.get("unacked_alerts"), list):
@@ -204,7 +205,7 @@ class AppController:
         self.on_look_changed: Optional[Callable[[dict], None]] = None
         self.on_ws_setting_changed: Optional[Callable[[bool], None]] = None
         self.on_symbols_changed: Optional[Callable[[], None]] = None
-        self._proximity_notified: set[tuple[str, str]] = set()
+        self._proximity_notified: set[tuple[str, str]] = self._load_proximity_state()
         add_ack = getattr(self.notifier, "add_ack_listener", None)
         if callable(add_ack):
             add_ack(self.acknowledge_live_events)
@@ -363,6 +364,7 @@ class AppController:
             cur["notification"] = bool(notification)
         if not cur["enabled"] or cur["threshold_pct"] != old_thresh:
             self._proximity_notified.clear()
+            self._sync_proximity_state()
         self.engine.state["proximity_alerts"] = dict(cur)
         self._save_state()
         return cur
@@ -380,11 +382,34 @@ class AppController:
         self._notify_quote_listeners()
         return on
 
+    def _load_proximity_state(self) -> set[tuple[str, str]]:
+        raw = self.engine.state.get("proximity_notified")
+        out: set[tuple[str, str]] = set()
+        if isinstance(raw, list):
+            for entry in raw:
+                if (
+                    isinstance(entry, (list, tuple))
+                    and len(entry) == 2
+                    and isinstance(entry[0], str)
+                    and isinstance(entry[1], str)
+                    and entry[0].strip()
+                    and entry[1].strip()
+                ):
+                    out.add((entry[0].strip().upper(), entry[1].strip()))
+        return out
+
+    def _sync_proximity_state(self) -> None:
+        self.engine.state["proximity_notified"] = sorted([s, a] for s, a in self._proximity_notified)
+        self._state_dirty = True
+
     def _clear_proximity_for(self, symbol: str, alert_id: Optional[str] = None) -> None:
+        before = len(self._proximity_notified)
         if alert_id is None:
             self._proximity_notified = {k for k in self._proximity_notified if k[0] != symbol}
         else:
             self._proximity_notified.discard((symbol, alert_id))
+        if len(self._proximity_notified) != before:
+            self._sync_proximity_state()
 
     @staticmethod
     def _proximity_target_for_alert(
@@ -435,7 +460,9 @@ class AppController:
         fired_alert_ids: set[str],
     ) -> int:
         for aid in fired_alert_ids:
-            self._proximity_notified.discard((stock.symbol, aid))
+            if (stock.symbol, aid) in self._proximity_notified:
+                self._proximity_notified.discard((stock.symbol, aid))
+                self._sync_proximity_state()
         if session == Session.CLOSED or tick.price is None or tick.price <= 0:
             return 0
         prefs = self.get_proximity_alert_settings()
@@ -449,6 +476,7 @@ class AppController:
         now_utc = _to_utc(now)
         extended = getattr(self.cfg, "extended_hours", True)
         sent = 0
+        changed = False
         for a in stock.alerts:
             key = (stock.symbol, a.id)
             if a.id in fired_alert_ids or not a.enabled or a.operator in MOVING_OPERATORS:
@@ -465,12 +493,21 @@ class AppController:
             if res is None:
                 continue
             target_p, dist_pct = res
+            eff_reset = reset_band
+            if a.operator in ("exiting_channel", "outside_channel"):
+                _, bnds, _, _ = resolve_alert_targets(stock, a, prev_close=eff_pc)
+                if bnds is not None:
+                    lo_p, hi_p = bnds
+                    if lo_p > 0 and hi_p > lo_p and target_p > 0:
+                        half_pct = ((hi_p - lo_p) / Decimal(2)) / target_p * Decimal(100)
+                        if half_pct <= eff_reset:
+                            eff_reset = half_pct * Decimal("0.85")
             if key in self._proximity_notified:
-                if dist_pct > reset_band:
+                if dist_pct > eff_reset:
                     self._proximity_notified.discard(key)
+                    changed = True
                 continue
             if Decimal(0) < dist_pct <= thresh:
-                self._proximity_notified.add(key)
                 op_lbl = OPERATOR_LABELS.get(a.operator, a.operator)
                 name_part = f" ({a.name})" if a.name else ""
                 title = f"{stock.symbol} approaching alert (${q2(target_p):.2f})"
@@ -482,7 +519,11 @@ class AppController:
                     toast=prefs["notification"],
                     now=now,
                 ):
+                    self._proximity_notified.add(key)
+                    changed = True
                     sent += 1
+        if changed:
+            self._sync_proximity_state()
         return sent
 
     def get_chart_settings(self) -> dict:
@@ -908,7 +949,8 @@ class AppController:
                         cleaned_name = t_name.strip()
                         row.company_name = cleaned_name
                         ss["company_name"] = cleaned_name
-                    self._check_proximity_alerts(stock, t, session, now, {ev.alert_id for ev in stock_events})
+                    if not getattr(self, "_skip_proximity_replay", False):
+                        self._check_proximity_alerts(stock, t, session, now, {ev.alert_id for ev in stock_events})
                 if session == Session.REGULAR and t.price > 0 and not row.paused:
                     last_reg_map = self.engine.state.get("last_regular")
                     if not isinstance(last_reg_map, dict):
@@ -1277,6 +1319,15 @@ class AppController:
             return False
         return self.engine.alert_state(symbol, alert_id).get("state") in (DONE, EXPIRED)
 
+    def _tick_for_registration(self, symbol: str) -> Optional[PriceTick]:
+        row_tick = (self.rows.get(symbol) or RowState()).tick
+        if row_tick is not None and row_tick.price is not None and row_tick.price > 0:
+            return row_tick
+        seed = self.seed_tick_for(symbol)
+        if seed is not None and seed.price is not None and seed.price > 0:
+            return seed
+        return row_tick
+
     def rearm_alert(self, symbol: str, alert_id: str, now: Optional[datetime] = None) -> bool:
         stock = self.wl.get(symbol)
         if stock is None:
@@ -1296,7 +1347,7 @@ class AppController:
         self._commit(cand)
         committed_stock = self.wl.get(symbol)
         committed_alert = next(a for a in committed_stock.alerts if a.id == alert_id)
-        tick = (self.rows.get(symbol) or RowState()).tick
+        tick = self._tick_for_registration(symbol)
         sess = self.session(t_now)
         self.engine.register_alert(committed_stock, committed_alert, tick, t_now, choice="wait_cross", session=sess)
         self._clear_proximity_for(symbol, alert_id)
@@ -1447,10 +1498,13 @@ class AppController:
                     self._save_state()
                     if buffered:
                         self._replaying_buffer = True
+                        n_buf = len(buffered)
                         try:
-                            for b_ticks, b_now in buffered:
+                            for idx, (b_ticks, b_now) in enumerate(buffered):
+                                self._skip_proximity_replay = (idx < n_buf - 1)
                                 self._process_ticks_now(b_ticks, b_now)
                         finally:
+                            self._skip_proximity_replay = False
                             self._replaying_buffer = False
                     return
                 self._set_pending_catchup_since(None)
@@ -1483,10 +1537,13 @@ class AppController:
                     self._apply_offline_catchup(filtered_bars, done_now)
                 if buffered:
                     self._replaying_buffer = True
+                    n_buf = len(buffered)
                     try:
-                        for b_ticks, b_now in buffered:
+                        for idx, (b_ticks, b_now) in enumerate(buffered):
+                            self._skip_proximity_replay = (idx < n_buf - 1)
                             self._process_ticks_now(b_ticks, b_now)
                     finally:
+                        self._skip_proximity_replay = False
                         self._replaying_buffer = False
                 self._touch_active(covered_until)
                 self._save_state()
@@ -1510,11 +1567,13 @@ class AppController:
         if not offline_events:
             return []
         for ev in offline_events:
+            self._proximity_notified.discard((ev.symbol, ev.alert_id))
             try:
                 self.store.log_alert(ev)
             except OSError:
                 log.exception("could not write offline alert log")
             self._record_unacked_event(ev)
+        self._sync_proximity_state()
         self._save_state()
         self._notify_inbox_listeners()
         self._notify_quote_listeners()
@@ -1699,12 +1758,13 @@ class AppController:
         target.enabled = bool(enabled)
         now = self.now_fn()
         cur_state = self.engine.alert_state(symbol, alert_id).get("state")
-        if target.enabled and cur_state in (DONE, EXPIRED):
+        exp_dt = _parse_iso_utc(target.expires_at)
+        if target.enabled and (cur_state in (DONE, EXPIRED) or (exp_dt is not None and _to_utc(now) >= exp_dt)):
             self._refresh_expiration_on_rearm(target, now)
         self._commit(cand)
         committed_stock = self.wl.get(symbol)
         committed_alert = next(a for a in committed_stock.alerts if a.id == alert_id)
-        tick = (self.rows.get(symbol) or RowState()).tick
+        tick = self._tick_for_registration(symbol)
         sess = self.session(now)
         self.engine.register_alert(committed_stock, committed_alert, tick, now, choice="wait_cross", session=sess)
         self._clear_proximity_for(symbol, alert_id)
@@ -1856,6 +1916,9 @@ class AppController:
         if "widget_position" in self.engine.state:
             self.engine.state.pop("widget_position", None)
             self._save_state()
+        cur_look = dict(getattr(self.cfg, "look", None) or {})
+        if cur_look.get("pos_x") is not None or cur_look.get("pos_y") is not None:
+            self.update_config(look={"pos_x": None, "pos_y": None})
 
     def add_quote_listener(self, fn: Callable) -> None:
         if fn not in self._quote_listeners:
@@ -2028,14 +2091,18 @@ class AppController:
                 elif isinstance(v, (tuple, list)) and len(v) == 2:
                     s_v, e_v = v
                     if isinstance(s_v, dtime) and isinstance(e_v, dtime):
-                        raw["quiet_hours_ist"] = {"start": s_v.strftime("%H:%M"), "end": e_v.strftime("%H:%M")}
+                        s_t, e_t = s_v, e_v
                     else:
                         s_t = datetime.strptime(str(s_v).strip(), "%H:%M").time()
                         e_t = datetime.strptime(str(e_v).strip(), "%H:%M").time()
-                        raw["quiet_hours_ist"] = {"start": s_t.strftime("%H:%M"), "end": e_t.strftime("%H:%M")}
+                    if s_t == e_t:
+                        raise ValueError("Quiet Hours start and end times must be different.")
+                    raw["quiet_hours_ist"] = {"start": s_t.strftime("%H:%M"), "end": e_t.strftime("%H:%M")}
                 elif isinstance(v, dict):
                     s_t = datetime.strptime(str(v.get("start", "")).strip(), "%H:%M").time()
                     e_t = datetime.strptime(str(v.get("end", "")).strip(), "%H:%M").time()
+                    if s_t == e_t:
+                        raise ValueError("Quiet Hours start and end times must be different.")
                     raw["quiet_hours_ist"] = {"start": s_t.strftime("%H:%M"), "end": e_t.strftime("%H:%M")}
                 else:
                     raise ValueError("Invalid Quiet Hours format. Use HH:MM.")
@@ -2043,6 +2110,8 @@ class AppController:
                 if not isinstance(v, dict):
                     raise ValueError("look must be an object")
                 lk = dict(raw.get("look") or {})
+                lk.pop("time_font", None)
+                lk.pop("time_format", None)
                 for lk_k, lk_v in v.items():
                     if lk_k == "opacity":
                         op = float(lk_v)
@@ -2079,7 +2148,12 @@ class AppController:
         if poll_s <= 0:
             raise ValueError("poll_seconds must be positive.")
         if calls_per_minute(max_sym, poll_s) > max_calls_per_minute(n_keys):
-            raw["poll_seconds"] = max(60, min_poll_seconds(max_sym, n_keys))
+            if "poll_seconds" in patch:
+                raise ValueError(
+                    f"poll_seconds={poll_s} exceeds rate budget for {max_sym} symbols and {n_keys} key(s) "
+                    f"(minimum {min_poll_seconds(max_sym, n_keys)}s)."
+                )
+            raw["poll_seconds"] = min_poll_seconds(max_sym, n_keys)
         elif "api_keys" in patch and poll_s == 60 and n_keys >= 4:
             if calls_per_minute(max_sym, 15) <= max_calls_per_minute(n_keys):
                 raw["poll_seconds"] = 15

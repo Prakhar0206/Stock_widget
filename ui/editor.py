@@ -12,7 +12,6 @@ from typing import Callable, Optional
 
 from engine import (
     compute_expires_at,
-    default_alert_message,
     resolve_alert_targets,
 )
 from market_clock import IST
@@ -56,6 +55,7 @@ from ui.common import (
     label,
     menu,
     parse_dec,
+    set_transient_if_mapped,
 )
 from watchlist import parse_alert
 
@@ -172,6 +172,7 @@ class ChoiceDialog(tk.Toplevel):
     def __init__(self, master, text: str, on_choice: Callable[[Optional[str]], None]):
         super().__init__(master, bg=BG)
         self.title("Alert condition already met")
+        set_transient_if_mapped(self, master)
         self.attributes("-topmost", True)
         self._cb, self._done = on_choice, False
         label(self, text, wraplength=360, justify="left").pack(padx=16, pady=(14, 8))
@@ -183,6 +184,11 @@ class ChoiceDialog(tk.Toplevel):
         self.protocol("WM_DELETE_WINDOW", lambda: self._finish(None))
         self.bind("<Escape>", lambda e: self._finish(None))
         place_near_widget(self, master)
+        self.lift()
+        try:
+            self.focus_force()
+        except tk.TclError:
+            pass
         self.grab_set()
 
     def _finish(self, choice):
@@ -216,6 +222,7 @@ class AlertDialog(tk.Toplevel):
         self._msg_dirty = bool(alert and alert.message.strip())
 
         self.title(("Edit alert" if alert else "Create alert") + f" · {symbol}")
+        set_transient_if_mapped(self, master)
         self.attributes("-topmost", True)
         self.configure(bg=BG, highlightthickness=1, highlightbackground="#444444")
 
@@ -232,6 +239,8 @@ class AlertDialog(tk.Toplevel):
         init_mode = a.condition_mode if a else "price"
         self.v_cmode = tk.StringVar(value=_MODE_CHOICES.get(init_mode, "Price ($)"))
         init_op = a.operator if a else "crossing"
+        self._last_cmode: str = init_mode
+        self._last_op: str = init_op
         self.v_op = tk.StringVar(value=OPERATOR_LABELS.get(init_op, "Crossing"))
         self.v_pct_base = tk.StringVar(value=PCT_BASE_LABELS.get(a.pct_base if a else "auto", PCT_BASE_LABELS["auto"]))
         self.v_ref_price = tk.StringVar(value="" if (not a or a.ref_price is None) else str(a.ref_price))
@@ -302,8 +311,17 @@ class AlertDialog(tk.Toplevel):
         self._show_view(self.f_main)
         self._sync_default_message()
         self._refresh_layout()
-        self.bind("<Escape>", lambda _e: self.destroy())
+        self.bind("<Escape>", self._on_escape)
         place_near_widget(self, master)
+
+    def _on_escape(self, _e=None) -> str:
+        if self.f_msg.winfo_manager():
+            self._cancel_msg_subview()
+        elif self.f_notif.winfo_manager():
+            self._cancel_notif_subview()
+        else:
+            self.destroy()
+        return "break"
 
     # ---- context helpers -------------------------------------------------------------------
     def _cur_symbol(self) -> str:
@@ -625,36 +643,117 @@ class AlertDialog(tk.Toplevel):
         self._refresh_layout()
 
     def _on_cmode_changed(self, *_):
-        if self.existing is None:
-            if self._cmode_key() == "pct":
-                self.v_val.set("2.0")
-                self.v_lower.set("-2.0")
-                self.v_upper.set("2.0")
+        new_cmode = self._cmode_key()
+        prev_cmode = getattr(self, "_last_cmode", new_cmode)
+        if new_cmode != prev_cmode:
+            self._last_cmode = new_cmode
+            stock = self._cur_stock()
+            tick = self._cur_tick()
+            pc = tick.prev_close if tick else None
+            live = tick.price if (tick and tick.price > 0) else None
+            custom_ref = None
+            if self._pct_base_key() == "custom":
+                try:
+                    custom_ref = parse_dec(self.v_ref_price.get(), "ref")
+                except Exception:
+                    custom_ref = None
+            base, _ = resolve_pct_base(stock, self._pct_base_key(), prev_close=pc, ref_price=custom_ref)
+            if new_cmode == "pct":
+                converted = None
+                if prev_cmode == "price" and base is not None and base > 0:
+                    try:
+                        val_p = parse_dec(self.v_val.get(), "Price")
+                        pct_v = pct_from_price(base, val_p)
+                        if pct_v is not None:
+                            converted = f"{q2(pct_v).normalize()}"
+                    except Exception:
+                        converted = None
+                self.v_val.set(converted if converted is not None else "2.0")
+                conv_lo = conv_hi = None
+                if prev_cmode == "price" and base is not None and base > 0:
+                    try:
+                        lo_p = parse_dec(self.v_lower.get(), "Lower")
+                        hi_p = parse_dec(self.v_upper.get(), "Upper")
+                        plo = pct_from_price(base, lo_p)
+                        phi = pct_from_price(base, hi_p)
+                        if plo is not None and phi is not None:
+                            conv_lo = f"{q2(plo).normalize()}"
+                            conv_hi = f"{q2(phi).normalize()}"
+                    except Exception:
+                        conv_lo = conv_hi = None
+                self.v_lower.set(conv_lo if conv_lo is not None else "-2.0")
+                self.v_upper.set(conv_hi if conv_hi is not None else "2.0")
             else:
-                tick = self._cur_tick()
-                pstr = f"{q2(tick.price):.2f}" if (tick and tick.price > 0) else ""
-                self.v_val.set(pstr)
-                self.v_lower.set(pstr)
-                self.v_upper.set(pstr)
+                pstr = f"{q2(live):.2f}" if live is not None else ""
+                converted = None
+                if prev_cmode == "pct" and base is not None and base > 0:
+                    try:
+                        pct_v = parse_dec(self.v_val.get(), "Percent")
+                        px_v = price_from_pct(base, pct_v)
+                        if px_v is not None and px_v > 0:
+                            converted = f"{q2(px_v):.2f}"
+                    except Exception:
+                        converted = None
+                self.v_val.set(converted if converted is not None else pstr)
+                conv_lo = conv_hi = None
+                if prev_cmode == "pct" and base is not None and base > 0:
+                    try:
+                        lo_pct = parse_dec(self.v_lower.get(), "Lower")
+                        hi_pct = parse_dec(self.v_upper.get(), "Upper")
+                        lpx = price_from_pct(base, lo_pct)
+                        hpx = price_from_pct(base, hi_pct)
+                        if lpx is not None and hpx is not None and lpx > 0 and hpx > 0:
+                            conv_lo = f"{q2(lpx):.2f}"
+                            conv_hi = f"{q2(hpx):.2f}"
+                    except Exception:
+                        conv_lo = conv_hi = None
+                if conv_lo is not None and conv_hi is not None:
+                    self.v_lower.set(conv_lo)
+                    self.v_upper.set(conv_hi)
+                elif self._op_key() in CHANNEL_OPERATORS and live is not None:
+                    self.v_lower.set(f"{q2(live * Decimal('0.98')):.2f}")
+                    self.v_upper.set(f"{q2(live * Decimal('1.02')):.2f}")
+                else:
+                    self.v_lower.set(pstr)
+                    self.v_upper.set(pstr)
         self._sync_default_message()
         self._refresh_layout()
 
     def _on_op_changed(self, *_):
         op = self._op_key()
+        prev_op = getattr(self, "_last_op", op)
         if op in ("moving_up_pct", "moving_down_pct"):
             self.v_cmode.set("Percent (%)")
-            if self.existing is None:
+            if self.existing is None or prev_op not in ("moving_up_pct", "moving_down_pct"):
                 self.v_val.set("2.0")
         elif op in ("moving_up", "moving_down"):
             self.v_cmode.set("Price ($)")
-            if self.existing is None:
+            if self.existing is None or prev_op not in ("moving_up", "moving_down"):
                 self.v_val.set("2.00")
-        elif op in CHANNEL_OPERATORS and self.existing is None:
+        elif op in CHANNEL_OPERATORS:
             tick = self._cur_tick()
-            if self._cmode_key() == "price" and tick and tick.price > 0:
-                p = tick.price
-                self.v_lower.set(f"{q2(p * Decimal('0.98')):.2f}")
-                self.v_upper.set(f"{q2(p * Decimal('1.02')):.2f}")
+            cmode = self._cmode_key()
+            lo_blank = not self.v_lower.get().strip()
+            hi_blank = not self.v_upper.get().strip()
+            same_bounds = self.v_lower.get().strip() == self.v_upper.get().strip()
+            if lo_blank or hi_blank or (prev_op not in CHANNEL_OPERATORS and same_bounds):
+                if cmode == "price" and tick and tick.price > 0:
+                    p = tick.price
+                    self.v_lower.set(f"{q2(p * Decimal('0.98')):.2f}")
+                    self.v_upper.set(f"{q2(p * Decimal('1.02')):.2f}")
+                elif cmode == "pct":
+                    self.v_lower.set("-2.0")
+                    self.v_upper.set("2.0")
+        else:
+            tick = self._cur_tick()
+            cmode = self._cmode_key()
+            if not self.v_val.get().strip() or prev_op in MOVING_OPERATORS:
+                if cmode == "price" and tick and tick.price > 0:
+                    self.v_val.set(f"{q2(tick.price):.2f}")
+                elif cmode == "pct":
+                    self.v_val.set("2.0")
+        self._last_op = op
+        self._last_cmode = self._cmode_key()
         self._sync_default_message()
         self._refresh_layout()
 
@@ -663,10 +762,14 @@ class AlertDialog(tk.Toplevel):
         self._update_preview()
 
     def _nudge(self, direction: int) -> None:
+        raw = self.v_val.get().strip().replace(",", "")
         try:
-            cur = Decimal(self.v_val.get().strip())
+            cur = Decimal(raw)
         except Exception:
-            cur = Decimal(0)
+            cur = None
+        if cur is None or not cur.is_finite():
+            tick = self._cur_tick()
+            cur = tick.price if (self._cmode_key() == "price" and tick and tick.price > 0) else Decimal(0)
         if self._cmode_key() == "pct":
             step = Decimal("0.5")
         else:
@@ -705,8 +808,13 @@ class AlertDialog(tk.Toplevel):
 
     def _apply_msg_subview(self) -> None:
         self._msg_snapshot = None
-        self.v_msg_text = self.txt_msg.get("1.0", "end-1c").strip()
-        self._msg_dirty = bool(self.v_msg_text)
+        txt = self.txt_msg.get("1.0", "end-1c").strip()
+        if not txt or (not self._msg_dirty and txt == self._preview_default_message().strip()):
+            self.v_msg_text = ""
+            self._msg_dirty = False
+        else:
+            self.v_msg_text = txt
+            self._msg_dirty = True
         self._refresh_layout()
         self._show_view(self.f_main)
 
@@ -887,7 +995,15 @@ class AlertDialog(tk.Toplevel):
                     except Exception:
                         bits.append(f"base: {base_lbl} (${q2(base):.2f})")
                 else:
-                    bits.append("vs prev close (resolves when market quote loads)")
+                    pb = self._pct_base_key()
+                    if pb == "buy_price":
+                        bits.append("Set a Buy Price for this stock first")
+                    elif pb == "sell_price":
+                        bits.append("Set a Sell Price for this stock first")
+                    elif pb == "custom":
+                        bits.append("Enter a custom reference price above 0")
+                    else:
+                        bits.append("vs prev close (resolves when market quote loads)")
             else:
                 base, base_lbl = resolve_pct_base(stock, "auto", prev_close=pc)
                 if base is not None and base > 0 and op not in CHANNEL_OPERATORS:
@@ -966,10 +1082,8 @@ class AlertDialog(tk.Toplevel):
             }
 
         alert = parse_alert(d, stock, self.ctrl.cfg)
-        tick = self._cur_tick()
-        pc = tick.prev_close if tick else None
-        _, _, tgt_txt, _ = resolve_alert_targets(stock, alert, pc)
-        alert.message = self.v_msg_text.strip() or default_alert_message(sym, alert, tgt_txt)
+        self._sync_default_message()
+        alert.message = self.v_msg_text.strip() if self._msg_dirty else ""
         return sym, alert
 
     def _save(self) -> None:
@@ -1279,9 +1393,13 @@ class StockEditor(tk.Frame):
 
     def _open_alert(self, alert: Optional[Alert]):
         if self._alert_dlg is not None and self._alert_dlg.winfo_exists():
-            self._alert_dlg.lift()
-            self._alert_dlg.focus_force()
-            return
+            open_id = self._alert_dlg.existing.id if self._alert_dlg.existing is not None else None
+            req_id = alert.id if alert is not None else None
+            if open_id == req_id:
+                self._alert_dlg.lift()
+                self._alert_dlg.focus_force()
+                return
+            self._close_alert_dlg()
 
         if self.is_dirty():
             try:
@@ -1325,6 +1443,13 @@ class StockEditor(tk.Frame):
     def _delete_alert(self, alert_id: str):
         try:
             self.ctrl.delete_alert(self.symbol, alert_id)
+            if (
+                self._alert_dlg is not None
+                and self._alert_dlg.winfo_exists()
+                and self._alert_dlg.existing is not None
+                and self._alert_dlg.existing.id == alert_id
+            ):
+                self._close_alert_dlg()
             self._after_alert_mutation()
         except (ValidationError, OSError) as exc:
             self.err.config(text=str(exc) or "Could not delete alert.", fg=RED)
@@ -1419,6 +1544,7 @@ class AddStockDialog(tk.Toplevel):
             self.destroy()
             return
         self.title("Add stock")
+        set_transient_if_mapped(self, master)
         self.attributes("-topmost", True)
         self.v_sym, self.v_nick = tk.StringVar(), tk.StringVar()
         self.v_cat = tk.StringVar(value="WATCH")

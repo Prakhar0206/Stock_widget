@@ -7,6 +7,7 @@ from decimal import Decimal
 from typing import Callable, Optional
 
 from market_clock import IST
+from models import ValidationError
 from positions import q2
 from ui.common import (
     ACCENT,
@@ -20,8 +21,10 @@ from ui.common import (
     GREEN,
     MUTED,
     PRIO_COLORS,
+    RED,
     button,
     label,
+    set_transient_if_mapped,
 )
 from ui.editor import place_near_widget
 
@@ -83,6 +86,7 @@ class AlertInboxDialog(tk.Toplevel):
 
         self.title("Alerts Inbox — Unacknowledged")
         self.configure(bg=BG)
+        set_transient_if_mapped(self, parent)
         try:
             self.attributes("-topmost", True)
         except tk.TclError:
@@ -197,7 +201,12 @@ class AlertInboxDialog(tk.Toplevel):
             self._notify_parent()
 
     def _rearm(self, symbol: str, alert_id: str) -> None:
-        self.ctrl.rearm_alert(symbol, alert_id)
+        try:
+            self.ctrl.rearm_alert(symbol, alert_id)
+        except (ValidationError, ValueError, OSError) as exc:
+            if self.winfo_exists():
+                self.lbl_summary.config(text=str(exc) or "Could not re-arm alert.", fg=RED)
+            return
         self.refresh()
         self._notify_parent()
 
@@ -214,12 +223,25 @@ class AlertInboxDialog(tk.Toplevel):
         if not self.winfo_exists() or not self.cards:
             return
         records = self.ctrl.unacked_alerts("all")
+        cur_ids = [c.get("event_id") for c in self.cards]
+        new_ids = [r.get("event_id") for r in records]
+        if cur_ids != new_ids:
+            self.refresh()
+            return
         by_id = {r.get("event_id"): r for r in records if r.get("event_id")}
         for card_info in self.cards:
             eid = card_info.get("event_id")
+            old_rec = card_info.get("rec") or {}
             rec = by_id.get(eid)
             if rec is None:
                 continue
+            if (
+                rec.get("alert_status") != old_rec.get("alert_status")
+                or bool(rec.get("can_rearm")) != bool(old_rec.get("can_rearm"))
+                or bool(rec.get("rule_exists")) != bool(old_rec.get("rule_exists"))
+            ):
+                self.refresh()
+                return
             card_info["rec"] = rec
             lbl = card_info.get("price_lbl")
             if lbl is not None:
@@ -312,7 +334,9 @@ class AlertInboxDialog(tk.Toplevel):
         ).pack(side="left")
 
         title = sym if not rec.get("name") else f"{sym} · {rec['name']}"
-        label(head, title, fg=FG, bold=True, bg=BG2).pack(side="left", padx=(8, 6))
+        sess = f" · {rec['session']}" if rec.get("session") else ""
+        t_lbl = _fmt_trigger_time(rec.get("trigger_time", "")) + sess
+        tk.Label(head, text=t_lbl, bg=BG2, fg=MUTED, font=FONT).pack(side="right", padx=(8, 0))
 
         if is_off:
             tk.Label(
@@ -323,23 +347,24 @@ class AlertInboxDialog(tk.Toplevel):
                 font=("Segoe UI", 8, "bold"),
                 padx=4,
                 pady=1,
-            ).pack(side="left")
+            ).pack(side="right", padx=(6, 0))
 
-        sess = f" · {rec['session']}" if rec.get("session") else ""
-        t_lbl = _fmt_trigger_time(rec.get("trigger_time", "")) + sess
-        tk.Label(head, text=t_lbl, bg=BG2, fg=MUTED, font=FONT).pack(side="right")
+        title_lbl = label(head, title, fg=FG, bold=True, bg=BG2)
+        title_lbl.pack(side="left", fill="x", expand=True, padx=(8, 6))
 
         cond = rec.get("condition") or rec.get("operator") or ""
         status_txt = rec.get("alert_status", "")
         cond_line = f"{cond}   [{status_txt}]" if status_txt and status_txt != "Active" else cond
         cond_lbl = label(card, cond_line, fg=FG, bg=BG2, wraplength=500, justify="left")
-        cond_lbl.pack(fill="x", padx=10, pady=(0, 6))
+        cond_lbl.pack(fill="x", padx=10, pady=(0, 4))
+
+        prow = tk.Frame(card, bg=BG2)
+        prow.pack(fill="x", padx=10, pady=(0, 4))
+        price_lbl = label(prow, _format_price_line(rec), fg=MUTED, bg=BG2)
+        price_lbl.pack(side="left", fill="x", expand=True)
 
         foot = tk.Frame(card, bg=BG2)
         foot.pack(fill="x", padx=10, pady=(0, 8))
-
-        price_lbl = label(foot, _format_price_line(rec), fg=MUTED, bg=BG2)
-        price_lbl.pack(side="left")
 
         btns: dict[str, tk.Button] = {}
         b_ack = button(foot, "✓ Ack", lambda e=eid: self._ack_one(e), bg=BTN)

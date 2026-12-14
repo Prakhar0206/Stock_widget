@@ -385,6 +385,16 @@ def make_popup_window(toplevel):
     return hwnd
 
 
+def show_popup_noactivate(toplevel):
+    """Show a Tk Toplevel as a topmost no-activate window without stealing focus."""
+    hwnd = make_popup_window(toplevel)
+    if not hwnd:
+        return None
+    ShowWindow(hwnd, SW_SHOWNOACTIVATE)
+    SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, Z_FLAGS)
+    return hwnd
+
+
 def _valid_rect(left, top, right, bottom):
     return right > left and bottom > top
 
@@ -466,6 +476,18 @@ def work_area_for_point(x: int, y: int) -> Tuple[int, int, int, int]:
     return 0, 0, max(1, GetSystemMetrics(SM_CXSCREEN)), max(1, GetSystemMetrics(SM_CYSCREEN))
 
 
+def work_area_for_cursor() -> Tuple[int, int, int, int]:
+    """Work area (left, top, right, bottom) of the monitor currently holding the mouse cursor."""
+    if sys.platform == "win32":
+        try:
+            pt = wintypes.POINT()
+            if GetCursorPos(ctypes.byref(pt)):
+                return work_area(point=(int(pt.x), int(pt.y)))
+        except Exception:
+            pass
+    return work_area()
+
+
 def fit_in_rect(x, y, width, height, rect):
     """Move (x, y) so a width x height window lies inside rect; if it is bigger than rect, pin its
     top-left corner to the rect's top-left."""
@@ -490,6 +512,8 @@ class DesktopLayer:
         self.allow_geometry = True    # only our own code may move/resize
         self.raw_zorder = False       # bypass z-order rewriting (internal use)
         self.reposition_pending = False
+        self.dpi_changed_pending = False
+        self.on_dpi_change = None     # optional callback() invoked after WM_DPICHANGED
         self.wake_pending = False     # lock/unlock, resume, remote-desktop reconnect
         self.pending_hotkeys = []
         self.hwnd = None
@@ -784,7 +808,10 @@ class DesktopLayer:
             elif msg == WM_HOTKEY:
                 self.pending_hotkeys.append(int(wparam))
                 return 0
-            elif msg in (WM_DISPLAYCHANGE, WM_DPICHANGED) or (msg == WM_SETTINGCHANGE and wparam == SPI_SETWORKAREA):
+            elif msg == WM_DPICHANGED:
+                self.reposition_pending = True
+                self.dpi_changed_pending = True
+            elif msg == WM_DISPLAYCHANGE or (msg == WM_SETTINGCHANGE and wparam == SPI_SETWORKAREA):
                 self.reposition_pending = True
             elif msg == WM_WTSSESSION_CHANGE and wparam in (WTS_SESSION_UNLOCK, WTS_REMOTE_CONNECT, WTS_CONSOLE_CONNECT):
                 self.wake_pending = True
@@ -877,7 +904,7 @@ class DesktopLayer:
                 break
             # Skip truly invisible windows, or phantom topmost cloaked/minimized windows (H18),
             # but never skip visible non-topmost cloaked shell dividers above desk.
-            if not IsWindowVisible(w) or (not desk_top and is_topmost(w) and (_is_cloaked(w) or _is_iconic(w))):
+            if not IsWindowVisible(w) or ((desk_top or is_topmost(w)) and (_is_cloaked(w) or _is_iconic(w))):
                 w = GetWindow(w, GW_HWNDPREV)
                 continue
             break
@@ -1011,7 +1038,7 @@ class DesktopLayer:
             self.hidden = False
             self.peeking = False
             target = self._zorder_target() if self.hwnd else None
-            self._show_native(target if target is not None else HWND_TOP)
+            self._show_native(target if target is not None else HWND_BOTTOM)
             self.reposition_pending = False
             self.enforce_zorder()
 
@@ -1050,7 +1077,14 @@ class DesktopLayer:
         self._poll_elapsed += KEY_POLL_MS
         if self._poll_elapsed >= ZORDER_CHECK_MS:
             self._poll_elapsed = 0
-            if not self.hidden or self.peeking:
+            if not self.interactive and (not self.hidden or self.peeking):
+                if self.dpi_changed_pending:
+                    self.dpi_changed_pending = False
+                    if callable(self.on_dpi_change):
+                        try:
+                            self.on_dpi_change()
+                        except Exception:
+                            pass
                 if self.reposition_pending:
                     self.reposition_pending = False
                     self._reposition()

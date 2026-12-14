@@ -34,6 +34,16 @@ from decimal import Decimal
 from typing import Callable, Optional
 from urllib.parse import quote
 
+try:
+    from charts import yahoo_symbol
+except ImportError:
+    _US_SHARE_CLASS_RE = re.compile(r"^([A-Z0-9]+)\.([A-C])$")
+
+    def yahoo_symbol(symbol: str) -> str:
+        sym = str(symbol or "").strip().upper()
+        m = _US_SHARE_CLASS_RE.match(sym)
+        return f"{m.group(1)}-{m.group(2)}" if m else sym
+
 from market_clock import ET, MarketCalendar
 from models import OHLCBar, PriceTick, clean_company_name
 from providers.base import (MalformedResponse, NetworkFailure, ProviderError, QuoteProvider,
@@ -1094,7 +1104,8 @@ class FinnhubProvider(QuoteProvider):
         if not self._uses_real_http:
             return None
         sess = session if session is not None else self.current_session
-        url = f"https://query1.finance.yahoo.com/v8/finance/chart/{quote(sym, safe='')}"
+        y_sym = yahoo_symbol(sym)
+        url = f"https://query1.finance.yahoo.com/v8/finance/chart/{quote(y_sym, safe='')}"
         params = {"interval": "1m", "range": "1d", "includePrePost": "true"}
         try:
             with self._yahoo_session() as ys:
@@ -1502,7 +1513,8 @@ class FinnhubProvider(QuoteProvider):
 
     def _fetch_yahoo_1m_bars(self, sym: str, since: datetime, until: datetime,
                              rng: Optional[str] = None) -> list[OHLCBar]:
-        url = f"https://query1.finance.yahoo.com/v8/finance/chart/{quote(sym, safe='')}"
+        y_sym = yahoo_symbol(sym)
+        url = f"https://query1.finance.yahoo.com/v8/finance/chart/{quote(y_sym, safe='')}"
         p1 = max(0, int(since.timestamp()) - 60)
         p2 = int(until.timestamp()) + 60
         params = {"interval": "1m", "period1": p1, "period2": p2, "includePrePost": "true"}

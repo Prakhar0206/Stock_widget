@@ -140,6 +140,8 @@ def _parse_quiet(v):
         e = datetime.strptime(v["end"], "%H:%M").time()
     except Exception:
         raise ValueError('quiet_hours_ist must be null or {"start": "HH:MM", "end": "HH:MM"}')
+    if s == e:
+        raise ValueError("Quiet Hours start and end times must be different.")
     return (s, e)
 
 

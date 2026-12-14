@@ -7,7 +7,7 @@ import tkinter as tk
 from typing import Callable, Optional
 
 from ui.common import (ACCENT, AMBER, BG, BG2, BTN, DIM, FG, GREEN, MUTED, RED,
-                       button, label)
+                       button, label, set_transient_if_mapped)
 from ui.editor import place_near_widget
 
 try:
@@ -54,6 +54,7 @@ class HelpDialog(tk.Toplevel):
         self.title("Help & Quick Guide — Stock Alert Widget")
         self.configure(bg=BG)
         self.resizable(False, False)
+        set_transient_if_mapped(self, parent)
         try:
             self.attributes("-topmost", True)
         except tk.TclError:
@@ -117,10 +118,12 @@ class HelpDialog(tk.Toplevel):
             self.btn_open_settings.pack(side="left", padx=(0, 6))
         self.btn_open_folder = button(foot, "Open Data Folder", self._open_data_folder, bg=BTN)
         self.btn_open_folder.pack(side="left", padx=(0, 8))
-        self.lbl_status = tk.Label(foot, text="", fg=MUTED, bg=BG, font=_SMALL_FONT, anchor="w")
-        self.lbl_status.pack(side="left")
+        self.lbl_status = tk.Label(
+            foot, text="", fg=MUTED, bg=BG, font=_SMALL_FONT, anchor="w", wraplength=240, justify="left"
+        )
         self.btn_close = button(foot, "Close", self._close, bg=ACCENT)
         self.btn_close.pack(side="right")
+        self.lbl_status.pack(side="left", fill="x", expand=True, padx=(0, 8))
 
         self.select_tab(initial_tab)
         self.update_idletasks()

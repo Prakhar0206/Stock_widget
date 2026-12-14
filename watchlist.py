@@ -181,8 +181,13 @@ def parse_alert(a: dict, stock: StockConfig, cfg: Config) -> Alert:
     if pct_base not in PCT_BASES:
         raise ValidationError(f"{stock.symbol}/{aid}: unknown pct_base {pct_base!r}.")
     ref_price = _pos(a["ref_price"], f"{stock.symbol}/{aid} ref_price") if a.get("ref_price") is not None else None
-    if cmode == "pct" and op not in MOVING_OPERATORS and pct_base == "custom" and ref_price is None:
-        raise ValidationError(f"{stock.symbol}/{aid}: custom % reference requires a price above 0.")
+    if cmode == "pct" and op not in MOVING_OPERATORS:
+        if pct_base == "custom" and ref_price is None:
+            raise ValidationError(f"{stock.symbol}/{aid}: custom % reference requires a price above 0.")
+        if pct_base == "buy_price" and (stock.trade is None or stock.trade.buy_price is None or stock.trade.buy_price <= 0):
+            raise ValidationError(f"{stock.symbol}/{aid}: '% vs Buy Price' requires a Buy Price above 0 on this stock.")
+        if pct_base == "sell_price" and (stock.trade is None or stock.trade.sell_price is None or stock.trade.sell_price <= 0):
+            raise ValidationError(f"{stock.symbol}/{aid}: '% vs Sell Price' requires a Sell Price above 0 on this stock.")
 
     val = upper = lower = None
     win = _whole_int(a.get("window_min", 5), f"{stock.symbol}/{aid} window_min", 1, 1440)

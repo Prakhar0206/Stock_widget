@@ -10,7 +10,8 @@ from charts import (CHART_PROVIDERS, CHART_PROVIDER_ORDER, DEFAULT_CHART_PROVIDE
                     open_chart_url)
 from config import combine_api_keys
 from ui.common import (ACCENT, AMBER, BG, BG2, BTN, DIM, FG, FONT, FONT_B, GREEN,
-                       MUTED, RED, button, entry, label, menu)
+                       MUTED, RED, button, entry, label, menu,
+                       set_transient_if_mapped)
 from ui.editor import place_near_widget
 
 try:
@@ -73,6 +74,7 @@ class SettingsDialog(tk.Toplevel):
         self._adding_keys = False
         self._ready = False
         self._opacity_dirty = False
+        self._keys_poll_job: Optional[str] = None
         self._active_tab = "general"
         self._tab_btns: dict[str, tuple[tk.Button, tk.Frame]] = {}
         self._tab_frames: dict[str, tk.Frame] = {}
@@ -80,6 +82,7 @@ class SettingsDialog(tk.Toplevel):
         self.title("Settings — Stock Alert Widget")
         self.configure(bg=BG)
         self.resizable(False, False)
+        set_transient_if_mapped(self, parent)
         try:
             self.attributes("-topmost", True)
         except tk.TclError:
@@ -143,10 +146,10 @@ class SettingsDialog(tk.Toplevel):
         # ---- Footer ----
         foot = tk.Frame(self, bg=BG)
         foot.pack(fill="x", padx=14, pady=(0, 12))
-        self.lbl_status = label(foot, "", fg=GREEN, bg=BG)
-        self.lbl_status.pack(side="left")
         self.btn_close = button(foot, "Close", self._close, bg=BTN)
         self.btn_close.pack(side="right")
+        self.lbl_status = label(foot, "", fg=GREEN, bg=BG, wraplength=360, justify="left")
+        self.lbl_status.pack(side="left", fill="x", expand=True, padx=(0, 8))
 
         self._sync_session_controls()
         self._sync_proximity_controls()
@@ -203,9 +206,64 @@ class SettingsDialog(tk.Toplevel):
                 bar.config(bg=BG2)
         if key == "feed":
             self.refresh_keys_list()
+            self._schedule_keys_refresh()
+        else:
+            self._cancel_keys_refresh()
         if getattr(self, "_ready", False):
             self.update_idletasks()
             self._clamp_to_work_area()
+
+    def _cancel_keys_refresh(self) -> None:
+        if getattr(self, "_keys_poll_job", None) is not None:
+            try:
+                self.after_cancel(self._keys_poll_job)
+            except tk.TclError:
+                pass
+            self._keys_poll_job = None
+
+    def _schedule_keys_refresh(self) -> None:
+        self._cancel_keys_refresh()
+        if not self.winfo_exists() or self._active_tab != "feed":
+            return
+        try:
+            self._keys_poll_job = self.after(2000, self._poll_keys_refresh)
+        except tk.TclError:
+            self._keys_poll_job = None
+
+    def _poll_keys_refresh(self) -> None:
+        self._keys_poll_job = None
+        if not self.winfo_exists() or self._active_tab != "feed":
+            return
+        if not self._adding_keys:
+            try:
+                self.refresh_keys_list()
+            except tk.TclError:
+                return
+        self._schedule_keys_refresh()
+
+    def _on_keys_canvas_configure(self, e) -> None:
+        if hasattr(self, "_keys_canvas") and hasattr(self, "_keys_win_id"):
+            self._keys_canvas.itemconfigure(self._keys_win_id, width=max(200, int(e.width)))
+            self._sync_keys_scrollregion()
+
+    def _sync_keys_scrollregion(self) -> None:
+        if not hasattr(self, "_keys_canvas") or not self._keys_canvas.winfo_exists():
+            return
+        try:
+            self.keys_list_frame.update_idletasks()
+            req_h = max(28, int(self.keys_list_frame.winfo_reqheight()))
+            vis_h = min(140, req_h)
+            cw = max(200, int(self._keys_canvas.winfo_width() or 420))
+            self._keys_canvas.config(height=vis_h, scrollregion=(0, 0, cw, req_h))
+            if req_h > 140:
+                if not self._keys_sb.winfo_manager():
+                    self._keys_sb.pack(side="right", fill="y")
+            else:
+                if self._keys_sb.winfo_manager():
+                    self._keys_sb.pack_forget()
+                self._keys_canvas.yview_moveto(0)
+        except tk.TclError:
+            pass
 
     # ---- Tab 1: General ----------------------------------------------------------------------
     def _build_general_tab(self, cb_kw: dict) -> None:
@@ -569,8 +627,16 @@ class SettingsDialog(tk.Toplevel):
         self.lbl_keys_summary = label(hdr_k, "", fg=MUTED, bg=BG2)
         self.lbl_keys_summary.pack(side="right")
 
-        self.keys_list_frame = tk.Frame(sec_k, bg=BG2)
-        self.keys_list_frame.pack(fill="x", padx=12, pady=(0, 6))
+        keys_wrap = tk.Frame(sec_k, bg=BG2)
+        keys_wrap.pack(fill="x", padx=12, pady=(0, 6))
+        self._keys_canvas = tk.Canvas(keys_wrap, bg=BG2, highlightthickness=0, bd=0, height=30)
+        self._keys_sb = tk.Scrollbar(keys_wrap, orient="vertical", command=self._keys_canvas.yview)
+        self._keys_canvas.configure(yscrollcommand=self._keys_sb.set)
+        self.keys_list_frame = tk.Frame(self._keys_canvas, bg=BG2)
+        self._keys_win_id = self._keys_canvas.create_window((0, 0), window=self.keys_list_frame, anchor="nw")
+        self._keys_canvas.pack(side="left", fill="x", expand=True)
+        self.keys_list_frame.bind("<Configure>", lambda _e: self._sync_keys_scrollregion())
+        self._keys_canvas.bind("<Configure>", self._on_keys_canvas_configure)
 
         add_row = tk.Frame(sec_k, bg=BG2)
         add_row.pack(fill="x", padx=12, pady=(2, 4))
@@ -756,25 +822,54 @@ class SettingsDialog(tk.Toplevel):
 
     def _on_session_pref_changed(self) -> None:
         self._sync_session_controls()
-        self.ctrl.set_session_alert_settings(
-            enabled=bool(self.v_sess_enabled.get()),
-            scope=self.v_scope.get(),
-            chime=bool(self.v_chime.get()),
-            notification=bool(self.v_notif.get()),
-        )
-        self.lbl_status.config(text="Saved", fg=GREEN)
+        try:
+            self.ctrl.set_session_alert_settings(
+                enabled=bool(self.v_sess_enabled.get()),
+                scope=self.v_scope.get(),
+                chime=bool(self.v_chime.get()),
+                notification=bool(self.v_notif.get()),
+            )
+            self.lbl_status.config(text="Saved", fg=GREEN)
+        except Exception as exc:
+            prefs = self.ctrl.get_session_alert_settings()
+            self.v_sess_enabled.set(bool(prefs.get("enabled", False)))
+            self.v_scope.set(prefs.get("scope", "rh"))
+            self.v_chime.set(bool(prefs.get("chime", True)))
+            self.v_notif.set(bool(prefs.get("notification", True)))
+            self._sync_session_controls()
+            self.lbl_status.config(text=str(exc) or "Could not save session alert settings.", fg=RED)
 
     def _on_proximity_pref_changed(self) -> None:
         self._sync_proximity_controls()
         fn = getattr(self.ctrl, "set_proximity_alert_settings", None)
         if callable(fn):
-            fn(
-                enabled=bool(self.v_prox_enabled.get()),
-                threshold_pct=int(self.v_prox_thresh.get()),
-                chime=bool(self.v_prox_chime.get()),
-                notification=bool(self.v_prox_notif.get()),
-            )
+            try:
+                fn(
+                    enabled=bool(self.v_prox_enabled.get()),
+                    threshold_pct=int(self.v_prox_thresh.get()),
+                    chime=bool(self.v_prox_chime.get()),
+                    notification=bool(self.v_prox_notif.get()),
+                )
+            except Exception as exc:
+                get_fn = getattr(self.ctrl, "get_proximity_alert_settings", None)
+                if callable(get_fn):
+                    pp = get_fn()
+                    self.v_prox_enabled.set(bool(pp.get("enabled", False)))
+                    self.v_prox_thresh.set(int(pp.get("threshold_pct", 1)))
+                    self.v_prox_chime.set(bool(pp.get("chime", True)))
+                    self.v_prox_notif.set(bool(pp.get("notification", True)))
+                self._sync_proximity_controls()
+                self.lbl_status.config(text=str(exc) or "Could not save proximity settings.", fg=RED)
+                return
         self.lbl_status.config(text="Saved", fg=GREEN)
+
+    def _rollback_quiet_ui(self) -> None:
+        qh = getattr(self.ctrl.cfg, "quiet_hours_ist", None)
+        self.v_quiet_enabled.set(qh is not None)
+        if qh is not None:
+            self.v_quiet_start.set(qh[0].strftime("%H:%M"))
+            self.v_quiet_end.set(qh[1].strftime("%H:%M"))
+        self._sync_quiet_controls()
 
     def _on_toggle_quiet_hours(self) -> None:
         self._sync_quiet_controls()
@@ -785,7 +880,8 @@ class SettingsDialog(tk.Toplevel):
                     upd(quiet_hours_ist=None)
                     self.lbl_status.config(text="Saved", fg=GREEN)
                 except Exception as exc:
-                    self.lbl_status.config(text=str(exc), fg=RED)
+                    self._rollback_quiet_ui()
+                    self.lbl_status.config(text=str(exc) or "Could not save Quiet Hours.", fg=RED)
         else:
             self._on_save_quiet_hours()
 
@@ -796,8 +892,16 @@ class SettingsDialog(tk.Toplevel):
         try:
             upd(quiet_hours_ist=(self.v_quiet_start.get().strip(), self.v_quiet_end.get().strip()))
             self.lbl_status.config(text="Saved", fg=GREEN)
-        except Exception:
-            self.lbl_status.config(text="Use 24h HH:MM format (e.g. 23:00 to 07:00).", fg=RED)
+        except ValueError as exc:
+            self._rollback_quiet_ui()
+            msg = str(exc)
+            if "different" in msg:
+                self.lbl_status.config(text=msg, fg=RED)
+            else:
+                self.lbl_status.config(text="Use 24h HH:MM format (e.g. 23:00 to 07:00).", fg=RED)
+        except Exception as exc:
+            self._rollback_quiet_ui()
+            self.lbl_status.config(text=str(exc) or "Could not save Quiet Hours.", fg=RED)
 
     def _on_delivery_defaults_changed(self, *_args) -> None:
         upd = getattr(self.ctrl, "update_config", None)
@@ -815,6 +919,14 @@ class SettingsDialog(tk.Toplevel):
             )
             self.lbl_status.config(text="Saved", fg=GREEN)
         except Exception as exc:
+            cfg = self.ctrl.cfg
+            self.v_master_sound.set(bool(getattr(cfg, "sound", True)))
+            self.v_master_toast.set(bool(getattr(cfg, "toast", True)))
+            self.v_default_prio.set(str(getattr(cfg, "default_priority", "MEDIUM")).upper())
+            self.v_pop_sec.set(f"{int(getattr(cfg, 'pop_seconds', 10) or 10)}s")
+            esc_cur = int(getattr(cfg, "escalation_seconds", 120) or 120)
+            esc_lbl = next((k for k, v in self._esc_map.items() if v == esc_cur), "2m")
+            self.v_esc_min.set(esc_lbl)
             self.lbl_status.config(text=str(exc) or "Could not save alert settings.", fg=RED)
 
     def _on_test_alert(self) -> None:
@@ -827,7 +939,13 @@ class SettingsDialog(tk.Toplevel):
     def _on_toggle_ws(self) -> None:
         fn = getattr(self.ctrl, "set_ws_streaming_enabled", None)
         if callable(fn):
-            fn(bool(self.v_ws.get()))
+            try:
+                fn(bool(self.v_ws.get()))
+            except Exception as exc:
+                get_fn = getattr(self.ctrl, "get_ws_streaming_enabled", None)
+                self.v_ws.set(bool(get_fn()) if callable(get_fn) else True)
+                self.lbl_status.config(text=str(exc) or "Could not update WebSocket setting.", fg=RED)
+                return
         self.refresh_keys_list()
         self.lbl_status.config(text="Saved", fg=GREEN)
 
@@ -837,7 +955,8 @@ class SettingsDialog(tk.Toplevel):
             try:
                 upd(extended_hours=bool(self.v_ext_hours.get()))
             except Exception as exc:
-                self.lbl_status.config(text=str(exc), fg=RED)
+                self.v_ext_hours.set(bool(getattr(self.ctrl.cfg, "extended_hours", True)))
+                self.lbl_status.config(text=str(exc) or "Could not save Extended Hours setting.", fg=RED)
                 return
         self.refresh_keys_list()
         self.lbl_status.config(text="Saved", fg=GREEN)
@@ -845,7 +964,13 @@ class SettingsDialog(tk.Toplevel):
     def _on_toggle_tick_flash(self) -> None:
         fn = getattr(self.ctrl, "set_tick_flash_enabled", None)
         if callable(fn):
-            fn(bool(self.v_tick_flash.get()))
+            try:
+                fn(bool(self.v_tick_flash.get()))
+            except Exception as exc:
+                get_fn = getattr(self.ctrl, "get_tick_flash_enabled", None)
+                self.v_tick_flash.set(bool(get_fn()) if callable(get_fn) else True)
+                self.lbl_status.config(text=str(exc) or "Could not save Tick Flash setting.", fg=RED)
+                return
         self.lbl_status.config(text="Saved", fg=GREEN)
 
     def _on_opacity_slide(self, val=None) -> None:
@@ -875,6 +1000,23 @@ class SettingsDialog(tk.Toplevel):
                 self._opacity_dirty = False
                 self.lbl_status.config(text="Saved", fg=GREEN)
             except Exception as exc:
+                look = dict(getattr(self.ctrl.cfg, "look", None) or {})
+                try:
+                    old_pct = max(50, min(100, int(round(float(look.get("opacity", 0.92)) * 100))))
+                except (TypeError, ValueError):
+                    old_pct = 92
+                self.v_opacity.set(old_pct)
+                self.lbl_opacity_val.config(text=f"{old_pct}%")
+                old_bg = str(look.get("background_mode", "panel"))
+                if old_bg in ("panel", "transparent"):
+                    self.v_bg_mode.set(old_bg)
+                try:
+                    old_sz = int(look.get("size", 11))
+                    if old_sz in (9, 11, 13):
+                        self.v_font_size.set(old_sz)
+                except (TypeError, ValueError):
+                    pass
+                self._opacity_dirty = False
                 self.lbl_status.config(text=str(exc) or "Could not save appearance.", fg=RED)
 
     def refresh_keys_list(self) -> None:
@@ -892,8 +1034,15 @@ class SettingsDialog(tk.Toplevel):
         is_demo = bool(getattr(self.ctrl, "is_demo", False)) or pool_info.get("source") == "demo"
 
         self.lbl_cadence.config(text=_format_cadence_text(cad, len(items)))
+        if hasattr(self, "ent_new_keys") and hasattr(self, "btn_add_keys"):
+            if is_demo:
+                self.ent_new_keys.config(state="disabled")
+                self.btn_add_keys.config(state="disabled")
+            elif not self._adding_keys:
+                self.ent_new_keys.config(state="normal")
+                self.btn_add_keys.config(state="normal")
         if is_demo:
-            self.lbl_keys_summary.config(text="Demo mode", fg=AMBER)
+            self.lbl_keys_summary.config(text="Demo mode — API keys unused", fg=AMBER)
         elif not items:
             self.lbl_keys_summary.config(text="0 keys configured", fg=RED)
         else:
@@ -913,6 +1062,10 @@ class SettingsDialog(tk.Toplevel):
             tk.Label(
                 self.keys_list_frame, text=msg, bg=BG2, fg=MUTED, font=("Segoe UI", 9), anchor="w"
             ).pack(fill="x", pady=2)
+            self._sync_keys_scrollregion()
+            if getattr(self, "_ready", False):
+                self.update_idletasks()
+                self._clamp_to_work_area()
             return
 
         for item in items:
@@ -940,8 +1093,13 @@ class SettingsDialog(tk.Toplevel):
                 cidx = int(item["config_index"])
                 button(row, "Remove", lambda idx=cidx: self._on_remove_key(idx), bg="#7F1D1D").pack(side="right")
 
+        self._sync_keys_scrollregion()
+        if getattr(self, "_ready", False):
+            self.update_idletasks()
+            self._clamp_to_work_area()
+
     def _on_test_add_keys(self, _event=None) -> None:
-        if self._adding_keys:
+        if self._adding_keys or bool(getattr(self.ctrl, "is_demo", False)):
             return
         raw = self.v_new_keys.get().strip()
         if not raw:
@@ -953,6 +1111,7 @@ class SettingsDialog(tk.Toplevel):
             return
 
         self._adding_keys = True
+        self.ent_new_keys.config(state="disabled")
         self.btn_add_keys.config(state="disabled", text="Testing...")
         self.lbl_status.config(text="Testing Finnhub API key...", fg=MUTED)
         existing = combine_api_keys(
@@ -967,20 +1126,51 @@ class SettingsDialog(tk.Toplevel):
                 return val_fn(raw, existing, validator=self._key_validator)
             return ([], 0)
 
-        def done(_res, exc):
+        def done(val_res, exc):
             if not self.winfo_exists():
                 return
             self._adding_keys = False
-            self.btn_add_keys.config(state="normal", text="Test & Save")
+            if not bool(getattr(self.ctrl, "is_demo", False)):
+                self.ent_new_keys.config(state="normal")
+                self.btn_add_keys.config(state="normal", text="Test & Save")
+            else:
+                self.btn_add_keys.config(text="Test & Save")
             if exc is not None:
                 self.lbl_status.config(text=str(exc) or "Could not validate API key.", fg=RED)
                 return
+            if validated_async:
+                fresh, dups = val_res if isinstance(val_res, tuple) and len(val_res) == 2 else ([], 0)
+                if not fresh:
+                    if self.v_new_keys.get().strip() == raw:
+                        self.v_new_keys.set("")
+                    self.refresh_keys_list()
+                    if dups > 0:
+                        self.lbl_status.config(text="Key already configured.", fg=AMBER)
+                    else:
+                        self.lbl_status.config(text="No valid new keys found.", fg=MUTED)
+                    return
+                validated_set = set(fresh)
+
+                def _recheck(k):
+                    if k in validated_set:
+                        return (True, "ok")
+                    if callable(self._key_validator):
+                        return self._key_validator(k)
+                    from providers.finnhub import validate_api_key
+                    return validate_api_key(k)
+
+                add_raw = ",".join(fresh)
+                add_validator = _recheck
+            else:
+                add_raw = raw
+                add_validator = self._key_validator
             try:
-                res = add_fn(raw, validator=(lambda _k: (True, "ok")) if validated_async else self._key_validator)
+                res = add_fn(add_raw, validator=add_validator)
             except Exception as save_exc:
                 self.lbl_status.config(text=str(save_exc) or "Could not save API key.", fg=RED)
                 return
-            self.v_new_keys.set("")
+            if self.v_new_keys.get().strip() == raw:
+                self.v_new_keys.set("")
             self.refresh_keys_list()
             added = int((res or {}).get("added", 0))
             dups = int((res or {}).get("skipped_duplicates", 0))
@@ -1042,7 +1232,13 @@ class SettingsDialog(tk.Toplevel):
             try:
                 fn(provider=key)
             except Exception as exc:
-                self.lbl_status.config(text=str(exc), fg=RED)
+                get_fn = getattr(self.ctrl, "get_chart_settings", None)
+                if callable(get_fn):
+                    cp = get_fn() or {}
+                    old_k = str(cp.get("provider", DEFAULT_CHART_PROVIDER)).lower()
+                    self.v_chart_provider.set(self._chart_key_to_label.get(old_k, self._chart_key_to_label[DEFAULT_CHART_PROVIDER]))
+                    self._sync_chart_controls()
+                self.lbl_status.config(text=str(exc) or "Could not save chart provider.", fg=RED)
                 return
         self.lbl_status.config(text="Saved", fg=GREEN)
 
@@ -1059,6 +1255,7 @@ class SettingsDialog(tk.Toplevel):
             self.lbl_status.config(text=str(exc) or "Invalid custom URL.", fg=RED)
 
     def _close(self) -> None:
+        self._cancel_keys_refresh()
         if getattr(self, "_opacity_dirty", False):
             self._on_appearance_commit()
         if self.winfo_exists():
@@ -1084,6 +1281,7 @@ class FirstRunKeyDialog(tk.Toplevel):
         self.title("Welcome — Setup Finnhub API Key")
         self.configure(bg=BG, highlightthickness=1, highlightbackground="#444444")
         self.resizable(False, False)
+        set_transient_if_mapped(self, parent)
         try:
             self.attributes("-topmost", True)
         except tk.TclError:
@@ -1157,6 +1355,7 @@ class FirstRunKeyDialog(tk.Toplevel):
             return
 
         self._busy = True
+        self.ent_keys.config(state="disabled")
         self.btn_save.config(state="disabled", text="Testing...")
         self.lbl_status.config(text="Testing key with Finnhub...", fg=MUTED)
         existing = combine_api_keys(
@@ -1171,16 +1370,40 @@ class FirstRunKeyDialog(tk.Toplevel):
                 return val_fn(raw, existing, validator=self._validator)
             return ([], 0)
 
-        def done(_res, exc):
+        def done(val_res, exc):
             if not self.winfo_exists():
                 return
             self._busy = False
+            self.ent_keys.config(state="normal")
             self.btn_save.config(state="normal", text="Test & Save")
             if exc is not None:
                 self.lbl_status.config(text=str(exc) or "Could not validate key.", fg=RED)
                 return
+            if validated_async:
+                fresh, dups = val_res if isinstance(val_res, tuple) and len(val_res) == 2 else ([], 0)
+                if not fresh:
+                    self.lbl_status.config(
+                        text="Key already configured." if dups > 0 else "No valid new keys found.",
+                        fg=AMBER if dups > 0 else MUTED,
+                    )
+                    return
+                validated_set = set(fresh)
+
+                def _recheck(k):
+                    if k in validated_set:
+                        return (True, "ok")
+                    if callable(self._validator):
+                        return self._validator(k)
+                    from providers.finnhub import validate_api_key
+                    return validate_api_key(k)
+
+                add_raw = ",".join(fresh)
+                add_validator = _recheck
+            else:
+                add_raw = raw
+                add_validator = self._validator
             try:
-                add_fn(raw, validator=(lambda _k: (True, "ok")) if validated_async else self._validator)
+                add_fn(add_raw, validator=add_validator)
             except Exception as save_exc:
                 self.lbl_status.config(text=str(save_exc) or "Could not save key.", fg=RED)
                 return

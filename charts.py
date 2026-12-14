@@ -20,14 +20,30 @@ CHART_PROVIDERS = {
 }
 
 _SYMBOL_RE = re.compile(r"^[A-Za-z0-9.\-^=]{1,16}$")
-_BLOCKED_SYMBOLS = frozenset({"FEED", "KEY", "TEST", "ALERTS"})
+_US_SHARE_CLASS_RE = re.compile(r"^([A-Z0-9]+)\.([A-C])$")
+_BLOCKED_SYMBOLS = frozenset({"FEED", "TEST", "ALERTS"})
 
 
 def clean_chart_symbol(symbol: str) -> str:
     """Normalize and validate a stock ticker symbol for chart URL formatting."""
     sym = str(symbol or "").strip().upper()
-    if not sym or sym in _BLOCKED_SYMBOLS or not _SYMBOL_RE.match(sym):
+    if (
+        not sym
+        or sym in _BLOCKED_SYMBOLS
+        or ".." in sym
+        or not any(ch.isalnum() for ch in sym)
+        or not _SYMBOL_RE.match(sym)
+    ):
         return ""
+    return sym
+
+
+def yahoo_symbol(symbol: str) -> str:
+    """Translate US share-class dots (e.g. BRK.B -> BRK-B) for Yahoo/Finviz URLs while keeping foreign suffixes."""
+    sym = str(symbol or "").strip().upper()
+    m = _US_SHARE_CLASS_RE.match(sym)
+    if m:
+        return f"{m.group(1)}-{m.group(2)}"
     return sym
 
 
@@ -36,13 +52,23 @@ def validate_custom_chart_url(template: str) -> str:
     raw = str(template or "").strip()
     if not raw:
         raise ValueError("Custom URL cannot be empty.")
-    if any(ch.isspace() or ord(ch) < 32 for ch in raw):
+    if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in raw):
         raise ValueError("Custom URL cannot contain whitespace or control characters.")
     normalized = re.sub(r"\{symbol\}", "{SYMBOL}", raw, flags=re.IGNORECASE)
     if "{SYMBOL}" not in normalized:
         raise ValueError("Custom URL must include {SYMBOL} placeholder.")
+    if "://" not in normalized:
+        raise ValueError("Custom URL must start with http:// or https:// and include a host.")
+    scheme_part, rest = normalized.split("://", 1)
+    authority_part = re.split(r"[/?#]", rest, maxsplit=1)[0]
+    if "{SYMBOL}" in scheme_part or "{SYMBOL}" in authority_part:
+        raise ValueError("Custom URL cannot place {SYMBOL} in the scheme or host.")
     parsed = urllib.parse.urlparse(normalized.replace("{SYMBOL}", "AAPL"))
-    if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+    try:
+        _ = parsed.port
+    except ValueError:
+        raise ValueError("Custom URL contains an invalid port.")
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.hostname:
         raise ValueError("Custom URL must start with http:// or https:// and include a host.")
     return normalized
 
@@ -58,17 +84,20 @@ def build_chart_url(
     sym = clean_chart_symbol(symbol)
     if not sym:
         return None
-    enc = urllib.parse.quote(sym, safe=".-")
     prov = str(provider or DEFAULT_CHART_PROVIDER).strip().lower()
     if prov == "custom":
         try:
             tpl = validate_custom_chart_url(custom_url)
-            return tpl.replace("{SYMBOL}", enc)
+            return tpl.replace("{SYMBOL}", urllib.parse.quote(sym, safe=".-"))
         except ValueError:
             if not fallback:
                 return None
             prov = DEFAULT_CHART_PROVIDER
-    entry = CHART_PROVIDERS.get(prov) or CHART_PROVIDERS[DEFAULT_CHART_PROVIDER]
+    if prov not in CHART_PROVIDERS:
+        prov = DEFAULT_CHART_PROVIDER
+    target_sym = yahoo_symbol(sym) if prov in ("yahoo", "finviz") else sym
+    enc = urllib.parse.quote(target_sym, safe=".-")
+    entry = CHART_PROVIDERS[prov]
     template = entry[1]
     return template.replace("{SYMBOL}", enc)
 
@@ -77,15 +106,19 @@ def open_chart_url(url: str, opener=None) -> bool:
     """Open an http(s) chart URL safely in the user's browser."""
     if not isinstance(url, str):
         return False
-    parsed = urllib.parse.urlparse(url.strip())
-    if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+    clean = url.strip()
+    parsed = urllib.parse.urlparse(clean)
+    try:
+        _ = parsed.port
+    except ValueError:
+        return False
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.hostname:
         return False
     try:
         if opener is not None:
-            opener(url)
-        else:
-            webbrowser.open(url, new=2)
-        return True
+            res = opener(clean)
+            return False if res is False else True
+        return bool(webbrowser.open(clean, new=2))
     except Exception as exc:
         log.warning("could not open chart URL: %s", type(exc).__name__)
         return False

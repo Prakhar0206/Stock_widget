@@ -1,7 +1,9 @@
 """Small Tk helpers shared by the widget, editor and pop-up (dark palette, no ttk theming)."""
 from __future__ import annotations
 
+import ctypes
 import math
+import time
 import tkinter as tk
 from decimal import Decimal
 from typing import Callable, Optional
@@ -44,6 +46,18 @@ def menu(parent, var: tk.StringVar, values, cmd: Optional[Callable] = None, widt
     return m
 
 
+def set_transient_if_mapped(win: tk.Misc, parent: Optional[tk.Misc]) -> None:
+    """Attach `win` transiently to `parent` only when its toplevel is mapped/viewable."""
+    if parent is None:
+        return
+    try:
+        top = parent.winfo_toplevel()
+        if top.winfo_exists() and top.winfo_viewable():
+            win.transient(top)
+    except tk.TclError:
+        pass
+
+
 def parse_dec(text: str, what: str, *, blank_ok=False) -> Optional[Decimal]:
     t = (text or "").strip().replace(",", "")
     if not t:
@@ -51,9 +65,12 @@ def parse_dec(text: str, what: str, *, blank_ok=False) -> Optional[Decimal]:
             return None
         raise ValidationError(f"{what}: enter a number.")
     try:
-        return Decimal(t)
+        d = Decimal(t)
     except Exception:
         raise ValidationError(f"{what}: '{text}' is not a number.")
+    if not d.is_finite():
+        raise ValidationError(f"{what}: '{text}' is not a valid number.")
+    return d
 
 
 def fmt_pct(p: Decimal) -> str:
@@ -146,6 +163,12 @@ class DayRangeTooltip:
         top.pack(fill="x")
         self._lbl_title = tk.Label(top, text="", bg="#18181B", fg=FG, font=("Segoe UI", 9, "bold"), anchor="w")
         self._lbl_title.pack(side="left")
+        btn_x = tk.Button(
+            top, text="✕", command=self.hide, bg="#18181B", fg=MUTED,
+            activebackground="#2E2E36", activeforeground=FG,
+            relief="flat", bd=0, padx=4, pady=0, font=("Segoe UI", 8), cursor="hand2",
+        )
+        btn_x.pack(side="right", padx=(6, 0))
         self._lbl_pct = tk.Label(top, text="", bg="#18181B", fg=ACCENT, font=("Segoe UI", 9, "bold"), anchor="e")
         self._lbl_pct.pack(side="right", padx=(10, 0))
 
@@ -277,6 +300,10 @@ class StockRowPopover:
         self.symbol: Optional[str] = None
         self._visible: bool = False
         self._focus_job: Optional[str] = None
+        self._outside_click_job: Optional[str] = None
+        self._shown_at: float = 0.0
+        self._prev_mouse_down: bool = False
+        self._waiting_mouse_release: bool = False
         self._lbl_title: Optional[tk.Label] = None
         self._lbl_pct: Optional[tk.Label] = None
         self._bar_canvas: Optional[tk.Canvas] = None
@@ -314,6 +341,72 @@ class StockRowPopover:
             except Exception:
                 pass
         self._focus_job = None
+
+    def _cancel_outside_click_job(self) -> None:
+        if self._outside_click_job is not None and self.win is not None:
+            try:
+                self.win.after_cancel(self._outside_click_job)
+            except Exception:
+                pass
+        self._outside_click_job = None
+
+    @staticmethod
+    def _mouse_buttons_down() -> bool:
+        try:
+            user32 = ctypes.windll.user32
+            return bool((user32.GetAsyncKeyState(0x01) & 0x8000) or (user32.GetAsyncKeyState(0x02) & 0x8000))
+        except Exception:
+            return False
+
+    @staticmethod
+    def _cursor_pos() -> Optional[tuple[int, int]]:
+        try:
+            class _PT(ctypes.Structure):
+                _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
+            pt = _PT()
+            if ctypes.windll.user32.GetCursorPos(ctypes.byref(pt)):
+                return int(pt.x), int(pt.y)
+        except Exception:
+            pass
+        return None
+
+    def _schedule_outside_click_watch(self) -> None:
+        self._cancel_outside_click_job()
+        if not self._visible or self.win is None:
+            return
+        try:
+            if self.win.winfo_exists():
+                self._outside_click_job = self.win.after(60, self._poll_outside_click)
+        except tk.TclError:
+            self._outside_click_job = None
+
+    def _poll_outside_click(self) -> None:
+        self._outside_click_job = None
+        if not self.is_open or self.win is None:
+            return
+        down = self._mouse_buttons_down()
+        if self._waiting_mouse_release:
+            if not down or (time.monotonic() - self._shown_at) >= 0.4:
+                self._waiting_mouse_release = False
+            self._prev_mouse_down = down
+            self._schedule_outside_click_watch()
+            return
+        if down and not self._prev_mouse_down and (time.monotonic() - self._shown_at) >= 0.12:
+            pos = self._cursor_pos()
+            if pos is not None:
+                px, py = pos
+                try:
+                    wx = int(self.win.winfo_rootx())
+                    wy = int(self.win.winfo_rooty())
+                    ww = max(1, int(self.win.winfo_width()))
+                    wh = max(1, int(self.win.winfo_height()))
+                    if not (wx <= px <= wx + ww and wy <= py <= wy + wh):
+                        self.hide()
+                        return
+                except tk.TclError:
+                    pass
+        self._prev_mouse_down = down
+        self._schedule_outside_click_watch()
 
     def _on_focus_out(self, _e=None) -> None:
         if not self.is_open or self.win is None:
@@ -355,6 +448,12 @@ class StockRowPopover:
         top.pack(fill="x")
         self._lbl_title = tk.Label(top, text="", bg="#18181B", fg=FG, font=("Segoe UI", 9, "bold"), anchor="w")
         self._lbl_title.pack(side="left")
+        btn_x = tk.Button(
+            top, text="✕", command=self.hide, bg="#18181B", fg=MUTED,
+            activebackground="#2E2E36", activeforeground=FG,
+            relief="flat", bd=0, padx=4, pady=0, font=("Segoe UI", 8), cursor="hand2",
+        )
+        btn_x.pack(side="right", padx=(6, 0))
         self._lbl_pct = tk.Label(top, text="", bg="#18181B", fg=ACCENT, font=("Segoe UI", 9, "bold"), anchor="e")
         self._lbl_pct.pack(side="right", padx=(10, 0))
 
@@ -524,6 +623,10 @@ class StockRowPopover:
             self.win.deiconify()
             self.win.lift()
             self.win.focus_force()
+            self._shown_at = time.monotonic()
+            self._prev_mouse_down = self._mouse_buttons_down()
+            self._waiting_mouse_release = self._prev_mouse_down
+            self._schedule_outside_click_watch()
         except tk.TclError:
             pass
 
@@ -543,6 +646,7 @@ class StockRowPopover:
 
     def hide(self) -> None:
         self._cancel_focus_job()
+        self._cancel_outside_click_job()
         self.symbol = None
         self._visible = False
         if self.win is not None:
@@ -554,6 +658,7 @@ class StockRowPopover:
 
     def destroy(self) -> None:
         self._cancel_focus_job()
+        self._cancel_outside_click_job()
         self.symbol = None
         self._visible = False
         self._action_entries = []

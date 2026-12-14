@@ -9,8 +9,11 @@ from typing import Callable, Optional
 from ui.common import FG
 
 try:
-    from desktop_layer import work_area_for_point
+    from desktop_layer import (show_popup_noactivate, work_area_for_cursor,
+                               work_area_for_point)
 except ImportError:
+    show_popup_noactivate = None
+    work_area_for_cursor = None
     work_area_for_point = None
 
 _STOCK_HEAD_RE = re.compile(
@@ -181,12 +184,18 @@ class AlertPopup:
         ).pack(side="left")
 
         if parsed["name"]:
+            disp_name = parsed["name"]
+            if len(disp_name) > 64:
+                disp_name = disp_name[:61] + "..."
             tk.Label(
                 top,
-                text=parsed["name"],
+                text=disp_name,
                 bg=bg,
                 fg="#A1A1AA",
                 font=("Segoe UI", 10),
+                wraplength=260,
+                justify="left",
+                anchor="w",
             ).pack(side="left", padx=(8, 0))
 
         btn_x = tk.Button(
@@ -247,11 +256,21 @@ class AlertPopup:
                 wraplength=460,
             ).pack(fill="x", pady=(0, 6))
 
+        # Scrollable middle container in case of huge offline bursts (keeps Acknowledge/Chart always visible)
+        mid_wrap = tk.Frame(content, bg=bg)
+        mid_wrap.pack(fill="both", expand=True)
+        mid_canvas = tk.Canvas(mid_wrap, bg=bg, highlightthickness=0, bd=0)
+        mid_sb = tk.Scrollbar(mid_wrap, orient="vertical", command=mid_canvas.yview)
+        mid_canvas.configure(yscrollcommand=mid_sb.set)
+        mid_inner = tk.Frame(mid_canvas, bg=bg)
+        mid_win_id = mid_canvas.create_window((0, 0), window=mid_inner, anchor="nw")
+        mid_canvas.pack(side="left", fill="both", expand=True)
+
         # Primary condition / message body
         body_text = "\n".join(parsed["body_lines"])
         if body_text:
             tk.Label(
-                content,
+                mid_inner,
                 text=body_text,
                 bg=bg,
                 fg="#E2E8F0",
@@ -263,9 +282,9 @@ class AlertPopup:
 
         # Extra merged events if present
         if parsed["extra_lines"]:
-            tk.Frame(content, bg=divider, height=1).pack(fill="x", pady=(6, 6))
+            tk.Frame(mid_inner, bg=divider, height=1).pack(fill="x", pady=(6, 6))
             tk.Label(
-                content,
+                mid_inner,
                 text="\n".join(parsed["extra_lines"]),
                 bg=bg,
                 fg="#CBD5E1",
@@ -313,7 +332,7 @@ class AlertPopup:
         if (
             parsed["is_stock"]
             and sym
-            and sym not in ("FEED", "KEY", "TEST", "ALERTS")
+            and sym not in ("FEED", "TEST", "ALERTS")
             and callable(self.on_open_chart)
         ):
             self.chart_btn = tk.Button(
@@ -333,20 +352,53 @@ class AlertPopup:
             )
             self.chart_btn.pack(side="right", padx=(0, 8))
 
+        mid_inner.update_idletasks()
+        mid_w = max(420, mid_inner.winfo_reqwidth())
+        mid_h = max(1, mid_inner.winfo_reqheight())
+        mid_canvas.config(width=mid_w, height=mid_h, scrollregion=(0, 0, mid_w, mid_h))
+        mid_canvas.itemconfigure(mid_win_id, width=mid_w)
         w.update_idletasks()
-        req_w, req_h = w.winfo_reqwidth(), w.winfo_reqheight()
+
         l, t, r, b = 0, 0, self.root.winfo_screenwidth(), self.root.winfo_screenheight()
         if work_area_for_point is not None:
             try:
-                wl, wt, wr, wb = work_area_for_point(self.root.winfo_rootx(), self.root.winfo_rooty())
+                pt_x, pt_y = self.root.winfo_rootx(), self.root.winfo_rooty()
+                try:
+                    cxy = self.root.winfo_pointerxy()
+                    if isinstance(cxy, (tuple, list)) and len(cxy) == 2 and cxy[0] != -1 and cxy[1] != -1:
+                        pt_x, pt_y = int(cxy[0]), int(cxy[1])
+                except Exception:
+                    pass
+                wl, wt, wr, wb = work_area_for_point(pt_x, pt_y)
                 if wr > wl and wb > wt:
                     l, t, r, b = wl, wt, wr, wb
             except Exception:
                 pass
+        elif work_area_for_cursor is not None:
+            try:
+                wl, wt, wr, wb = work_area_for_cursor()
+                if wr > wl and wb > wt:
+                    l, t, r, b = wl, wt, wr, wb
+            except Exception:
+                pass
+
+        max_h = max(240, int((b - t) * 0.78))
+        chrome_h = max(1, w.winfo_reqheight() - mid_h)
+        max_mid_h = max(80, max_h - chrome_h)
+        if mid_h > max_mid_h:
+            mid_canvas.config(width=mid_w, height=max_mid_h, scrollregion=(0, 0, mid_w, mid_h))
+            mid_sb.pack(side="right", fill="y")
+            mid_canvas.bind(
+                "<MouseWheel>",
+                lambda e, cv=mid_canvas: cv.yview_scroll(int(-e.delta / 120) or (-1 if e.delta > 0 else 1), "units"),
+            )
+            w.update_idletasks()
+
+        req_w, req_h = w.winfo_reqwidth(), w.winfo_reqheight()
         x = max(l, min(l + (r - l - req_w) // 2, r - req_w))
         y = max(t, min(t + (b - t - req_h) // 2, b - req_h))
 
-        # Apply tool/no-activate style before mapping, set explicit geometry, then re-enforce topmost after layout
+        # Apply tool/no-activate style before mapping, set explicit geometry, then re-enforce topmost without activating
         w.geometry(f"{req_w}x{req_h}+{x}+{y}")
         if self.make_window:
             try:
@@ -357,11 +409,17 @@ class AlertPopup:
         w.geometry(f"{req_w}x{req_h}+{x}+{y}")
         w.update_idletasks()
         if self.make_window:
+            if callable(show_popup_noactivate):
+                try:
+                    show_popup_noactivate(w)
+                except Exception:
+                    pass
             try:
                 self.make_window(w)
             except Exception:
                 pass
-        w.lift()
+        else:
+            w.lift()
 
     def close(self) -> None:
         self.chart_btn = None

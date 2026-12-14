@@ -2,6 +2,7 @@
 interactive panel). Everything it shows comes from AppController."""
 from __future__ import annotations
 
+import math
 import time
 import tkinter as tk
 import tkinter.font as tkfont
@@ -164,7 +165,7 @@ class EditPanel(tk.Frame):
         self.btn_hide.bind("<ButtonPress>", self._hide_hide_tip)
         self.btn_alerts = button(top, "Alerts", view.open_alert_inbox)
         self.btn_alerts.pack(side="left", padx=6)
-        button(top, "Quit", view.request_quit, bg="#7F1D1D").pack(side="right")
+        button(top, "Quit", view._on_quit_click, bg="#7F1D1D").pack(side="right")
         button(top, "Exit edit mode", view.exit_edit).pack(side="right", padx=6)
         self.lbl_head = label(self, "", fg=MUTED)
         self.lbl_head.pack(fill="x", padx=12)
@@ -219,7 +220,11 @@ class EditPanel(tk.Frame):
             if dlg is not None:
                 try:
                     if dlg.winfo_exists():
-                        dlg.destroy()
+                        close_fn = getattr(dlg, "_close", None)
+                        if callable(close_fn):
+                            close_fn()
+                        else:
+                            dlg.destroy()
                 except tk.TclError:
                     pass
                 setattr(self, attr, None)
@@ -376,8 +381,13 @@ class EditPanel(tk.Frame):
             return False
         collapsed_open = self.open_symbol is not None
         if collapsed_open:
-            if not self.view._confirm_discard_unsaved():
+            if self.view._has_unsaved_editor_changes():
+                discard = self.view._confirm_discard_unsaved()
                 self.view._touch()
+                if discard:
+                    self._close()
+                    self.refresh()
+                    self.schedule_resize()
                 return False
             self._close()
             self.update_idletasks()
@@ -688,8 +698,14 @@ class EditPanel(tk.Frame):
 
     def toggle(self, symbol):
         if self.open_symbol == symbol:
+            if not self.view._confirm_discard_unsaved():
+                self.view._touch()
+                return
             self._close()
         else:
+            if self.open_symbol is not None and not self.view._confirm_discard_unsaved():
+                self.view._touch()
+                return
             self._close()
             self._open(symbol)
         self.refresh()
@@ -720,6 +736,9 @@ class EditPanel(tk.Frame):
 
     # ---- header actions --------------------------------------------------------------------------
     def _add(self):
+        if not self.view._confirm_discard_unsaved():
+            self.view._touch()
+            return
         if self._add_dlg is not None and self._add_dlg.winfo_exists():
             self._add_dlg.lift()
             self._add_dlg.focus_force()
@@ -848,7 +867,7 @@ class EditPanel(tk.Frame):
             head.config(text=text, fg=COLORS.get(rv.color, FG))
             self._style_row(rv.symbol, flashing)
         if self.editor is not None and self.editor.winfo_exists():
-            self.editor.refresh_price_line()
+            self.editor._update_live()
             self.editor.refresh_alerts_if_changed()
 
     def schedule_resize(self):
@@ -948,6 +967,7 @@ class WidgetView:
         self.mini: MiniTrackerWindow | None = None
         self.inbox_dlg: AlertInboxDialog | None = None
         self._onboarding_dlg: FirstRunKeyDialog | None = None
+        self._pending_onboarding: bool = False
         self.hidden: bool = False
         self.moving: bool = False
         self._move_bar: tk.Toplevel | None = None
@@ -959,6 +979,11 @@ class WidgetView:
         self._bind_static_tags()
         try:
             self.layer.on_peek_change = self._on_peek_change
+        except Exception:
+            pass
+        try:
+            if hasattr(self.layer, "on_dpi_change"):
+                self.layer.on_dpi_change = self.apply_look
         except Exception:
             pass
         self._quote_listener = self._schedule_quote_refresh
@@ -1793,8 +1818,9 @@ class WidgetView:
             if w_ > 0 or i != 6:
                 x += w_ + gap
         table_w = max(x - gap, content_x1) - content_x1
+        pill_hh = max(9, (self.fs.metrics("linespace") + 4) // 2)
         hdr_y1 = card_pad
-        hdr_y2 = card_pad + lh + 6
+        hdr_y2 = card_pad + max(lh + 6, pill_hh * 2 + 6)
         header_mid = (hdr_y1 + hdr_y2) // 2
         header_card = None
         if not self.transparent:
@@ -1878,13 +1904,13 @@ class WidgetView:
         if filter_active:
             filter_w = max(44, 18 + self.fs.measure(f"{shown_n}/{total_n}") + 8)
         else:
-            filter_w = 22
+            filter_w = max(22, self.fs.metrics("linespace") + 8)
         unacked_n = self._unacked_count()
         inbox_txt = f"🔔 {unacked_n}" if unacked_n > 0 else "🔔"
         inbox_w = max(22, self.fs.measure(inbox_txt) + 12)
         inbox_gap = 8
         mini_open = self.mini_open
-        gear_w, gear_gap = 16, 5
+        gear_w, gear_gap = max(16, min(28, self.fs.measure("⚙") + 4)), 5
         mini_w = self.fs.measure("Mini") + 6 + TOGGLE_W
         hx_end = hx + inbox_gap + filter_w + filter_gap + inbox_w + TOGGLE_GAP + mini_w + 4 + gear_gap + gear_w
 
@@ -2032,10 +2058,10 @@ class WidgetView:
         mini_x1 = gear_x2 - gear_w - gear_gap - mini_w - 4
         inbox_x2 = mini_x1 - 8
         filter_x2 = inbox_x2 - inbox_w - filter_gap
-        self._draw_main_filter_btn(filter_x2, header_mid, filter_w, filter_active, shown_n, total_n)
-        self._draw_inbox_badge(inbox_x2, header_mid, inbox_w, unacked_n)
+        self._draw_main_filter_btn(filter_x2, header_mid, filter_w, filter_active, shown_n, total_n, pill_hh=pill_hh)
+        self._draw_inbox_badge(inbox_x2, header_mid, inbox_w, unacked_n, pill_hh=pill_hh)
         self._draw_mini_toggle(mini_x1, header_mid, mini_open)
-        self._draw_settings_gear(gear_x2, header_mid, gear_w)
+        self._draw_settings_gear(gear_x2, header_mid, gear_w, pill_hh=pill_hh)
         c.config(width=total_w, height=total_h)
         bw = 0 if self.transparent else 1
         self.layer.fit(total_w + 2 * bw, total_h + 2 * bw)
@@ -2250,6 +2276,10 @@ class WidgetView:
     def open_api_key_onboarding(self) -> None:
         if self._cleaned_up or not self._root_exists():
             return
+        if self.hidden:
+            self._pending_onboarding = True
+            return
+        self._pending_onboarding = False
         if self._onboarding_dlg is not None:
             try:
                 if self._onboarding_dlg.winfo_exists():
@@ -2313,7 +2343,7 @@ class WidgetView:
             pass
 
     def _on_filter_press(self, _e):
-        if self.moving:
+        if self.moving or self.hidden:
             return None
         self._hide_row_popover()
         return "break"
@@ -2326,10 +2356,10 @@ class WidgetView:
             self.hide_tooltip()
             self.toggle_main_filter()
 
-    def _draw_main_filter_btn(self, x2: int, cy: int, w: int, is_active: bool, shown: int, total: int) -> None:
+    def _draw_main_filter_btn(self, x2: int, cy: int, w: int, is_active: bool, shown: int, total: int, *, pill_hh: int = 9) -> None:
         c, tag = self.canvas, "status_main_filter"
         fx1, fx2 = x2 - w, x2
-        fy1, fy2 = cy - 9, cy + 9
+        fy1, fy2 = cy - pill_hh, cy + pill_hh
         base_fill = "" if self.transparent else ("#172554" if is_active else BG2)
         bg_poly = c.create_polygon(
             rounded_rect_points(fx1, fy1, fx2, fy2, 4), smooth=True,
@@ -2397,23 +2427,23 @@ class WidgetView:
             pass
 
     def _on_inbox_press(self, _e):
-        if self.moving:
+        if self.moving or self.hidden:
             return None
         self._hide_row_popover()
         return "break"
 
     def _on_inbox_release(self, e) -> None:
-        if self.moving:
+        if self.moving or self.hidden:
             return
         bbox = self.canvas.bbox("status_inbox_badge")
         if bbox and bbox[0] <= e.x <= bbox[2] and bbox[1] <= e.y <= bbox[3]:
             self.hide_tooltip()
             self.open_alert_inbox()
 
-    def _draw_inbox_badge(self, x2: int, cy: int, w: int, count: int) -> None:
+    def _draw_inbox_badge(self, x2: int, cy: int, w: int, count: int, *, pill_hh: int = 9) -> None:
         c, tag = self.canvas, "status_inbox_badge"
         bx1, bx2 = x2 - w, x2
-        by1, by2 = cy - 9, cy + 9
+        by1, by2 = cy - pill_hh, cy + pill_hh
         has_unread = count > 0
         base_fill = "" if self.transparent else ("#452A06" if has_unread else BG2)
         bg_poly = c.create_polygon(
@@ -2487,7 +2517,7 @@ class WidgetView:
         self._bind_tooltip(tag, "Disable Mini Tracker" if on else "Enable Mini Tracker")
 
     def on_mini_toggle_click(self, event=None) -> None:
-        if self.moving:
+        if self.moving or self.hidden:
             return
         self.hide_tooltip()
         self._hide_row_popover()
@@ -2524,23 +2554,23 @@ class WidgetView:
             pass
 
     def _on_gear_press(self, _e):
-        if self.moving:
+        if self.moving or self.hidden:
             return None
         self._hide_row_popover()
         return "break"
 
     def _on_gear_release(self, e) -> None:
-        if self.moving:
+        if self.moving or self.hidden:
             return
         bbox = self.canvas.bbox("status_settings_gear")
         if bbox and bbox[0] <= e.x <= bbox[2] and bbox[1] <= e.y <= bbox[3]:
             self.on_settings_gear_click()
 
-    def _draw_settings_gear(self, x2: int, cy: int, w: int = 18) -> None:
+    def _draw_settings_gear(self, x2: int, cy: int, w: int = 18, *, pill_hh: int = 9) -> None:
         """Compact ⚙ icon button right beside the Mini toggle to enter Edit Mode."""
         c, tag = self.canvas, "status_settings_gear"
         gx1, gx2 = x2 - w, x2
-        gy1, gy2 = cy - 9, cy + 9
+        gy1, gy2 = cy - pill_hh, cy + pill_hh
         base_fill = "" if self.transparent else BG2
         bg_poly = c.create_polygon(
             rounded_rect_points(gx1, gy1, gx2, gy2, 3), smooth=True,
@@ -2556,6 +2586,8 @@ class WidgetView:
         self._bind_tooltip(tag, "Settings / Edit Mode (Alt+Shift+W)")
 
     def on_settings_gear_click(self, event=None) -> None:
+        if self.moving or self.hidden:
+            return
         self.hide_tooltip()
         self.toggle_edit()
 
@@ -2624,10 +2656,23 @@ class WidgetView:
             return
         self.request_restart()
 
+    def _on_quit_click(self) -> None:
+        if not self._confirm_discard_unsaved():
+            self._touch()
+            return
+        self.request_quit()
+
     def _destroy_edit_panel(self) -> None:
         for w in list(self.root.winfo_children()):
             if isinstance(w, _EDIT_DIALOG_TYPES):
-                w.destroy()
+                try:
+                    close_fn = getattr(w, "_close", None)
+                    if callable(close_fn):
+                        close_fn()
+                    else:
+                        w.destroy()
+                except tk.TclError:
+                    pass
         if self.panel is not None:
             self.panel.destroy()
             self.panel = None
@@ -2985,6 +3030,13 @@ class WidgetView:
                 except tk.TclError:
                     pass
                 self.inbox_dlg = None
+            if self._onboarding_dlg is not None:
+                try:
+                    if self._onboarding_dlg.winfo_exists():
+                        self._onboarding_dlg.destroy()
+                except tk.TclError:
+                    pass
+                self._onboarding_dlg = None
             if self.editing:
                 self.exit_edit(hide_after=True, force=True)
             if self.moving:
@@ -3002,6 +3054,18 @@ class WidgetView:
                 setter(False)
             if self.mini_open:
                 self.mini.set_privacy_hidden(False)
+            if self._pending_onboarding:
+                self._pending_onboarding = False
+                if not getattr(self.ctrl, "is_demo", False):
+                    total_keys = 0
+                    info_fn = getattr(self.ctrl, "key_pool_info", None)
+                    if callable(info_fn):
+                        try:
+                            total_keys = int((info_fn() or {}).get("total", 0))
+                        except Exception:
+                            total_keys = 0
+                    if total_keys == 0:
+                        self.open_api_key_onboarding()
 
     # ---- mini tracker ------------------------------------------------------------------------------
     def open_stock_editor(self, symbol: str) -> None:
@@ -3066,18 +3130,63 @@ class WidgetView:
             row = self.ctrl.rows.get(s.symbol)
             rv = rv_by_sym.get(s.symbol)
             t = row.tick if row else None
-            price = float(t.price) if (t and t.price > 0) else None
+            last_reg = (self.ctrl.engine.state.get("last_regular") or {}).get(s.symbol) if isinstance(getattr(self.ctrl, "engine", None), object) and isinstance(getattr(self.ctrl.engine, "state", None), dict) else None
+            if not isinstance(last_reg, dict):
+                last_reg = {}
+            price = None
+            if t and t.price is not None:
+                try:
+                    tp = float(t.price)
+                    if math.isfinite(tp) and tp > 0:
+                        price = tp
+                except (TypeError, ValueError):
+                    price = None
+            if price is None:
+                for cand in (
+                    getattr(row, "ah_price", None) if row else None,
+                    getattr(row, "reg_price", None) if row else None,
+                    getattr(row, "pre_price", None) if row else None,
+                    last_reg.get("price"),
+                ):
+                    if cand is not None:
+                        try:
+                            cp = float(cand)
+                            if math.isfinite(cp) and cp > 0:
+                                price = cp
+                                break
+                        except (TypeError, ValueError):
+                            pass
             pct = None
-            if t:
-                if t.change_pct is not None:
-                    pct = float(t.change_pct)
-                elif t.prev_close and t.prev_close > 0:
-                    pct = float((t.price - t.prev_close) / t.prev_close * 100)
+            if price is not None:
+                if t and t.price is not None and t.price > 0 and t.change_pct is not None:
+                    try:
+                        cp = float(t.change_pct)
+                        if math.isfinite(cp):
+                            pct = cp
+                    except (TypeError, ValueError):
+                        pct = None
+                elif t and t.price is not None and t.price > 0 and t.prev_close and t.prev_close > 0:
+                    try:
+                        cp = float((t.price - t.prev_close) / t.prev_close * 100)
+                        if math.isfinite(cp):
+                            pct = cp
+                    except (TypeError, ValueError, ArithmeticError):
+                        pct = None
+                elif last_reg.get("prev_close"):
+                    try:
+                        pc_f = float(last_reg["prev_close"])
+                        if math.isfinite(pc_f) and pc_f > 0:
+                            cp = (price - pc_f) / pc_f * 100.0
+                            if math.isfinite(cp):
+                                pct = cp
+                    except (TypeError, ValueError, ZeroDivisionError):
+                        pct = None
             day_lo = rv.day_low if rv is not None else None
             day_hi = rv.day_high if rv is not None else None
             alert_badge = "ALERT" if s.symbol in flashing else None
             disp_fn = getattr(self.ctrl, "display_name_for", None)
             comp_name = disp_fn(s.symbol) if callable(disp_fn) else s.nickname
+            rv_col = rv.color if rv is not None else "neutral"
             out.append({
                 "symbol": s.symbol,
                 "company_name": comp_name,
@@ -3086,6 +3195,8 @@ class WidgetView:
                 "category": s.category,
                 "alert": alert_badge,
                 "flashing": s.symbol in flashing,
+                "color": rv_col,
+                "stale": rv_col == "amber",
                 "day_low": day_lo,
                 "day_high": day_hi,
                 "range_label": range_lbl,
