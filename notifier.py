@@ -36,6 +36,7 @@ class WindowsBackends(NullBackends):
         self._popup, self._flash = popup, flash_cb
         self._toaster = None
         self._lock = threading.Lock()
+        self._q_lock = threading.Lock()
         self._toast_q: Optional[queue.Queue] = None
         self._toast_thread: Optional[threading.Thread] = None
         self._mode = None
@@ -50,7 +51,7 @@ class WindowsBackends(NullBackends):
                 log.warning("no toast library available; toasts disabled")
 
     def _ensure_toast_worker(self) -> queue.Queue:
-        with self._lock:
+        with self._q_lock:
             if self._toast_q is None:
                 self._toast_q = queue.Queue(maxsize=32)
             if self._toast_thread is None or not self._toast_thread.is_alive():
@@ -265,6 +266,8 @@ class Notifier:
         if not chime and not toast:
             return False
         t_now = now or self.now_fn()
+        # Intentional: approaching alerts suppress both chimes and toasts during Quiet Hours
+        # (matching the Settings -> Alerts & Sound Quiet Hours checkbox copy).
         if self.muted or in_quiet_hours(self.cfg, t_now):
             return False
         delivered = False
@@ -332,16 +335,23 @@ class Notifier:
             prev_sys_prio = (prev.get("system_event_prio") or "MEDIUM") if prev_sys else None
 
             if active_high is not None and eff_prio != "HIGH":
-                prev_live_ids = list(active_high.get("live_event_ids", []))
-                prev_live_prios = dict(active_high.get("live_event_prios", {}))
-                prev_off_prio = active_high.get("offline_summary_prio") if active_high.get("has_offline_summary") else None
+                base_state = prev if (unacked_prev and isinstance(prev, dict)) else active_high
+                hi_live_ids = list(active_high.get("live_event_ids", []))
+                prev_live_ids = list(dict.fromkeys(hi_live_ids + list(base_state.get("live_event_ids", []))))
+                prev_live_prios = {
+                    **dict(active_high.get("live_event_prios", {})),
+                    **dict(base_state.get("live_event_prios", {})),
+                }
+                prev_off_prio = base_state.get("offline_summary_prio") if base_state.get("has_offline_summary") else (
+                    active_high.get("offline_summary_prio") if active_high.get("has_offline_summary") else None
+                )
                 merged_off_prio = max(
                     [p for p in (prev_off_prio, eff_prio) if p], key=lambda p: rank.get(p, 1)
                 )
                 total_count = (prev.get("count", 1) if unacked_prev and prev else 1) + new_count
                 preserved_spec = active_high.get("spec") or spec
                 preserved_text = active_high.get("text") or text
-                prev_sys_cnt = int(active_high.get("system_event_count", 1 if prev_sys else 0))
+                prev_sys_cnt = int(base_state.get("system_event_count", 1 if prev_sys else 0))
                 self._latest = {
                     "text": preserved_text,
                     "priority": "HIGH",
@@ -358,9 +368,18 @@ class Notifier:
                     "system_event_prio": prev_sys_prio,
                 }
                 self._pending_high = active_high
-            elif active_high is not None and eff_prio == "HIGH" and (active_high.get("live_event_ids") or prev_sys):
-                prev_live_ids = list(active_high.get("live_event_ids", []))
-                prev_live_prios = dict(active_high.get("live_event_prios", {}))
+            elif active_high is not None and eff_prio == "HIGH" and (
+                (prev.get("live_event_ids") if (unacked_prev and isinstance(prev, dict)) else None)
+                or active_high.get("live_event_ids")
+                or prev_sys
+            ):
+                base_state = prev if (unacked_prev and isinstance(prev, dict)) else active_high
+                hi_live_ids = list(active_high.get("live_event_ids", []))
+                prev_live_ids = list(dict.fromkeys(hi_live_ids + list(base_state.get("live_event_ids", []))))
+                prev_live_prios = {
+                    **dict(active_high.get("live_event_prios", {})),
+                    **dict(base_state.get("live_event_prios", {})),
+                }
                 if unacked_prev and prev is not None:
                     prev["acked"] = True
                 if active_high is not self._latest:
@@ -369,7 +388,7 @@ class Notifier:
                     self.t.cancel(self._esc_h)
                     self._esc_h = None
                 total_count = (prev.get("count", 1) if unacked_prev and prev else 1) + new_count
-                prev_sys_cnt = int(active_high.get("system_event_count", 1 if prev_sys else 0))
+                prev_sys_cnt = int(base_state.get("system_event_count", 1 if prev_sys else 0))
                 self._latest = {
                     "text": text,
                     "priority": "HIGH",

@@ -75,14 +75,25 @@ _PRIO_CHOICES = {
 _PRIO_BY_TEXT = {v: k for k, v in _PRIO_CHOICES.items()}
 
 
-def prio_choices(escalation_seconds: int = 120) -> dict[str, str]:
+def _format_escalation_label(escalation_seconds: int = 120) -> str:
     try:
         sec = max(10, int(escalation_seconds or 120))
     except (TypeError, ValueError):
         sec = 120
-    if sec == 120:
+    return f"{sec // 60}m" if sec % 60 == 0 else f"{sec}s"
+
+
+def _fmt_plain_dec(d: Decimal) -> str:
+    s = format(d.normalize(), "f")
+    if "." in s:
+        s = s.rstrip("0").rstrip(".")
+    return "0" if s in ("", "-0") else s
+
+
+def prio_choices(escalation_seconds: int = 120) -> dict[str, str]:
+    esc_lbl = _format_escalation_label(escalation_seconds)
+    if esc_lbl == "2m":
         return dict(_PRIO_CHOICES)
-    esc_lbl = f"{sec // 60}m" if sec % 60 == 0 else f"{sec}s"
     out = dict(_PRIO_CHOICES)
     out["HIGH"] = f"HIGH (Popup + {esc_lbl} repeat alarm)"
     return out
@@ -637,7 +648,8 @@ class AlertDialog(tk.Toplevel):
         self.m_dur = menu(srow, self.v_notif_dur, list(_DUR_LABELS.values()), width=11)
         self.m_dur.pack(side="left")
 
-        check(f, "Repeat every 2m until acknowledged", self.v_notif_repeat).pack(anchor="w", pady=4)
+        esc_lbl = _format_escalation_label(getattr(getattr(self.ctrl, "cfg", None), "escalation_seconds", 120))
+        check(f, f"Repeat every {esc_lbl} until acknowledged", self.v_notif_repeat).pack(anchor="w", pady=4)
 
         foot = tk.Frame(f, bg=BG)
         foot.pack(fill="x", pady=(10, 0))
@@ -704,7 +716,7 @@ class AlertDialog(tk.Toplevel):
                         val_p = parse_dec(self.v_val.get(), "Price")
                         pct_v = pct_from_price(base, val_p)
                         if pct_v is not None:
-                            converted = f"{q2(pct_v).normalize()}"
+                            converted = _fmt_plain_dec(q2(pct_v))
                     except Exception:
                         converted = None
                 self.v_val.set(converted if converted is not None else "2.0")
@@ -716,8 +728,8 @@ class AlertDialog(tk.Toplevel):
                         plo = pct_from_price(base, lo_p)
                         phi = pct_from_price(base, hi_p)
                         if plo is not None and phi is not None:
-                            conv_lo = f"{q2(plo).normalize()}"
-                            conv_hi = f"{q2(phi).normalize()}"
+                            conv_lo = _fmt_plain_dec(q2(plo))
+                            conv_hi = _fmt_plain_dec(q2(phi))
                     except Exception:
                         conv_lo = conv_hi = None
                 self.v_lower.set(conv_lo if conv_lo is not None else "-2.0")
@@ -816,7 +828,7 @@ class AlertDialog(tk.Toplevel):
         nxt = cur + step * direction
         if self._cmode_key() == "price" and nxt <= 0:
             nxt = Decimal("0.01")
-        self.v_val.set(f"{nxt:.2f}" if self._cmode_key() == "price" else f"{nxt.normalize()}")
+        self.v_val.set(f"{nxt:.2f}" if self._cmode_key() == "price" else _fmt_plain_dec(nxt))
         self._on_value_edited()
 
     def _on_prio_changed(self, *_):
@@ -976,7 +988,8 @@ class AlertDialog(tk.Toplevel):
             dur_lbl = "1 chime" if spec.sound_seconds == 0 else f"{spec.sound_seconds}s sound"
             bits.append(dur_lbl)
         if spec.repeat_until_ack:
-            bits.append("Repeat 2m")
+            esc_lbl = _format_escalation_label(getattr(getattr(self.ctrl, "cfg", None), "escalation_seconds", 120))
+            bits.append(f"Repeat {esc_lbl}")
         if not bits:
             bits.append("Visual flash only")
         self.lbl_notif_sum.config(text=" · ".join(bits))
@@ -1139,7 +1152,12 @@ class AlertDialog(tk.Toplevel):
         tick = self._cur_tick()
         live = tick.price if (tick and tick.price > 0) else None
         pc = tick.prev_close if tick else None
-        if alert.enabled and live is not None and self.ctrl.engine.would_fire_now(stock, alert, live, pc):
+        eff_pc = (
+            self.ctrl.engine.effective_prev_close(sym, pc, self.ctrl.now_fn())
+            if hasattr(self.ctrl.engine, "effective_prev_close")
+            else pc
+        )
+        if alert.enabled and live is not None and self.ctrl.engine.would_fire_now(stock, alert, live, eff_pc):
             ChoiceDialog(
                 self,
                 f"Current price is ${q2(live):.2f} and this alert is already met. What should happen?",
@@ -1575,6 +1593,7 @@ class AddStockDialog(tk.Toplevel):
         super().__init__(master, bg=BG)
         self.ctrl, self.on_added = ctrl, on_added
         self._checked: Optional[str] = None
+        self._auto_nick: str = ""
         self._checking: bool = False
         self._closed = False
         n, cap = len(ctrl.symbols()), ctrl.cfg.max_symbols
@@ -1634,10 +1653,19 @@ class AddStockDialog(tk.Toplevel):
             self._closed = True
 
     def _invalidate(self):
-        if self._checked and self.v_sym.get().strip().upper() != self._checked:
+        cur_sym = self.v_sym.get().strip().upper()
+        if self._checked and cur_sym != self._checked:
             self._checked = None
             self.btn_add.config(state="disabled")
             self.lbl_status.config(text="", fg=MUTED)
+            if self._auto_nick and self.v_nick.get().strip() == self._auto_nick:
+                self.v_nick.set("")
+                self._auto_nick = ""
+        elif self._checking and self.lbl_status.cget("text") == "Checking…":
+            self.lbl_status.config(text="", fg=MUTED)
+            if self._auto_nick and self.v_nick.get().strip() == self._auto_nick:
+                self.v_nick.set("")
+                self._auto_nick = ""
 
     def _check(self):
         if self._checking:
@@ -1656,6 +1684,8 @@ class AddStockDialog(tk.Toplevel):
         if self._closed or not self.winfo_exists():
             return
         if self.v_sym.get().strip().upper() != sym:
+            if self.lbl_status.cget("text") == "Checking…":
+                self.lbl_status.config(text="", fg=MUTED)
             return
         if exc is not None:
             msg = str(exc) if isinstance(exc, ValidationError) else "Could not check the ticker right now (feed problem)."
@@ -1665,8 +1695,10 @@ class AddStockDialog(tk.Toplevel):
             return
         self._checked = sym
         auto_name = (getattr(tick, "company_name", None) or "").strip()
-        if auto_name and not self.v_nick.get().strip():
+        cur_nick = self.v_nick.get().strip()
+        if auto_name and (not cur_nick or cur_nick == self._auto_nick):
             self.v_nick.set(auto_name)
+            self._auto_nick = auto_name
         name_part = f" ({auto_name})" if auto_name else ""
         self.lbl_status.config(text=f"{sym}{name_part}: {tick.price:.2f} ({tick.source})", fg=GREEN)
         self.btn_add.config(state="normal")

@@ -492,6 +492,8 @@ class MiniTrackerWindow(tk.Toplevel):
             if rows:
                 pruned = [s for s in sel if s in known]
                 if pruned != sel:
+                    # Intentional: keep Mini Tracker blank instead of exposing hidden stocks when
+                    # the sole selected symbol is deleted; Clear/edit resets the filter.
                     if not pruned and any(s in self._prev_known_symbols for s in sel):
                         self._empty_by_deletion = True
                     self._set_state({"selected_symbols": pruned})
@@ -658,12 +660,13 @@ class MiniTrackerWindow(tk.Toplevel):
                 tf_dir = None if (r.get("flashing") or is_stale) else active_tfs.get(r["symbol"])
                 price_fg = AMBER if is_stale else (TICK_FLASH_UP if tf_dir == "up" else (TICK_FLASH_DOWN if tf_dir == "down" else FG))
                 pct_fg = AMBER if (is_stale and color != FLAT) else color
+                # Intentional: Mini Tracker rows have no hover tooltips/highlights; use right-click StockRowPopover.
                 row = self._chip(bg=row_bg)
                 row.pack(fill="x", pady=(ROW_GAP if i else 0, 0))
                 badge_lbl = None
                 # Pack right-side elements first so left columns never clip them.
                 if r.get("alert"):
-                    badge_lbl = tk.Label(row, text=f"[{r['alert']}]", font=("Segoe UI", 8, "bold"),
+                    badge_lbl = tk.Label(row, text=f"[{r['alert']}]", font=self._pill_font,
                                          bg=row_bg, fg=AMBER, bd=0, padx=2)
                     badge_lbl.pack(side="right", padx=(8, 10))
                     self._badges.append(badge_lbl)
@@ -964,7 +967,8 @@ class MiniTrackerWindow(tk.Toplevel):
         if raw_sz is not None:
             try:
                 base_sz = int(raw_sz)
-                row_sz = max(8, min(14, base_sz - 2))
+                # Standard size 11 maps to 10pt rows (matching FONT_ROW = ("Consolas", 10)).
+                row_sz = max(8, min(14, base_sz - 1))
                 ui_sz = max(8, min(14, base_sz - 2))
                 pill_sz = max(7, min(13, base_sz - 3))
                 self._row_font.config(size=row_sz)

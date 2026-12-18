@@ -501,7 +501,14 @@ class AppController:
                     if lo_p > 0 and hi_p > lo_p and target_p > 0:
                         half_pct = ((hi_p - lo_p) / Decimal(2)) / target_p * Decimal(100)
                         if half_pct <= eff_reset:
-                            eff_reset = half_pct * Decimal("0.85")
+                            # Keep eff_reset >= thresh so a flat price inside the trigger zone
+                            # cannot alternate fire -> reset -> fire on every tick.
+                            if half_pct > thresh:
+                                eff_reset = min(eff_reset, max(thresh + Decimal("0.05"), half_pct * Decimal("0.85")))
+                                if eff_reset >= half_pct:
+                                    eff_reset = (thresh + half_pct) / Decimal(2)
+                            else:
+                                eff_reset = thresh
             if key in self._proximity_notified:
                 if dist_pct > eff_reset:
                     self._proximity_notified.discard(key)
@@ -670,15 +677,16 @@ class AppController:
             self.engine._seed_prev_scopes(rt, ss)
             self._pre_catchup_prev_prices[s.symbol] = (rt.prev_price, dict(rt.prev_price_by_scope))
 
-    def _restore_pre_catchup_prev_prices(self) -> None:
+    def _restore_pre_catchup_prev_prices(self, symbols: Optional[set[str]] = None) -> None:
         if not self._pre_catchup_prev_prices:
             return
-        for sym, (prev_px, by_scope) in self._pre_catchup_prev_prices.items():
+        keys = list(self._pre_catchup_prev_prices.keys()) if symbols is None else [s for s in symbols if s in self._pre_catchup_prev_prices]
+        for sym in keys:
+            prev_px, by_scope = self._pre_catchup_prev_prices.pop(sym)
             rt = self.engine.runtime(sym)
             rt.prev_price = prev_px
             rt.prev_price_by_scope = dict(by_scope)
             rt._scopes_seeded = True
-        self._pre_catchup_prev_prices.clear()
 
     def on_ticks(self, ticks: list, now: datetime) -> None:
         now = _to_utc(now)
@@ -787,7 +795,9 @@ class AppController:
 
                 # Prevent slower REST polls with older provider_time from regressing fresher WS prices
                 if (
-                    row.tick is not None
+                    session == Session.REGULAR
+                    and not row.paused
+                    and row.tick is not None
                     and getattr(row.tick, "source", "") == "finnhub_ws"
                     and getattr(t, "source", "") != "finnhub_ws"
                     and t.provider_time is not None
@@ -1365,6 +1375,7 @@ class AppController:
 
     def housekeeping(self, now: datetime) -> None:
         """Call every few seconds: stale-feed alert (>3 min offline during market hours)."""
+        now = _to_utc(now)
         self._check_provider_invalid_keys(now)
         session = self.session(now)
         self._check_session_transition(session, now)
@@ -1377,14 +1388,25 @@ class AppController:
                                           feed_src, condition="Feed offline: price data is stale",
                                           note="Feed offline: price data is stale")])
         now_utc = _to_utc(now)
-        if self.polling_enabled and not self._catchup_in_flight and self._pending_catchup_since is None:
+        if (
+            self.polling_enabled
+            and not self._catchup_in_flight
+            and self._pending_catchup_since is None
+            and not self._pending_catchup_symbols
+        ):
             if self._last_active_saved_at is None or (now_utc - self._last_active_saved_at).total_seconds() >= 25:
                 self._touch_active(now_utc)
                 self._save_state(now_utc, active_touched=True)
 
     def mark_shutdown(self, now: Optional[datetime] = None) -> None:
-        t_now = now or self.now_fn()
-        candidates = [d for d in (self._pending_catchup_since, self._catchup_since if self._catchup_in_flight else None) if d is not None]
+        t_now = _to_utc(now or self.now_fn())
+        candidates = [
+            d for d in (
+                self._pending_catchup_since,
+                self._catchup_since if self._catchup_in_flight else None,
+                *self._pending_catchup_symbols.values(),
+            ) if d is not None
+        ]
         if candidates:
             preserve = min(candidates)
             self._set_pending_catchup_since(preserve)
@@ -1396,6 +1418,7 @@ class AppController:
 
     def on_wake(self, now: datetime) -> None:
         """Wake, unlock or remote-desktop reconnect: poll immediately and run async offline catch-up."""
+        now = _to_utc(now)
         with self._state_lock:
             prev_active = self._pending_catchup_since or _parse_iso_utc(self.engine.state.get("last_active_at"))
             self._last_session = self.session(now)
@@ -1420,7 +1443,7 @@ class AppController:
                     self._queued_wake_since = self._catchup_since or now_utc
                 return False
             pending_sym_map = dict(self._pending_catchup_symbols)
-            retry_only_syms = bool(pending_sym_map) and (since is None)
+            retry_only_syms = bool(pending_sym_map) and (since is None) and (self._pending_catchup_since is None)
             if since is None:
                 if self._pending_catchup_since is not None:
                     since = self._pending_catchup_since
@@ -1429,6 +1452,8 @@ class AppController:
                 else:
                     since = self._startup_last_active_at
                     self._startup_last_active_at = None
+            elif pending_sym_map:
+                since = min(_to_utc(since), min(pending_sym_map.values()))
             if since is None:
                 since = _parse_iso_utc(self.engine.state.get("last_active_at"))
             if since is None:
@@ -1497,13 +1522,19 @@ class AppController:
                     self._catchup_fail_count += 1
                     backoff_s = min(300, 15 * (2 ** (self._catchup_fail_count - 1)))
                     self._catchup_retry_after = done_now + timedelta(seconds=backoff_s)
-                    cands = [since]
-                    if self._pending_catchup_since is not None:
-                        cands.append(self._pending_catchup_since)
-                    if self._queued_wake_since is not None:
-                        cands.append(self._queued_wake_since)
+                    queued_err = self._queued_wake_since
                     self._queued_wake_since = None
-                    self._set_pending_catchup_since(min(cands))
+                    if retry_only_syms and queued_err is None:
+                        for sym in target_syms:
+                            prev_s = self._pending_catchup_symbols.get(sym)
+                            self._pending_catchup_symbols[sym] = since if prev_s is None else min(prev_s, since)
+                    else:
+                        cands = [since]
+                        if self._pending_catchup_since is not None:
+                            cands.append(self._pending_catchup_since)
+                        if queued_err is not None:
+                            cands.append(queued_err)
+                        self._set_pending_catchup_since(min(cands))
                     self._save_state()
                     if buffered:
                         self._replaying_buffer = True
@@ -1517,10 +1548,11 @@ class AppController:
                             self._replaying_buffer = False
                     return
                 self._set_pending_catchup_since(None)
-                self._restore_pre_catchup_prev_prices()
                 failed_fn = getattr(self.provider, "get_last_intraday_failed_symbols", None)
                 failed_syms = set(failed_fn()) if callable(failed_fn) else set()
                 target_set = set(target_syms)
+                succeeded_syms = target_set - failed_syms
+                self._restore_pre_catchup_prev_prices(succeeded_syms)
                 for sym in target_set:
                     if sym in failed_syms:
                         prev_s = self._pending_catchup_symbols.get(sym)
@@ -1554,14 +1586,15 @@ class AppController:
                     finally:
                         self._skip_proximity_replay = False
                         self._replaying_buffer = False
-                self._touch_active(covered_until)
+                if not self._pending_catchup_symbols:
+                    self._touch_active(now_utc)
                 self._save_state()
                 queued = self._queued_wake_since
                 self._queued_wake_since = None
                 if queued is not None and in_flight_since is not None and queued < in_flight_since:
                     self.start_offline_catchup(self.now_fn(), since=queued)
-                elif queued is not None and (_to_utc(self.now_fn()) - covered_until).total_seconds() > 60:
-                    self.start_offline_catchup(self.now_fn(), since=covered_until)
+                elif queued is not None and (_to_utc(self.now_fn()) - now_utc).total_seconds() > 60:
+                    self.start_offline_catchup(self.now_fn(), since=now_utc)
 
         self.run_call(work, on_done)
         return True
@@ -1678,6 +1711,12 @@ class AppController:
             if old is None:
                 raise ValidationError(f"{new.symbol} is not in the watchlist.")
             new = copy.deepcopy(new)
+            for a in new.alerts:
+                if a.condition_mode == "pct" and a.operator not in MOVING_OPERATORS:
+                    if a.pct_base == "buy_price" and (new.trade is None or new.trade.buy_price is None or new.trade.buy_price <= 0):
+                        raise ValidationError(f"{new.symbol}/{a.id}: '% vs Buy Price' requires a Buy Price above 0 on this stock.")
+                    if a.pct_base == "sell_price" and (new.trade is None or new.trade.sell_price is None or new.trade.sell_price <= 0):
+                        raise ValidationError(f"{new.symbol}/{a.id}: '% vs Sell Price' requires a Sell Price above 0 on this stock.")
             cand = copy.deepcopy(self.wl)
             cand.symbols = [new if s.symbol == new.symbol else s for s in cand.symbols]
             self._commit(cand)
@@ -1714,6 +1753,11 @@ class AppController:
         cand = copy.deepcopy(self.wl)
         stock = cand.get(symbol)
         saved = copy.deepcopy(alert)
+        if saved.condition_mode == "pct" and saved.operator not in MOVING_OPERATORS:
+            if saved.pct_base == "buy_price" and (stock.trade is None or stock.trade.buy_price is None or stock.trade.buy_price <= 0):
+                raise ValidationError(f"{symbol}/{saved.id}: '% vs Buy Price' requires a Buy Price above 0 on this stock.")
+            if saved.pct_base == "sell_price" and (stock.trade is None or stock.trade.sell_price is None or stock.trade.sell_price <= 0):
+                raise ValidationError(f"{symbol}/{saved.id}: '% vs Sell Price' requires a Sell Price above 0 on this stock.")
         replaced = False
         for i, existing in enumerate(stock.alerts):
             if existing.id == saved.id:
@@ -1726,12 +1770,17 @@ class AppController:
         now = self.now_fn()
         sess = self.session(now)
         exp_dt = _parse_iso_utc(saved.expires_at)
+        eff_pc = (
+            self.engine.effective_prev_close(symbol, tick.prev_close, now)
+            if (tick is not None and hasattr(self.engine, "effective_prev_close"))
+            else (tick.prev_close if tick is not None else None)
+        )
         if (
             saved.enabled
             and (exp_dt is None or _to_utc(now) < exp_dt)
             and tick is not None
             and tick.price > 0
-            and self.engine.would_fire_now(stock, saved, tick.price, tick.prev_close)
+            and self.engine.would_fire_now(stock, saved, tick.price, eff_pc)
             and choice not in ("fire_now", "wait_cross")
         ):
             raise ValueError("This condition is already met: choose Fire now or Wait for next cross.")
@@ -1813,6 +1862,12 @@ class AppController:
             self._pre_catchup_prev_prices.pop(symbol, None)
             self._clear_proximity_for(symbol)
             self._save_state()
+            prune_fn = getattr(self.provider, "prune_caches", None)
+            if callable(prune_fn):
+                try:
+                    prune_fn(active_symbols={s.symbol for s in self.wl.symbols})
+                except Exception:
+                    log.debug("prune_caches failed", exc_info=True)
             self._notify_quote_listeners()
             self._notify_inbox_listeners()
         if callable(self.on_symbols_changed):
@@ -2142,8 +2197,8 @@ class AppController:
                         lk["background_mode"] = lk_v
                     elif lk_k == "size":
                         sz = int(lk_v)
-                        if sz not in (9, 11, 13):
-                            raise ValueError("Text size must be Compact (9), Standard (11), or Large (13).")
+                        if not (7 <= sz <= 20):
+                            raise ValueError("Text size must be between 7 and 20.")
                         lk["size"] = sz
                     else:
                         lk[lk_k] = lk_v
@@ -2483,7 +2538,7 @@ class AppController:
         # - Healthy: green
         stale = self.feed.stale
         hb_ref = max(
-            (t for t in (self.last_heartbeat_at, self.feed.regular_since) if t is not None),
+            (_to_utc(t) for t in (self.last_heartbeat_at, self.feed.regular_since) if t is not None),
             default=None,
         )
         if hb_ref is not None and active:
@@ -2515,7 +2570,7 @@ class AppController:
         if not active:
             ref = self.last_poll_at or self.last_heartbeat_at
             if ref is not None:
-                elapsed = max(0.0, (now - ref).total_seconds())
+                elapsed = max(0.0, (now - _to_utc(ref)).total_seconds())
                 rem_min = max(1, int(math.ceil(max(0.0, CLOSED_POLL_S - elapsed) / 60.0)))
             else:
                 rem_min = 15
@@ -2533,14 +2588,14 @@ class AppController:
         else:
             if hb_color == "red":
                 if self.last_heartbeat_at is not None:
-                    age_s = self._fmt_age((now - self.last_heartbeat_at).total_seconds())
+                    age_s = self._fmt_age((now - _to_utc(self.last_heartbeat_at)).total_seconds())
                     hb_tooltip = f"Outage, last update {age_s} ago"
                 else:
                     hb_tooltip = "Outage, no data received"
             elif hb_color == "amber":
                 using_fb = self._using_yahoo_fallback or bool(getattr(self.provider, "using_yahoo_fallback", False))
                 if self.last_heartbeat_at is not None:
-                    age_s = self._fmt_age((now - self.last_heartbeat_at).total_seconds())
+                    age_s = self._fmt_age((now - _to_utc(self.last_heartbeat_at)).total_seconds())
                     hb_tooltip = (
                         f"Yahoo backup, updated {age_s} ago"
                         if using_fb
@@ -2550,7 +2605,7 @@ class AppController:
                     hb_tooltip = "Yahoo backup active" if using_fb else "Feed degraded, retrying"
             else:
                 if self.last_heartbeat_at is not None:
-                    age_s = max(0, int((now - self.last_heartbeat_at).total_seconds()))
+                    age_s = max(0, int((now - _to_utc(self.last_heartbeat_at)).total_seconds()))
                     live_lbl = "Live (WS)" if self.is_ws_streaming_live() else "Live"
                     hb_tooltip = f"{live_lbl}, updated {age_s}s ago"
                 else:
@@ -2648,6 +2703,8 @@ class AppController:
                 if pre_ok
                 else None
             )
+            # Intentional: during PH, RH retains the previous Regular Hours closing price as the
+            # reference anchor price (while PH/AH clear on ET date rollover).
             reg = (row.reg_price if row.reg_price is not None else
                    (_safe_dec(ss.get("reg_price")) or
                     _safe_dec((self.engine.state.get("last_regular", {}).get(s.symbol) or {}).get("price"))))

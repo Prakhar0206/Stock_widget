@@ -171,7 +171,8 @@ def test_m11_proximity_silence_persistence_narrow_channel_and_catchup(tmp_path):
     cfg = Config(quiet_hours_ist=(dtime(0, 0), dtime(23, 59)), sound=True, toast=True)
     a_cross = Alert(id="p1", operator="crossing_up", condition_mode="price", value=Dc("100"), trigger="once")
     a_chan = Alert(id="p2", operator="exiting_channel", condition_mode="price", lower=Dc("99.80"), upper=Dc("100.21"), trigger="once")
-    st.save_watchlist(Watchlist(symbols=[StockConfig(symbol="AAPL", alerts=[a_cross, a_chan])]), cfg)
+    a_mid_chan = Alert(id="p3", operator="exiting_channel", condition_mode="price", lower=Dc("99.00"), upper=Dc("102.00"), trigger="once")
+    st.save_watchlist(Watchlist(symbols=[StockConfig(symbol="AAPL", alerts=[a_cross, a_chan, a_mid_chan])]), cfg)
     notifier = Notifier(cfg, NullBackends(), None, lambda: T0)
     ctrl = AppController(cfg, st, _DummyProvider(), notifier, now_fn=lambda: T0)
     ctrl.set_proximity_alert_settings(enabled=True, threshold_pct=1, chime=True, notification=True)
@@ -194,13 +195,20 @@ def test_m11_proximity_silence_persistence_narrow_channel_and_catchup(tmp_path):
     ctrl2 = AppController(ctrl.cfg, st, _DummyProvider(), Notifier(ctrl.cfg, NullBackends(), None, lambda: t2), now_fn=lambda: t2)
     assert ("AAPL", "p1") in ctrl2._proximity_notified
 
-    # Narrow channel (99.80-100.21) proximity resets when price returns to midpoint 100.00
+    # Ultra-narrow channel (99.80-100.21, half_pct=0.205% < thresh=1%) stays latched at midpoint 100.00 to prevent spam
     t3 = T0 + timedelta(seconds=10)
     ctrl2.on_ticks([PriceTick("AAPL", Dc("99.81"), Dc("98"), None, None, None, None, t3, t3, "finnhub")], t3)
     assert ("AAPL", "p2") in ctrl2._proximity_notified
     t4 = T0 + timedelta(seconds=15)
     ctrl2.on_ticks([PriceTick("AAPL", Dc("100.00"), Dc("98"), None, None, None, None, t4, t4, "finnhub")], t4)
-    assert ("AAPL", "p2") not in ctrl2._proximity_notified
+    assert ("AAPL", "p2") in ctrl2._proximity_notified
+    # Tight channel wider than thresh (99.00-102.00, half_pct=1.5% > thresh=1%, < reset_band=2%) resets cleanly at midpoint 100.50
+    t5 = T0 + timedelta(seconds=20)
+    ctrl2.on_ticks([PriceTick("AAPL", Dc("99.50"), Dc("98"), None, None, None, None, t5, t5, "finnhub")], t5)
+    assert ("AAPL", "p3") in ctrl2._proximity_notified
+    t6 = T0 + timedelta(seconds=25)
+    ctrl2.on_ticks([PriceTick("AAPL", Dc("100.50"), Dc("98"), None, None, None, None, t6, t6, "finnhub")], t6)
+    assert ("AAPL", "p3") not in ctrl2._proximity_notified
 
 
 def test_m12_cold_rearm_uses_seed_and_unpause_refreshes_expired(tmp_path):
@@ -526,13 +534,28 @@ def test_h14_h15_m17_m18_m23_m24_m26_companions_and_settings(tmp_path, monkeypat
         assert mt._last_prices == {} and mt._tick_flash == {}
         sfd = StockFilterDialog(root, ctrl.get_mini_tracker_state(), lambda: [], ctrl.set_mini_tracker_state)
         sfd.update()
+        sfd_hdr = next(
+            (ch for ch in sfd.winfo_children() if isinstance(ch, tk.Frame)), None
+        )
+        assert sfd_hdr is not None and sfd_hdr.winfo_reqheight() >= 30
         sfd.destroy()
         mt.destroy()
 
-        # M17: StockRowPopover has dismiss button
+        # M17: StockRowPopover has dismiss button and schedules/cancels outside-click watcher
         pop = StockRowPopover(root)
         pop.show("AAPL", 200.0, 198.0, 202.0, 100, 100)
         assert pop.is_open is True
+        assert pop._outside_click_job is not None
+        top_btns = [
+            w for parent in pop.win.winfo_children()
+            for sub in parent.winfo_children()
+            for w in sub.winfo_children()
+            if isinstance(w, tk.Button) and w.cget("text") == "✕"
+        ]
+        assert len(top_btns) == 1
+        top_btns[0].invoke()
+        assert pop.is_open is False
+        assert pop._outside_click_job is None
         pop.destroy()
 
         # M24: AlertPopup caps long name and scrolls huge bursts so Acknowledge stays inside work area

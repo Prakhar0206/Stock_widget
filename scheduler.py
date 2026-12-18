@@ -80,7 +80,9 @@ class Scheduler(threading.Thread):
         if not is_active_session(session, extended):
             return CLOSED_POLL_S
         if self._ws_reconcile_active(session):
-            return WS_REST_RECONCILE_S
+            if getattr(self.cfg, "adaptive_polling", False):
+                return WS_REST_RECONCILE_S
+            return max(WS_REST_RECONCILE_S, int(self.cfg.poll_seconds))
         if not getattr(self.cfg, "adaptive_polling", False):
             return int(self.cfg.poll_seconds)
         usable_fn = getattr(self.provider, "usable_key_count", None)
@@ -200,7 +202,11 @@ class Scheduler(threading.Thread):
                     t_open = nxt_open(cur_now) if callable(nxt_open) else None
                 if t_open is not None:
                     sec_to_open = (t_open - cur_now).total_seconds()
-            poll_s = WS_REST_RECONCILE_S if (not adaptive and self._ws_reconcile_active(session)) else self.cfg.poll_seconds
+            poll_s = (
+                max(WS_REST_RECONCILE_S, int(self.cfg.poll_seconds))
+                if (not adaptive and self._ws_reconcile_active(session))
+                else self.cfg.poll_seconds
+            )
             return next_delay(active, self.epoch_fn(), poll_s, self.jitter_fn(),
                               seconds_to_open=sec_to_open)
 
@@ -241,7 +247,7 @@ class Scheduler(threading.Thread):
             if (adaptive and active) or (not adaptive and self._ws_reconcile_active(session)):
                 if adaptive and active:
                     return _adaptive_wait()
-                self.current_poll_seconds = WS_REST_RECONCILE_S
+                self.current_poll_seconds = max(WS_REST_RECONCILE_S, int(self.cfg.poll_seconds))
                 return _calc_nominal()
             return _widened_delay()
 
@@ -303,7 +309,7 @@ class Scheduler(threading.Thread):
             self.out.put(("error", "malformed", type(exc).__name__, now))
             return _next_delay_after_attempt() if (adaptive and active) else _calc_nominal()
         if self.provider_session is None:
-            if not adaptive or interval >= 15:
+            if not adaptive:
                 need_status = True
             else:
                 session_changed = (self._last_session is not None and self._last_session != session)

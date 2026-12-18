@@ -144,6 +144,8 @@ class StockRowPopover:
         self._shown_at: float = 0.0
         self._prev_mouse_down: bool = False
         self._waiting_mouse_release: bool = False
+        self._last_anchor_xy: Optional[tuple[int, int]] = None
+        self._last_work_area_fn: Optional[Callable] = None
         self._lbl_title: Optional[tk.Label] = None
         self._lbl_pct: Optional[tk.Label] = None
         self._bar_canvas: Optional[tk.Canvas] = None
@@ -417,6 +419,28 @@ class StockRowPopover:
             lbl.bind("<Button-1>", _on_click)
             self._action_entries.append((text, cb, lbl))
 
+    def _position_within_work_area(self, x_root: int, y_root: int, work_area_fn=None) -> None:
+        self.win.update_idletasks()
+        tw = max(1, self.win.winfo_reqwidth())
+        th = max(1, self.win.winfo_reqheight())
+        l, t, r, b = 0, 0, max(1, self.master.winfo_screenwidth()), max(1, self.master.winfo_screenheight())
+        if callable(work_area_fn):
+            try:
+                wl, wt, wr, wb = work_area_fn(int(x_root), int(y_root))
+                if wr > wl and wb > wt:
+                    l, t, r, b = wl, wt, wr, wb
+            except Exception:
+                pass
+        x = int(x_root) + 4
+        y = int(y_root) + 4
+        if x + tw > r:
+            x = int(x_root) - tw - 4
+        if y + th > b:
+            y = int(y_root) - th - 4
+        x = max(l, min(x, r - tw))
+        y = max(t, min(y, b - th))
+        self.win.geometry(f"+{x}+{y}")
+
     def show(
         self,
         symbol: str,
@@ -434,31 +458,14 @@ class StockRowPopover:
         try:
             self._cancel_focus_job()
             self.symbol = symbol
+            self._last_anchor_xy = (int(x_root), int(y_root))
+            self._last_work_area_fn = work_area_fn
             self._populate_header(
                 symbol, price, day_low, day_high,
                 company_name=company_name, range_label=range_label,
             )
             self._populate_actions(actions)
-            self.win.update_idletasks()
-            tw = max(1, self.win.winfo_reqwidth())
-            th = max(1, self.win.winfo_reqheight())
-            l, t, r, b = 0, 0, max(1, self.master.winfo_screenwidth()), max(1, self.master.winfo_screenheight())
-            if callable(work_area_fn):
-                try:
-                    wl, wt, wr, wb = work_area_fn(int(x_root), int(y_root))
-                    if wr > wl and wb > wt:
-                        l, t, r, b = wl, wt, wr, wb
-                except Exception:
-                    pass
-            x = int(x_root) + 4
-            y = int(y_root) + 4
-            if x + tw > r:
-                x = int(x_root) - tw - 4
-            if y + th > b:
-                y = int(y_root) - th - 4
-            x = max(l, min(x, r - tw))
-            y = max(t, min(y, b - th))
-            self.win.geometry(f"+{x}+{y}")
+            self._position_within_work_area(int(x_root), int(y_root), work_area_fn)
             self._visible = True
             self.win.deiconify()
             self.win.lift()
@@ -481,6 +488,10 @@ class StockRowPopover:
                 symbol, price, day_low, day_high,
                 company_name=company_name, range_label=range_label,
             )
+            if self._last_anchor_xy is not None:
+                self._position_within_work_area(
+                    self._last_anchor_xy[0], self._last_anchor_xy[1], self._last_work_area_fn
+                )
         except tk.TclError:
             pass
 

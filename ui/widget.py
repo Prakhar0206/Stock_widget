@@ -54,6 +54,8 @@ TOGGLE_OFF = {"track": BG2, "outline": MUTED, "thumb": FG, "thumb_outline": ""}
 TOGGLE_ON = {"track": ACCENT, "outline": ACCENT, "thumb": "#FFFFFF", "thumb_outline": ""}
 IDLE_EDIT_S = 60
 HEARTBEAT_MIN_PULSE_GAP_S = 4.0
+# Intentional: AlertInboxDialog is excluded from _EDIT_DIALOG_TYPES so exiting Edit Mode
+# keeps an independently opened Inbox window alive.
 _EDIT_DIALOG_TYPES = (
     AddStockDialog,
     AlertDialog,
@@ -147,6 +149,7 @@ class EditPanel(tk.Frame):
         self.btn_mute.pack(side="left", padx=6)
         self.btn_mini = button(top, "Mini Tracker", view.toggle_mini, bg=ACCENT if view.mini_open else BTN)
         self.btn_mini.pack(side="left", padx=6)
+        # Intentional: EditPanel Hide shares instant panic Privacy Hide (no unsaved-edits prompt).
         self.btn_hide = button(top, "Hide", view.toggle_hidden)
         self.btn_hide.pack(side="left", padx=6)
         self._hide_tip_win: tk.Toplevel | None = None
@@ -1005,10 +1008,12 @@ class WidgetView:
                 self._mini_init_job = self.root.after(100, self._safe_init_mini)
         except Exception:
             pass
-        root.bind_all("<Button>", self._touch, add="+")
-        root.bind_all("<Key>", self._touch, add="+")
-        root.bind_all("<Escape>", self._escape, add="+")
-        root.bind_all("<Return>", self._return_key, add="+")
+        self._bind_all_ids = [
+            ("<Button>", root.bind_all("<Button>", self._touch, add="+")),
+            ("<Key>", root.bind_all("<Key>", self._touch, add="+")),
+            ("<Escape>", root.bind_all("<Escape>", self._escape, add="+")),
+            ("<Return>", root.bind_all("<Return>", self._return_key, add="+")),
+        ]
 
     def _root_exists(self) -> bool:
         try:
@@ -1122,17 +1127,49 @@ class WidgetView:
             except tk.TclError:
                 pass
             self._tip_win = None
+        for seq, funcid in getattr(self, "_bind_all_ids", ()):
+            try:
+                self.root.unbind_all(seq)
+            except tk.TclError:
+                pass
+        self._bind_all_ids = []
+        if getattr(self, "mini", None) is not None:
+            try:
+                if self.mini.winfo_exists():
+                    self.mini.destroy()
+            except tk.TclError:
+                pass
+            self.mini = None
+        if getattr(self, "inbox_dlg", None) is not None:
+            try:
+                if self.inbox_dlg.winfo_exists():
+                    self.inbox_dlg.destroy()
+            except tk.TclError:
+                pass
+            self.inbox_dlg = None
         if self.panel is not None:
-            if getattr(self.panel, "_resize_job", None) is not None:
+            for jattr in ("_resize_job", "_anim_job"):
+                job = getattr(self.panel, jattr, None)
+                if job is not None:
+                    try:
+                        self.panel.after_cancel(job)
+                    except tk.TclError:
+                        pass
+                    setattr(self.panel, jattr, None)
+            wb_id = getattr(self.panel, "_wheel_bind_id", None)
+            if wb_id:
                 try:
-                    self.panel.after_cancel(self.panel._resize_job)
+                    self.root.unbind("<MouseWheel>", wb_id)
                 except tk.TclError:
                     pass
-                self.panel._resize_job = None
-            try:
-                self.panel._hide_restart_tip()
-            except Exception:
-                pass
+                self.panel._wheel_bind_id = None
+            for tip_fn in ("_hide_restart_tip", "_hide_hide_tip"):
+                fn = getattr(self.panel, tip_fn, None)
+                if callable(fn):
+                    try:
+                        fn()
+                    except Exception:
+                        pass
 
     # ---- normal view -------------------------------------------------------------------------------
     @property
@@ -1302,6 +1339,8 @@ class WidgetView:
             if all_rows:
                 pruned = [s for s in sel if s in known]
                 if pruned != sel:
+                    # Intentional: keep Main HUD blank instead of exposing hidden stocks when
+                    # the sole selected symbol is deleted; Clear/edit resets the filter.
                     if not pruned and any(s in self._filter_prev_known_symbols for s in sel):
                         self._filter_empty_by_deletion = True
                     self._set_main_filter_state({"selected_symbols": pruned})
@@ -2185,6 +2224,8 @@ class WidgetView:
             pop.hide()
 
     def _row_popover_actions(self, symbol: str) -> list:
+        # Intentional: Main HUD rows omit hover tooltips in favor of right-click StockRowPopover,
+        # and omit Alerts Inbox here because the header bell badge is always visible.
         return [
             (f"Open Chart ({symbol}) ↗", lambda s=symbol: self.open_chart(s)),
             (f"Edit {symbol}...", lambda s=symbol: self.open_stock_editor(s)),
@@ -2326,7 +2367,13 @@ class WidgetView:
                 pass
             self.inbox_dlg = None
         self.open_stock_editor(symbol)
-        if alert_id and self.panel is not None and self.panel.editor is not None and self.panel.editor.winfo_exists():
+        if (
+            alert_id
+            and self.panel is not None
+            and self.panel.open_symbol == symbol
+            and self.panel.editor is not None
+            and self.panel.editor.winfo_exists()
+        ):
             stock = self.ctrl.stock(symbol)
             alert = next((a for a in stock.alerts if a.id == alert_id), None) if stock else None
             if alert is not None:
@@ -2774,7 +2821,7 @@ class WidgetView:
             except tk.TclError:
                 pass
         bar.protocol("WM_DELETE_WINDOW", self.exit_move_mode)
-        bar.bind("<Escape>", lambda _e: self.exit_move_mode())
+        bar.bind("<Escape>", self._escape)
         bar.bind("<Return>", lambda _e: self.exit_move_mode())
         row = tk.Frame(bar, bg=BG2)
         row.pack(fill="both", expand=True)
@@ -2986,7 +3033,22 @@ class WidgetView:
                 self._drag_origin = None
                 self._drag_pos = None
                 self._drag_start_pos = None
-                self._commit_widget_position(sx, sy)
+                saved_pos = self.ctrl.get_widget_position() if callable(getattr(self.ctrl, "get_widget_position", None)) else None
+                had_saved = (saved_pos is not None) or (
+                    self.look.get("pos_x") is not None and self.look.get("pos_y") is not None
+                )
+                if had_saved:
+                    self._commit_widget_position(sx, sy)
+                else:
+                    set_layer_pos = getattr(self.layer, "set_position", None)
+                    if callable(set_layer_pos):
+                        set_layer_pos(sx, sy)
+                    else:
+                        self._apply_live_move(sx, sy)
+                    layer_look = getattr(self.layer, "look", None)
+                    if isinstance(layer_look, dict):
+                        layer_look["pos_x"], layer_look["pos_y"] = None, None
+                    self.look["pos_x"], self.look["pos_y"] = None, None
                 self._position_move_bar(sx, sy)
             self.exit_move_mode()
             return
@@ -3055,6 +3117,14 @@ class WidgetView:
                 except tk.TclError:
                     pass
                 self._pulse_job = None
+            if self._tick_flash_job is not None:
+                try:
+                    self.root.after_cancel(self._tick_flash_job)
+                except tk.TclError:
+                    pass
+                self._tick_flash_job = None
+            self._tick_flash.clear()
+            self._last_live_prices.clear()
             self.hide_tooltip()
             self._hide_row_popover()
             self._close_main_filter()
@@ -3074,6 +3144,8 @@ class WidgetView:
                     pass
                 self._onboarding_dlg = None
             if self.editing:
+                # Intentional: Alt+Shift+H Privacy Hide uses force=True so the boss-key hides
+                # instantly without blocking on an unsaved-changes modal.
                 self.exit_edit(hide_after=True, force=True)
             if self.moving:
                 self.exit_move_mode(hide_after=True)
@@ -3141,6 +3213,8 @@ class WidgetView:
                 on_open_chart=self.open_chart,
                 alpha=float(self.look.get("opacity", 0.92)),
             )
+            if callable(getattr(self.mini, "apply_look", None)):
+                self.mini.apply_look(self.look)
         self.refresh()
 
     def _on_mini_closed(self):

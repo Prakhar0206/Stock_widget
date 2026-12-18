@@ -592,6 +592,8 @@ class FinnhubProvider(QuoteProvider):
             )
             server_down = self._server_down
             code = self._last_reject_code
+        if server_down and isinstance(last, RateLimited) and "HTTP 5" in str(last):
+            return last
         if waits:
             if rejected_count > 0:
                 return RateLimited(
@@ -740,8 +742,10 @@ class FinnhubProvider(QuoteProvider):
         except Exception:
             raise MalformedResponse("not JSON")
 
-    def _get_yahoo_pool(self) -> ThreadPoolExecutor:
+    def _get_yahoo_pool(self) -> Optional[ThreadPoolExecutor]:
         with self._yahoo_lock:
+            if self._yahoo_closed:
+                return None
             if self._yahoo_pool is None:
                 self._yahoo_pool = ThreadPoolExecutor(max_workers=6, thread_name_prefix="yahoo")
             return self._yahoo_pool
@@ -1173,11 +1177,16 @@ class FinnhubProvider(QuoteProvider):
             ticks[i] = self._apply_yahoo_extended(ticks[i].symbol, ticks[i], session=sess)
             return ticks
         pool = self._get_yahoo_pool()
-        for i, enriched in pool.map(
-            lambda idx: (idx, self._apply_yahoo_extended(ticks[idx].symbol, ticks[idx], session=sess)),
-            idxs,
-        ):
-            ticks[i] = enriched
+        if pool is None:
+            return ticks
+        try:
+            for i, enriched in pool.map(
+                lambda idx: (idx, self._apply_yahoo_extended(ticks[idx].symbol, ticks[idx], session=sess)),
+                idxs,
+            ):
+                ticks[i] = enriched
+        except RuntimeError:
+            return ticks
         return ticks
 
     def _parse_quote(self, sym: str, d) -> PriceTick:
@@ -1255,6 +1264,8 @@ class FinnhubProvider(QuoteProvider):
                 self.trading_periods = {"regular_start": reg_s, "regular_end": reg_e, "post_end": post_e}
 
         def _last_bar(key: str) -> tuple[Optional[Decimal], Optional[int]]:
+            if key == "post" and sess in ("PRE", "REGULAR", "OPEN"):
+                return None, None
             start, end = _bounds(key)
             best_p, best_t = None, None
             if start is not None and end is not None:
@@ -1267,8 +1278,6 @@ class FinnhubProvider(QuoteProvider):
                         best_p, best_t = p, ts
                 if best_p is not None:
                     return best_p, best_t
-            if key == "post" and sess in ("PRE", "REGULAR", "OPEN"):
-                return None, None
             if key == "post" and sess == "AFTER" and start is not None and end is not None:
                 return None, None
             if key == "pre" and sess == "PRE" and start is not None and end is not None:
@@ -1302,6 +1311,8 @@ class FinnhubProvider(QuoteProvider):
 
         def _extract(price_key: str, time_key: str, period_key: str,
                      allow_outside_window: bool = False) -> tuple[Optional[Decimal], Optional[int]]:
+            if period_key == "post" and sess in ("PRE", "REGULAR", "OPEN"):
+                return None, None
             p = _pos_dec(meta.get(price_key))
             ts = _int_ts(meta.get(time_key))
             start, end = _bounds(period_key)
@@ -1339,6 +1350,7 @@ class FinnhubProvider(QuoteProvider):
 
         if sess == "PRE" and has_reg_bars:
             pre_price, pre_ts = None, None
+            ah_price, ah_ts = None, None
 
         pre_low: Optional[Decimal] = None
         pre_high: Optional[Decimal] = None
@@ -1570,7 +1582,12 @@ class FinnhubProvider(QuoteProvider):
             t = self._build_yahoo_fallback_tick(symbols[0], session=sess)
             return [t] if t is not None else []
         pool = self._get_yahoo_pool()
-        built = list(pool.map(lambda s: self._build_yahoo_fallback_tick(s, session=sess), symbols))
+        if pool is None:
+            return []
+        try:
+            built = list(pool.map(lambda s: self._build_yahoo_fallback_tick(s, session=sess), symbols))
+        except RuntimeError:
+            return []
         return [t for t in built if t is not None]
 
     def fetch_market_status(self) -> Optional[dict]:

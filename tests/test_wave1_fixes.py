@@ -261,12 +261,29 @@ def test_h1_early_close_holiday_is_open_and_after_post_end_is_closed():
 
 # --------------------------------------------------------------------------- H2 & M5
 def test_h2_m5_offline_readtimeout_multi5xx_yahoo_and_all401_throttle(monkeypatch):
-    # 1. ReadTimeout probes internet: offline sets _offline=True and server_timeout=False (M5)
-    fp = FinnhubProvider("k1", sleep_fn=lambda _s: None, internet_check_fn=lambda: False)
+    # 1. ReadTimeout probes internet: transitions online -> offline, sets _offline=True and server_timeout=False (M5)
+    class ReadTimeout(Exception):
+        pass
+
+    online_calls = []
+
+    def _probe_online_then_offline():
+        online_calls.append(True)
+        # fetch_quotes() + _request_with_key() check online first; _classify_network_failure() sees offline
+        return len(online_calls) <= 2
+
+    fp = FinnhubProvider("k1", sleep_fn=lambda _s: None, internet_check_fn=_probe_online_then_offline)
+    s_get_called = []
     try:
-        monkeypatch.setattr(fp._s, "get", lambda *a, **kw: (_ for _ in ()).throw(Exception("timeout")))
+        def _raise_read_timeout(*a, **kw):
+            s_get_called.append(True)
+            raise ReadTimeout("read timed out")
+
+        monkeypatch.setattr(fp._s, "get", _raise_read_timeout)
         with pytest.raises(NetworkFailure) as ei:
             fp.fetch_quotes(["AAPL"])
+        assert s_get_called == [True]
+        assert len(online_calls) >= 2
         assert getattr(ei.value, "server_timeout", False) is False
         assert fp.is_offline is True
     finally:
@@ -382,7 +399,18 @@ def test_h3_m7_failed_catchup_backs_off_preserves_queue_and_retries_failed_symbo
     assert len(calls) == 2
     assert "AAPL" not in ctrl._pending_catchup_symbols
     assert "MSFT" in ctrl._pending_catchup_symbols
-    assert ctrl.engine.state["last_active_at"] == t_req.isoformat(timespec="seconds")
+    # While MSFT is still pending, last_active_at must NOT advance past the failed gap
+    assert ctrl.engine.state["last_active_at"] == t_old.isoformat(timespec="seconds")
+    # Once cooldown passes and MSFT succeeds, last_active_at advances to the catch-up request timestamp
+    clock[0] = t_req + timedelta(minutes=6)
+    t_req2 = clock[0]
+    ctrl.on_ticks([tick("101", "AAPL", t_req2)], t_req2)
+    assert len(pending_calls) == 1
+    work3, cb3 = pending_calls.pop(0)
+    clock[0] = t_req2 + timedelta(minutes=2)
+    cb3(work3(), None)
+    assert not ctrl._pending_catchup_symbols
+    assert ctrl.engine.state["last_active_at"] == t_req2.isoformat(timespec="seconds")
 
 
 # --------------------------------------------------------------------------- H4

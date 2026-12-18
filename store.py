@@ -123,7 +123,7 @@ class Store:
     @staticmethod
     def _parse_file(path: Path, cfg: Config) -> Watchlist:
         data = json.loads(path.read_text(encoding="utf-8"), parse_float=Decimal)
-        return parse_watchlist(data, cfg)
+        return parse_watchlist(data, cfg, strict_trade_refs=False)
 
     def _refresh_last_good(self, wl: Watchlist):
         try:
@@ -142,7 +142,7 @@ class Store:
     def save_watchlist(self, wl: Watchlist, cfg: Config) -> None:
         """Validate then write atomically. On failure nothing is written and the error propagates."""
         data = dump_watchlist(wl)
-        parse_watchlist(json.loads(json.dumps(data, allow_nan=False)), cfg)
+        parse_watchlist(json.loads(json.dumps(data, allow_nan=False)), cfg, strict_trade_refs=False)
         prev_wl = self.watchlist_path.read_bytes() if self.watchlist_path.exists() else None
         atomic_write_json(self.watchlist_path, data)
         try:

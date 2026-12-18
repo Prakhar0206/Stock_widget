@@ -272,9 +272,26 @@ class AlertEngine:
 
     @staticmethod
     def _record_history(rt: _Runtime, ts: datetime, price: Decimal, session: Session = Session.REGULAR) -> None:
-        rt.history.append((ts, price))
-        rt.history_sessions.append(session)
-        cutoff = ts - timedelta(hours=24)
+        if not rt.history or ts >= rt.history[-1][0]:
+            rt.history.append((ts, price))
+            rt.history_sessions.append(session)
+        else:
+            # Rare out-of-order insert (e.g. offline catch-up retry appending older bars after live ticks):
+            # keep history chronologically sorted so reverse scans with early break never hide live ticks.
+            items = list(zip(rt.history, rt.history_sessions))
+            insert_at = len(items)
+            while insert_at > 0 and items[insert_at - 1][0][0] > ts:
+                insert_at -= 1
+            items.insert(insert_at, ((ts, price), session))
+            maxlen = rt.history.maxlen or 30000
+            if len(items) > maxlen:
+                items = items[-maxlen:]
+            rt.history.clear()
+            rt.history_sessions.clear()
+            for (h_ts, h_px), h_sess in items:
+                rt.history.append((h_ts, h_px))
+                rt.history_sessions.append(h_sess)
+        cutoff = rt.history[-1][0] - timedelta(hours=24)
         while rt.history and rt.history[0][0] < cutoff:
             rt.history.popleft()
             if rt.history_sessions:
@@ -289,9 +306,6 @@ class AlertEngine:
                 for sc in ("all", "regular", "extended"):
                     rt.prev_price_by_scope.setdefault(sc, base)
             rt._scopes_seeded = True
-        elif rt.prev_price is not None:
-            for sc in ("all", "regular", "extended"):
-                rt.prev_price_by_scope.setdefault(sc, rt.prev_price)
 
     def effective_prev_close(
         self, symbol: str, tick_prev_close: Optional[Decimal], when: datetime
@@ -335,8 +349,11 @@ class AlertEngine:
         ss["last_price"] = str(price)
         tick_pc = _safe_dec(tick.prev_close)
         if tick_pc is not None and tick_pc > 0:
-            ss["prev_close"] = str(tick_pc)
-            ss["prev_close_date"] = et_date
+            if session != Session.CLOSED:
+                ss["prev_close"] = str(tick_pc)
+                ss["prev_close_date"] = et_date
+            elif ss.get("prev_close") is None:
+                ss["prev_close"] = str(tick_pc)
         if tick.pre_price is not None and _safe_dec(tick.pre_price) is not None:
             ss["pre_price"] = str(tick.pre_price)
         elif session == Session.PRE:
@@ -558,7 +575,11 @@ class AlertEngine:
                         if not rearm_ok:
                             continue
                         st["state"] = ARMED
-                        prev_for_scope = rt.prev_price_by_scope.get(a.session_scope, rt.prev_price)
+                        prev_for_scope = (
+                            rt.prev_price_by_scope.get(a.session_scope)
+                            if rt._scopes_seeded
+                            else rt.prev_price_by_scope.get(a.session_scope, rt.prev_price)
+                        )
                         if a.operator == "crossing" and not self._crossing_prev_outside_band(
                             stock, a, prev_for_scope, pc
                         ):
@@ -626,7 +647,11 @@ class AlertEngine:
         """Returns (cond_met, rearm_ok, needs_confirm, target_text).
         `needs_confirm` is True for state/moving conditions when `noisy=True`."""
         op = a.operator
-        prev = rt.prev_price_by_scope.get(a.session_scope, rt.prev_price)
+        prev = (
+            rt.prev_price_by_scope.get(a.session_scope)
+            if rt._scopes_seeded
+            else rt.prev_price_by_scope.get(a.session_scope, rt.prev_price)
+        )
         band = self.cfg.level_rearm_band_pct / Decimal("100")
 
         if op in MOVING_OPERATORS:
@@ -761,7 +786,11 @@ class AlertEngine:
             if not rearm_ok:
                 return None
             st["state"] = state = ARMED
-            prev_for_scope = rt.prev_price_by_scope.get(a.session_scope, rt.prev_price)
+            prev_for_scope = (
+                rt.prev_price_by_scope.get(a.session_scope)
+                if rt._scopes_seeded
+                else rt.prev_price_by_scope.get(a.session_scope, rt.prev_price)
+            )
             if a.operator == "crossing" and not self._crossing_prev_outside_band(
                 stock, a, prev_for_scope, tick.prev_close
             ):

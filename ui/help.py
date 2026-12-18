@@ -142,6 +142,10 @@ class HelpDialog(tk.Toplevel):
         self.select_tab(initial_tab)
         self.update_idletasks()
         place_near_widget(self, place_anchor or parent)
+        self.update_idletasks()
+        self._sync_scroll_viewport()
+        self.update_idletasks()
+        self._clamp_to_work_area()
         self._ready = True
         try:
             self.focus_force()

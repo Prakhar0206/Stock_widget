@@ -87,6 +87,8 @@ class Config:
     quiet_hours_ist: Optional[tuple] = None      # (start, end) as datetime.time
     hotkeys_enabled: bool = True
     extended_hours: bool = True
+    # Intentional: Config() defaults adaptive_polling=False for legacy unit tests, while
+    # parse_config()/load_config() enable adaptive_polling=True for real user configs.
     adaptive_polling: bool = False
     look: dict = field(default_factory=dict)     # desktop-layer look settings
     api_keys: list = field(default_factory=list, repr=False)
@@ -197,6 +199,7 @@ def parse_config(d: dict, num_env_keys: int = 0, *, env_keys: Optional[list[str]
         poll_s = default_poll
     else:
         poll_s = _int(d, "poll_seconds", default_poll)
+        # Intentional: legacy saved configs with 60s polling auto-upgrade to 15s when 4+ keys fit budget.
         if poll_s == 60 and fits_15s:
             poll_s = 15
     cfg = Config(

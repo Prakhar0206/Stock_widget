@@ -388,10 +388,15 @@ class AlertPopup:
         if mid_h > max_mid_h:
             mid_canvas.config(width=mid_w, height=max_mid_h, scrollregion=(0, 0, mid_w, mid_h))
             mid_sb.pack(side="right", fill="y")
-            mid_canvas.bind(
-                "<MouseWheel>",
-                lambda e, cv=mid_canvas: cv.yview_scroll(int(-e.delta / 120) or (-1 if e.delta > 0 else 1), "units"),
-            )
+
+            def _on_popup_wheel(e, cv=mid_canvas):
+                if getattr(e, "delta", 0):
+                    try:
+                        cv.yview_scroll(int(-e.delta / 120) or (-1 if e.delta > 0 else 1), "units")
+                    except tk.TclError:
+                        pass
+
+            w.bind("<MouseWheel>", _on_popup_wheel)
             w.update_idletasks()
 
         req_w, req_h = w.winfo_reqwidth(), w.winfo_reqheight()

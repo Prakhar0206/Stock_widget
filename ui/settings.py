@@ -685,7 +685,7 @@ class SettingsDialog(tk.Toplevel):
 
         sec_a = tk.Frame(tab, bg=BG2, highlightthickness=1, highlightbackground="#383838")
         sec_a.pack(fill="x", pady=(0, 8))
-        label(sec_a, "Desktop HUD Style (Opacity also applies to Mini Tracker)", fg=FG, bold=True, bg=BG2).pack(
+        label(sec_a, "Desktop HUD Style (Opacity & Text size also apply to Mini Tracker)", fg=FG, bold=True, bg=BG2).pack(
             anchor="w", padx=12, pady=(10, 6)
         )
 
@@ -1094,6 +1094,12 @@ class SettingsDialog(tk.Toplevel):
                 except (TypeError, ValueError):
                     pass
                 self._opacity_dirty = False
+                fn = getattr(self.ctrl, "on_look_changed", None)
+                if callable(fn):
+                    try:
+                        fn(look)
+                    except Exception:
+                        pass
                 self.lbl_status.config(text=str(exc) or "Could not save appearance.", fg=RED)
 
     def refresh_keys_list(self) -> None:

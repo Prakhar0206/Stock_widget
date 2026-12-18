@@ -371,6 +371,9 @@ def test_l2_finnhub_ws_key_pairs_intentional_wake_error_1000_and_intra_sec_order
     q = queue.Queue()
     rejected = []
     captured_cbs = {}
+    ran_done = threading.Event()
+    idx_after_1000 = []
+    idx_after_401 = []
 
     class _FakeWS:
         def send(self, _txt):
@@ -381,14 +384,17 @@ def test_l2_finnhub_ws_key_pairs_intentional_wake_error_1000_and_intra_sec_order
 
         def run_forever(self, **_kw):
             captured_cbs["on_open"](self)
-            # Clean close 1000 must be ignored by _on_error
+            # Clean close 1000 must be ignored by _on_error (must NOT rotate _key_idx)
             err_1000 = Exception("normal closure")
             err_1000.status_code = 1000
             captured_cbs["on_error"](self, err_1000)
-            # HTTP 401 notifies REST pool
+            idx_after_1000.append(ws._key_idx)
+            # HTTP 401 notifies REST pool and rotates _key_idx to next key
             err_401 = Exception("Unauthorized")
             err_401.status_code = 401
             captured_cbs["on_error"](self, err_401)
+            idx_after_401.append(ws._key_idx)
+            ran_done.set()
             ws.stop()
 
     def fake_factory(url, **kw):
@@ -397,7 +403,7 @@ def test_l2_finnhub_ws_key_pairs_intentional_wake_error_1000_and_intra_sec_order
         return _FakeWS()
 
     ws = FinnhubWebSocketStream(
-        lambda: [(2, "k2")],
+        lambda: [(1, "k1"), (2, "k2")],
         lambda: ["AAPL"],
         lambda _s: None,
         lambda: True,
@@ -416,11 +422,12 @@ def test_l2_finnhub_ws_key_pairs_intentional_wake_error_1000_and_intra_sec_order
     assert ws._pending["AAPL"]["price"] == Decimal("205.0")
 
     ws.start()
-    deadline = threading.Event()
-    deadline.wait(0.8)
+    assert ran_done.wait(3.0)
     ws.stop()
-    assert "token=k2" in captured_cbs.get("url", "")
-    assert rejected == [("k2", 401)]
+    assert "token=k1" in captured_cbs.get("url", "")
+    assert idx_after_1000 == [0]
+    assert idx_after_401 == [1]
+    assert rejected == [("k1", 401)]
 
     ws.on_wake()
     assert ws._intentional_close is True
@@ -503,9 +510,10 @@ def test_l5_l6_l7_l8_models_messages_engine_watchlist_market_clock():
     assert models.clean_company_name("JPMorgan Chase & Co.") == "JPMorgan Chase"
     assert models.clean_company_name("AT&T Inc.") == "AT&T"
 
-    # Naive UTC safety
+    # Naive UTC safety (19:00 UTC == 00:30 IST -> True; 06:00 UTC == 11:30 IST -> False)
     cfg = Config(quiet_hours_ist=(dtime(23, 0), dtime(7, 0)))
-    assert isinstance(in_quiet_hours(cfg, datetime(2026, 6, 15, 19, 0)), bool)
+    assert in_quiet_hours(cfg, datetime(2026, 6, 15, 19, 0)) is True
+    assert in_quiet_hours(cfg, datetime(2026, 6, 15, 6, 0)) is False
     assert market_clock.MarketCalendar().session_at(T_REG.replace(tzinfo=None)) == market_clock.Session.REGULAR
 
     # Strict bool + open_ended clears expires_at
@@ -604,8 +612,12 @@ def test_l13_l15_l17_l21_l22_l26_l29_l31_ui_polish(tmp_path, tk_root):
     tk_root.update_idletasks()
     assert view.mini_open
 
+    view.apply_look({"font": "Consolas", "size": 11, "opacity": 0.90})
+    assert int(view.mini._row_font.cget("size")) == 10
     view.apply_look({"font": "Consolas", "size": 13, "opacity": 0.75})
-    assert view.f.actual("family")
+    assert view.f.cget("family") == "Consolas"
+    assert int(view.f.cget("size")) == 13
+    assert int(view.mini._row_font.cget("size")) == 12
     assert abs(view.mini._alpha - 0.75) < 1e-6
 
     dlg = MiniTrackerSettingsDialog(

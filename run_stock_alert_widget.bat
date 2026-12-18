@@ -129,11 +129,7 @@ if "%IS_DEMO%"=="0" if "%HAS_API_KEY%"=="0" call :check_reg_keys
 if "%IS_DEMO%"=="0" if "%HAS_API_KEY%"=="0" call :check_config_key
 
 if "%IS_DEMO%"=="0" if "%HAS_API_KEY%"=="0" (
-  echo [WARNING] No Finnhub API key was found in environment variables or config.json.
-  echo The widget will start but will not fetch live prices.
-  echo Set it once in PowerShell:  setx FINNHUB_API_KEY "your-api-key"
-  echo Or run demo mode instead:   %~nx0 demo
-  pause
+  echo [INFO] No Finnhub API key configured yet; opening the in-app API key setup dialog...
 )
 
 rem ---------------------------------------------------------------------------

@@ -162,7 +162,7 @@ def _migrate_legacy_alert_dict(a: dict) -> Optional[dict]:
     return out
 
 
-def parse_alert(a: dict, stock: StockConfig, cfg: Config) -> Alert:
+def parse_alert(a: dict, stock: StockConfig, cfg: Config, *, strict_trade_refs: bool = True) -> Alert:
     if not isinstance(a, dict):
         raise ValidationError(f"{stock.symbol}: an alert is not an object.")
     if "operator" not in a and "type" in a:
@@ -194,10 +194,11 @@ def parse_alert(a: dict, stock: StockConfig, cfg: Config) -> Alert:
     if cmode == "pct" and op not in MOVING_OPERATORS:
         if pct_base == "custom" and ref_price is None:
             raise ValidationError(f"{stock.symbol}/{aid}: custom % reference requires a price above 0.")
-        if pct_base == "buy_price" and (stock.trade is None or stock.trade.buy_price is None or stock.trade.buy_price <= 0):
-            raise ValidationError(f"{stock.symbol}/{aid}: '% vs Buy Price' requires a Buy Price above 0 on this stock.")
-        if pct_base == "sell_price" and (stock.trade is None or stock.trade.sell_price is None or stock.trade.sell_price <= 0):
-            raise ValidationError(f"{stock.symbol}/{aid}: '% vs Sell Price' requires a Sell Price above 0 on this stock.")
+        if strict_trade_refs:
+            if pct_base == "buy_price" and (stock.trade is None or stock.trade.buy_price is None or stock.trade.buy_price <= 0):
+                raise ValidationError(f"{stock.symbol}/{aid}: '% vs Buy Price' requires a Buy Price above 0 on this stock.")
+            if pct_base == "sell_price" and (stock.trade is None or stock.trade.sell_price is None or stock.trade.sell_price <= 0):
+                raise ValidationError(f"{stock.symbol}/{aid}: '% vs Sell Price' requires a Sell Price above 0 on this stock.")
 
     val = upper = lower = None
     win = _whole_int(a.get("window_min", 5), f"{stock.symbol}/{aid} window_min", 1, 1440)
@@ -326,7 +327,7 @@ def _parse_trade(d: dict, sym: str) -> Optional[TradeInfo]:
     return TradeInfo(buy_price=bp, shares=sh, fees=fe)
 
 
-def parse_stock(d: dict, cfg: Config) -> StockConfig:
+def parse_stock(d: dict, cfg: Config, *, strict_trade_refs: bool = True) -> StockConfig:
     if not isinstance(d, dict):
         raise ValidationError("A stock entry is not an object.")
     raw_sym = d.get("symbol")
@@ -354,7 +355,7 @@ def parse_stock(d: dict, cfg: Config) -> StockConfig:
     for a in alerts_raw or []:
         if isinstance(a, dict) and "operator" not in a and a.get("type") == "zone_exit":
             continue  # drop obsolete zone_exit alerts gracefully on load
-        al = parse_alert(a, st, cfg)
+        al = parse_alert(a, st, cfg, strict_trade_refs=strict_trade_refs)
         if al.id in seen:
             raise ValidationError(f"{sym}: duplicate alert id {al.id!r}.")
         seen.add(al.id)
@@ -362,7 +363,7 @@ def parse_stock(d: dict, cfg: Config) -> StockConfig:
     return st
 
 
-def parse_watchlist(data: dict, cfg: Config) -> Watchlist:
+def parse_watchlist(data: dict, cfg: Config, *, strict_trade_refs: bool = True) -> Watchlist:
     if not isinstance(data, dict) or data.get("version") != 1:
         raise ValidationError("watchlist.json must be an object with version 1.")
     syms = data.get("symbols")
@@ -371,7 +372,7 @@ def parse_watchlist(data: dict, cfg: Config) -> Watchlist:
     wl = Watchlist()
     seen = set()
     for item in syms:
-        s = parse_stock(item, cfg)
+        s = parse_stock(item, cfg, strict_trade_refs=strict_trade_refs)
         if s.symbol in seen:
             raise ValidationError(f"Duplicate ticker {s.symbol}.")
         seen.add(s.symbol)

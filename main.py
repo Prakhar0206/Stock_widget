@@ -14,6 +14,7 @@ import os
 import queue
 import subprocess
 import sys
+import threading
 import time
 import traceback
 from dataclasses import dataclass, field, replace
@@ -416,6 +417,7 @@ def run(argv=None) -> None:
         logging_ready = True
         try:
             from store import register_keys_for_redaction
+            from config import _split_keys
             pre_keys = list(get_api_keys())
             cfg_file = Path(folder) / "config.json"
             if cfg_file.exists():
@@ -423,11 +425,11 @@ def run(argv=None) -> None:
                 if isinstance(raw_cfg, dict):
                     raw_ak = raw_cfg.get("api_keys")
                     if isinstance(raw_ak, str):
-                        pre_keys.append(raw_ak)
+                        pre_keys.extend(_split_keys(raw_ak))
                     elif isinstance(raw_ak, list):
                         for item in raw_ak:
                             if isinstance(item, str):
-                                pre_keys.append(item)
+                                pre_keys.extend(_split_keys(item))
             if pre_keys:
                 register_keys_for_redaction(pre_keys)
         except Exception:
@@ -548,6 +550,7 @@ def run(argv=None) -> None:
                 ctrl._notified_invalid_keys.clear()
                 ctrl.polling_enabled = True
                 ctrl.feed_kind = "ok"
+                sched.cfg = ctrl.cfg
                 sched.set_paused(False)
                 if not sched.is_alive():
                     sched.start()
