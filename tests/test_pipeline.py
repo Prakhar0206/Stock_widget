@@ -36,15 +36,15 @@ def test_network_outage_ambers_rows_then_recovers_and_old_prices_never_fire(tmp_
     paths = {"AAPL": [200, NETWORK, NETWORK, 212], "TTWO": [205, NETWORK, NETWORK, 205]}
     c, rec, sc, mp, q, clock, step, woke = build(tmp_path, paths)
     sc.poll_once(); c.drain(q)
-    assert c.header(clock[0]).feed_dot == "green"
+    assert c.feed_kind == "ok" and c.status_strip(clock[0]).heartbeat_color == "green"
     step(); step()
-    h = c.header(clock[0])
-    assert (h.feed_dot, h.feed_text) == ("red", "offline, retrying")
+    s = c.status_strip(clock[0])
+    assert c.feed_kind == "offline" and s.heartbeat_color == "amber" and s.problems[0].kind == "offline"
     assert [r.color for r in c.row_views(clock[0])] == ["amber", "amber"]
     assert c.row_views(clock[0])[0].price_text == "200.00"             # last prices are kept
     assert not rec.notes
     step()                                                              # reconnect: automatic
-    assert c.header(clock[0]).feed_dot == "green"
+    assert c.feed_kind == "ok" and c.status_strip(clock[0]).heartbeat_color == "green"
     assert any(e.alert_id == "aapl-target" for n in rec.notes for e in n.events)   # the 212 reading is evaluated once fresh
     assert not hasattr(c.row_views(clock[0])[0], "zone_tag")
 
@@ -53,10 +53,10 @@ def test_rate_limit_backoff_then_degraded_header(tmp_path):
     paths = {"AAPL": [200, RATE_LIMIT, RATE_LIMIT, 201], "TTWO": [205, RATE_LIMIT, RATE_LIMIT, 205]}
     c, rec, sc, mp, q, clock, step, woke = build(tmp_path, paths)
     sc.poll_once(); c.drain(q)
-    step(0); assert c.header(clock[0]).feed_text == "feed degraded"
+    step(0); assert c.feed_kind == "degraded" and c.status_strip(clock[0]).heartbeat_color == "amber"
     assert sc.backoff.next_delay() == 4                                  # 2 s used, 4 s next
     step(); step()
-    assert c.header(clock[0]).feed_dot == "green"
+    assert c.feed_kind == "ok" and c.status_strip(clock[0]).heartbeat_color == "green"
 
 
 def test_stale_alert_fires_after_three_minutes_of_failures_only_once(tmp_path):
@@ -67,7 +67,7 @@ def test_stale_alert_fires_after_three_minutes_of_failures_only_once(tmp_path):
         step()
     stale = [n for n in rec.notes if n.headline.kind == "feed_stale"]
     assert len(stale) == 1
-    assert c.header(clock[0]).feed_dot == "red"
+    assert c.feed.stale is True and c.status_strip(clock[0]).heartbeat_color == "red"
 
 
 def test_zero_price_poll_changes_nothing(tmp_path):

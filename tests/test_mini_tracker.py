@@ -623,7 +623,7 @@ def test_many_rows_fit_work_area_and_scroll(tk_app):
 def test_no_pin_mechanism(tk_app):
     root, *_ = tk_app
     assert "pinned" not in DEFAULTS
-    assert set(DEFAULTS.keys()) == {"enabled", "pos_x", "pos_y", "category_filter", "selected_symbols"}
+    assert set(DEFAULTS.keys()) == {"enabled", "pos_x", "pos_y", "category_filter", "selected_symbols", "empty_by_deletion"}
 
     state, win = _mk_win(root, _fake_rows(3), {"pinned": True})
     try:

@@ -46,7 +46,7 @@ TICK_FLASH_DOWN = "#F87171"
 UP, DOWN, FLAT = GREEN, RED, GREY
 CATEGORIES = ["ALL", "SELL", "HOLD", "BUY", "WATCH"]
 DEFAULTS = {"enabled": False, "pos_x": None, "pos_y": None,
-            "category_filter": "ALL", "selected_symbols": []}
+            "category_filter": "ALL", "selected_symbols": [], "empty_by_deletion": False}
 
 FONT_UI = ("Segoe UI", 9, "bold")
 FONT_ROW = ("Consolas", 10)
@@ -251,7 +251,7 @@ class MiniTrackerWindow(tk.Toplevel):
         self._row_widgets: list[dict] = []
         self._rendered_sig = None
         self._prev_known_symbols: set[str] = set()
-        self._empty_by_deletion: bool = False
+        self._empty_by_deletion: bool = bool(self._state().get("empty_by_deletion", False))
         self._tip_win = None
         self._tip_lbl = None
         self._alerting = False
@@ -493,11 +493,14 @@ class MiniTrackerWindow(tk.Toplevel):
                 pruned = [s for s in sel if s in known]
                 if pruned != sel:
                     # Intentional: keep Mini Tracker blank instead of exposing hidden stocks when
-                    # the sole selected symbol is deleted; Clear/edit resets the filter.
-                    if not pruned and any(s in self._prev_known_symbols for s in sel):
-                        self._empty_by_deletion = True
-                    self._set_state({"selected_symbols": pruned})
+                    # the sole selected symbol is deleted; persists across restarts via state.json
+                    # until Clear/edit resets the filter.
+                    empty_by_del = bool(not pruned and any(s in self._prev_known_symbols for s in sel))
+                    self._empty_by_deletion = empty_by_del
+                    self._set_state({"selected_symbols": pruned, "empty_by_deletion": empty_by_del})
                     sel = pruned
+        elif self._empty_by_deletion and st.get("empty_by_deletion") is False:
+            self._empty_by_deletion = False
         if rows:
             self._prev_known_symbols = known
         if sel:
@@ -935,6 +938,7 @@ class MiniTrackerWindow(tk.Toplevel):
 
         def _apply(**kw):
             self._empty_by_deletion = False
+            kw["empty_by_deletion"] = False
             self._save(**kw)
             self.refresh()
 

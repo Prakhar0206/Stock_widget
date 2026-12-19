@@ -116,26 +116,43 @@ def test_main_filter_persistence_normalization_and_mini_independence(tmp_path):
     notifier = Notifier(Config(), NullBackends(), None, lambda: T0)
     ctrl = AppController(Config(), st, MockProvider({}), notifier, now_fn=lambda: T0)
 
-    assert ctrl.get_main_filter_state() == {"category_filter": "ALL", "selected_symbols": []}
+    assert ctrl.get_main_filter_state() == {"category_filter": "ALL", "selected_symbols": [], "empty_by_deletion": False}
 
     saved = ctrl.set_main_filter_state({
         "category_filter": " hold ",
         "selected_symbols": [" aapl ", 123, "", "AAPL", "ttwo"],
     })
-    assert saved == {"category_filter": "HOLD", "selected_symbols": ["AAPL", "TTWO"]}
+    assert saved == {"category_filter": "HOLD", "selected_symbols": ["AAPL", "TTWO"], "empty_by_deletion": False}
 
     # Mini Tracker state remains independent
     ctrl.set_mini_tracker_state({"category_filter": "WATCH", "selected_symbols": ["MSFT"]})
-    assert ctrl.get_main_filter_state() == {"category_filter": "HOLD", "selected_symbols": ["AAPL", "TTWO"]}
+    assert ctrl.get_main_filter_state() == {"category_filter": "HOLD", "selected_symbols": ["AAPL", "TTWO"], "empty_by_deletion": False}
     assert ctrl.get_mini_tracker_state()["category_filter"] == "WATCH"
     assert ctrl.get_mini_tracker_state()["selected_symbols"] == ["MSFT"]
+    assert ctrl.get_mini_tracker_state()["empty_by_deletion"] is False
 
     # Invalid category resets to ALL; persisted atomically to state.json
     ctrl.set_main_filter_state({"category_filter": "BOGUS"})
-    assert ctrl.get_main_filter_state() == {"category_filter": "ALL", "selected_symbols": ["AAPL", "TTWO"]}
+    assert ctrl.get_main_filter_state() == {"category_filter": "ALL", "selected_symbols": ["AAPL", "TTWO"], "empty_by_deletion": False}
 
     ctrl2 = AppController(Config(), Store(tmp_path), MockProvider({}), notifier, now_fn=lambda: T0)
-    assert ctrl2.get_main_filter_state() == {"category_filter": "ALL", "selected_symbols": ["AAPL", "TTWO"]}
+    assert ctrl2.get_main_filter_state() == {"category_filter": "ALL", "selected_symbols": ["AAPL", "TTWO"], "empty_by_deletion": False}
+
+    # Invariants: missing/non-bool defaults to False; non-empty selected_symbols forces False;
+    # non-filter mini_tracker patches preserve empty_by_deletion; filter patches clear it.
+    assert ctrl._normalize_filter_state({"category_filter": "ALL", "selected_symbols": []})["empty_by_deletion"] is False
+    assert ctrl._normalize_filter_state({"empty_by_deletion": "yes"})["empty_by_deletion"] is False
+    assert ctrl._normalize_filter_state({"selected_symbols": ["AAPL"], "empty_by_deletion": True})["empty_by_deletion"] is False
+    ctrl.set_main_filter_state({"selected_symbols": [], "empty_by_deletion": True})
+    assert ctrl.get_main_filter_state()["empty_by_deletion"] is True
+    ctrl.set_main_filter_state({"category_filter": "BUY"})
+    assert ctrl.get_main_filter_state()["empty_by_deletion"] is False
+    ctrl.set_mini_tracker_state({"selected_symbols": [], "empty_by_deletion": True})
+    assert ctrl.get_mini_tracker_state()["empty_by_deletion"] is True
+    ctrl.set_mini_tracker_state({"pos_x": 100, "enabled": True})
+    assert ctrl.get_mini_tracker_state()["empty_by_deletion"] is True
+    ctrl.set_mini_tracker_state({"category_filter": "ALL"})
+    assert ctrl.get_mini_tracker_state()["empty_by_deletion"] is False
 
 
 @_NEED_DISPLAY
@@ -337,3 +354,90 @@ def test_main_filter_deletion_empty_state_hidden_alerts_and_rh_tick_flash(tmp_pa
         view.cleanup()
     finally:
         root.destroy()
+
+
+@_NEED_DISPLAY
+def test_empty_by_deletion_persists_across_restart_and_resets_on_clear(tmp_path):
+    from ui.mini_tracker import MiniTrackerWindow
+
+    root, st, _backends, _notifier, ctrl, _layer, view = _setup_app(tmp_path)
+    mini1 = None
+    try:
+        ctrl.set_main_filter_state({"selected_symbols": ["TTWO"]})
+        ctrl.set_mini_tracker_state({"enabled": True, "selected_symbols": ["TTWO"]})
+        view.refresh()
+        mini1 = MiniTrackerWindow(
+            root,
+            get_state=ctrl.get_mini_tracker_state,
+            set_state=ctrl.set_mini_tracker_state,
+            get_rows=view._mini_rows,
+            get_alerts=lambda: (0, "warn"),
+            acknowledge=lambda: None,
+            on_closed=lambda: None,
+        )
+        root.update()
+        assert [sym for _y1, _y2, sym in view._row_hitboxes] == ["TTWO"]
+        assert [r["symbol"] for r in mini1._visible] == ["TTWO"]
+
+        # Delete the sole selected symbol -> both HUD and Mini Tracker go blank and persist flag
+        ctrl.remove_stock("TTWO")
+        view.refresh()
+        mini1.refresh()
+        root.update()
+        assert view._row_hitboxes == []
+        assert mini1._visible == []
+        raw_state = json.loads(st.state_path.read_text(encoding="utf-8"))
+        assert raw_state["main_filter"]["empty_by_deletion"] is True
+        assert raw_state["main_filter"]["selected_symbols"] == []
+        assert raw_state["mini_tracker"]["empty_by_deletion"] is True
+        assert raw_state["mini_tracker"]["selected_symbols"] == []
+    finally:
+        if mini1 is not None:
+            mini1.destroy()
+        view.cleanup()
+
+    # Simulate full restart: fresh AppController, WidgetView, and MiniTrackerWindow from disk
+    notifier2 = Notifier(Config(), NullBackends(), TkTimers(root), lambda: T0)
+    ctrl2 = AppController(Config(), Store(tmp_path), MockProvider({}), notifier2, now_fn=lambda: T0)
+    view2 = WidgetView(root, ctrl2, _FakeLayer(), {}, now_fn=lambda: T0)
+    mini2 = None
+    try:
+        view2.refresh()
+        mini2 = MiniTrackerWindow(
+            root,
+            get_state=ctrl2.get_mini_tracker_state,
+            set_state=ctrl2.set_mini_tracker_state,
+            get_rows=view2._mini_rows,
+            get_alerts=lambda: (0, "warn"),
+            acknowledge=lambda: None,
+            on_closed=lambda: None,
+        )
+        root.update()
+        assert ctrl2.get_main_filter_state()["empty_by_deletion"] is True
+        assert ctrl2.get_mini_tracker_state()["empty_by_deletion"] is True
+        assert view2._row_hitboxes == []
+        assert mini2._visible == []
+
+        # Clicking Clear in both dialogs resets empty_by_deletion and restores remaining stocks
+        view2.open_main_filter()
+        view2._filter_dlg._clear()
+        view2._filter_dlg.destroy()
+        mini2.open_settings()
+        mini2._settings._clear()
+        mini2._settings.destroy()
+        root.update()
+        assert ctrl2.get_main_filter_state()["empty_by_deletion"] is False
+        assert ctrl2.get_mini_tracker_state()["empty_by_deletion"] is False
+        assert [sym for _y1, _y2, sym in view2._row_hitboxes] == ["AAPL", "NVDA"]
+        assert [r["symbol"] for r in mini2._visible] == ["AAPL", "NVDA"]
+    finally:
+        if mini2 is not None:
+            mini2.destroy()
+        view2.cleanup()
+
+    # Simulate another restart after Clear to confirm reset persisted
+    notifier3 = Notifier(Config(), NullBackends(), TkTimers(root), lambda: T0)
+    ctrl3 = AppController(Config(), Store(tmp_path), MockProvider({}), notifier3, now_fn=lambda: T0)
+    assert ctrl3.get_main_filter_state()["empty_by_deletion"] is False
+    assert ctrl3.get_mini_tracker_state()["empty_by_deletion"] is False
+    root.destroy()

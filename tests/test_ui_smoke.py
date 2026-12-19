@@ -1160,28 +1160,27 @@ def test_move_mode_tooltip_leave_button_bindtags_and_bar_side_lock(app, monkeypa
     assert view._move_bar is None and view._move_bar_side is None
 
 
-def test_api_keys_status_dialog_displays_adaptive_poll_cadence(app, monkeypatch):
+def test_settings_dialog_displays_adaptive_poll_cadence(app, monkeypatch):
     from dataclasses import replace
-    from ui.editor import ApiKeysStatusDialog
+    from ui.settings import SettingsDialog
 
     root, ctrl, view, layer, st, quits = app
-    monkeypatch.setattr(
-        ctrl.provider, "pool_status",
-        lambda: [{"num": i + 1, "label": f"key #{i + 1}", "state": "ok", "retry_in_s": 0.0, "calls": 10} for i in range(4)],
-        raising=False,
-    )
+    keys = [{"num": i + 1, "label": f"key #{i + 1}", "state": "ok", "retry_in_s": 0.0, "calls": 10} for i in range(4)]
+    monkeypatch.setattr(ctrl.provider, "pool_status", lambda: keys, raising=False)
+    monkeypatch.setattr(ctrl, "managed_api_keys_info", lambda: keys)
     monkeypatch.setattr(ctrl.provider, "usable_key_count", lambda: 4, raising=False)
     monkeypatch.setattr(ctrl.provider, "key_source", "environment", raising=False)
+    monkeypatch.setattr(ctrl.provider, "name", "finnhub", raising=False)
 
     ctrl.cfg = replace(ctrl.cfg, adaptive_polling=True, poll_seconds=15, num_keys=4)
-    d_adapt = ApiKeysStatusDialog(root, ctrl)
+    d_adapt = SettingsDialog(root, ctrl, initial_tab="feed")
     root.update()
     assert "Adaptive (~" in d_adapt.lbl_cadence.cget("text")
     assert "12s PH/AH for 2 stocks" in d_adapt.lbl_cadence.cget("text")
     d_adapt.destroy()
 
     ctrl.cfg = replace(ctrl.cfg, adaptive_polling=False, poll_seconds=15, num_keys=4)
-    d_fixed = ApiKeysStatusDialog(root, ctrl)
+    d_fixed = SettingsDialog(root, ctrl, initial_tab="feed")
     root.update()
     assert d_fixed.lbl_cadence.cget("text") == "Poll cadence: Fixed (15s)"
     d_fixed.destroy()
@@ -1189,7 +1188,6 @@ def test_api_keys_status_dialog_displays_adaptive_poll_cadence(app, monkeypatch)
 
 def test_settings_ws_toggle_heartbeat_throttle_and_hybrid_cadence_label(app, monkeypatch):
     from dataclasses import replace
-    from ui.editor import ApiKeysStatusDialog
     from ui.settings import SettingsDialog
 
     root, ctrl, view, layer, st, quits = app
@@ -1229,20 +1227,19 @@ def test_settings_ws_toggle_heartbeat_throttle_and_hybrid_cadence_label(app, mon
     view.pulse_heartbeat()
     assert view._last_pulse_mono == 105.0  # forced manual pulse always runs
 
-    # ApiKeysStatusDialog displays Live ~1s WebSocket label when ws_streaming_live is True
-    monkeypatch.setattr(
-        ctrl.provider, "pool_status",
-        lambda: [{"num": 1, "label": "key #1", "state": "ok", "retry_in_s": 0.0, "calls": 5}],
-        raising=False,
-    )
+    # SettingsDialog displays Live ~1s WebSocket label when ws_streaming_live is True
+    one_key = [{"num": 1, "label": "key #1", "state": "ok", "retry_in_s": 0.0, "calls": 5}]
+    monkeypatch.setattr(ctrl.provider, "pool_status", lambda: one_key, raising=False)
+    monkeypatch.setattr(ctrl, "managed_api_keys_info", lambda: one_key)
     monkeypatch.setattr(ctrl.provider, "usable_key_count", lambda: 1, raising=False)
     monkeypatch.setattr(ctrl.provider, "key_source", "environment", raising=False)
+    monkeypatch.setattr(ctrl.provider, "name", "finnhub", raising=False)
     ctrl.cfg = replace(ctrl.cfg, adaptive_polling=True, poll_seconds=15, num_keys=1)
     ctrl.ws_stream = type("WS", (), {"status": lambda self: {
         "available": True, "enabled": True, "connected": True,
         "streaming_live": True, "subscribed": 2, "active_key_num": 1,
     }})()
-    d_ws = ApiKeysStatusDialog(root, ctrl)
+    d_ws = SettingsDialog(root, ctrl, initial_tab="feed")
     root.update()
     assert "Live ~1s WebSocket (RH)" in d_ws.lbl_cadence.cget("text")
     d_ws.destroy()

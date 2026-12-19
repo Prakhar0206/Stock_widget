@@ -39,7 +39,6 @@ def test_far_future_and_sessions():
     c = MarketCalendar()
     assert not c.is_trading_day(D(2031,12,25))
     assert c.is_trading_day(D(2031,12,26))
-    assert c.covers(D(2040,1,1))
     # Christmas 2030 closed; Black Friday 2030 closes 13:00
     assert c.session_at(datetime(2030,12,25,11,0,tzinfo=ET)) is Session.CLOSED
     assert c.close_time(D(2030,11,29)).hour == 13

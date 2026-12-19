@@ -139,14 +139,9 @@ EARLY_CLOSES_2026 = early_closes_for_year(2026)
 @dataclass
 class MarketCalendar:
     """NYSE calendar. `holidays` / `early_closes` are OPTIONAL extra dates added on
-    top of the rule-based ones (e.g. a surprise closure). `covered_years`, if set,
-    restricts what `covers()` reports; by default every year is covered."""
+    top of the rule-based ones (e.g. a surprise closure)."""
     holidays: frozenset = frozenset()
     early_closes: frozenset = frozenset()
-    covered_years: Optional[tuple] = None
-
-    def covers(self, d: date) -> bool:
-        return self.covered_years is None or d.year in self.covered_years
 
     def is_holiday(self, d: date) -> bool:
         return d in self.holidays or d in holidays_for_year(d.year)

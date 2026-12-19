@@ -33,7 +33,7 @@ log = logging.getLogger("saw.app")
 DEFAULT_SESSION_ALERTS = {"enabled": False, "scope": "rh", "chime": True, "notification": True}
 DEFAULT_PROXIMITY_ALERTS = {"enabled": False, "threshold_pct": 1, "chime": True, "notification": True}
 VALID_PROXIMITY_THRESHOLDS = (1, 2, 3)
-DEFAULT_MAIN_FILTER = {"category_filter": "ALL", "selected_symbols": []}
+DEFAULT_MAIN_FILTER = {"category_filter": "ALL", "selected_symbols": [], "empty_by_deletion": False}
 VALID_FILTER_CATEGORIES = ("ALL", "SELL", "HOLD", "BUY", "WATCH")
 STATE_SAVE_INTERVAL_S = 30.0
 
@@ -130,8 +130,6 @@ class HeaderView:
     market: str
     ist: str
     ny: str
-    feed_dot: str       # green | amber | red
-    feed_text: str
     muted: bool
     # Redesigned status strip fields attached for direct access
     session_icon: str = "🌙"
@@ -1930,8 +1928,12 @@ class AppController:
         if not isinstance(st, dict):
             st = {}
             self.engine.state["mini_tracker"] = st
-        st.update(patch)
+        if isinstance(patch, dict):
+            if ("category_filter" in patch or "selected_symbols" in patch) and "empty_by_deletion" not in patch:
+                st["empty_by_deletion"] = False
+            st.update(patch)
         st.pop("pinned", None)
+        st.update(self._normalize_filter_state(st))
         self._save_state()
 
     @staticmethod
@@ -1951,7 +1953,8 @@ class AppController:
                 if sym and sym not in seen:
                     seen.add(sym)
                     sel.append(sym)
-        return {"category_filter": cat, "selected_symbols": sel}
+        ebd = False if sel else (data.get("empty_by_deletion") is True)
+        return {"category_filter": cat, "selected_symbols": sel, "empty_by_deletion": ebd}
 
     def get_main_filter_state(self) -> dict:
         return self._normalize_filter_state(self.engine.state.get("main_filter"))
@@ -1959,6 +1962,8 @@ class AppController:
     def set_main_filter_state(self, patch: dict) -> dict:
         cur = self.get_main_filter_state()
         if isinstance(patch, dict):
+            if ("category_filter" in patch or "selected_symbols" in patch) and "empty_by_deletion" not in patch:
+                cur["empty_by_deletion"] = False
             cur.update(patch)
         clean = self._normalize_filter_state(cur)
         self.engine.state["main_filter"] = dict(clean)
@@ -2628,23 +2633,10 @@ class AppController:
         now = _to_utc(now)
         sess = self.session(now)
         strip = self.status_strip(now)
-        stale = self.feed.stale
-        if self.feed_kind in ("offline",):
-            dot, text = "red", "offline, retrying"
-        elif self.feed_kind in ("degraded",):
-            dot, text = "amber", "feed degraded"
-        elif stale:
-            dot, text = "amber", "stale"
-        elif self.feed_kind in ("nokey", "auth", "budget"):
-            dot, text = "red", {"nokey": "no API key", "auth": "key rejected", "budget": "poll budget"}[self.feed_kind]
-        else:
-            dot, text = "green", "live"
         return HeaderView(
             market=sess.value,
             ist=now.astimezone(IST).strftime("%H:%M IST"),
             ny=now.astimezone(ET).strftime("%H:%M ET"),
-            feed_dot=dot,
-            feed_text=text,
             muted=self.notifier.muted,
             session_icon=strip.session_icon,
             heartbeat_dim=strip.heartbeat_dim,

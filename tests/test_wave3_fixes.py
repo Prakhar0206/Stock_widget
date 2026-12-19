@@ -584,7 +584,12 @@ def test_l12_l13_l28_desktop_layer_flags_endsession_and_cleanup(tk_root):
     assert not hasattr(ui_widget, "PULSE_DOT_COLORS")
     assert not hasattr(ui_widget, "MAX_NICKNAME_CHARS")
     assert not hasattr(ui_widget, "_cap_nickname")
-    assert hasattr(ui_editor, "ApiKeysStatusDialog")
+    assert not hasattr(ui_editor, "ApiKeysStatusDialog")
+    import app_core as app_core_mod
+    assert "feed_dot" not in app_core_mod.HeaderView.__dataclass_fields__
+    assert "feed_text" not in app_core_mod.HeaderView.__dataclass_fields__
+    assert not hasattr(market_clock.MarketCalendar, "covers")
+    assert not hasattr(market_clock.MarketCalendar, "covered_years")
 
 
 def test_l13_l15_l17_l21_l22_l26_l29_l31_ui_polish(tmp_path, tk_root):

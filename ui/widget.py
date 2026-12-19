@@ -11,7 +11,7 @@ from typing import Callable
 
 from ui.common import (ACCENT, AMBER, BG, BG2, BTN, DIM, FG, GREEN, GREY,
                        MUTED, RED, TRANSPARENT_KEY, StockRowPopover, button, label)
-from ui.editor import AddStockDialog, AlertDialog, ApiKeysStatusDialog, ChoiceDialog, StockEditor
+from ui.editor import AddStockDialog, AlertDialog, ChoiceDialog, StockEditor
 from ui.help import HelpDialog
 from ui.inbox import AlertInboxDialog
 from ui.mini_tracker import MiniTrackerWindow, StockFilterDialog, rounded_rect_points
@@ -59,7 +59,6 @@ HEARTBEAT_MIN_PULSE_GAP_S = 4.0
 _EDIT_DIALOG_TYPES = (
     AddStockDialog,
     AlertDialog,
-    ApiKeysStatusDialog,
     ChoiceDialog,
     FirstRunKeyDialog,
     HelpDialog,
@@ -113,7 +112,6 @@ class EditPanel(tk.Frame):
         self.open_symbol = None
         self.editor = None
         self._add_dlg = None
-        self._keys_dlg = None
         self._settings_dlg = None
         self._help_dlg = None
         self._rows: dict = {}
@@ -209,7 +207,7 @@ class EditPanel(tk.Frame):
             except tk.TclError:
                 pass
             self._wheel_bind_id = None
-        for attr in ("_add_dlg", "_keys_dlg", "_settings_dlg", "_help_dlg", "_restart_tip_win", "_hide_tip_win"):
+        for attr in ("_add_dlg", "_settings_dlg", "_help_dlg", "_restart_tip_win", "_hide_tip_win"):
             dlg = getattr(self, attr, None)
             if dlg is not None:
                 try:
@@ -965,7 +963,7 @@ class WidgetView:
         self._row_popover = StockRowPopover(self.root)
         self._filter_dlg: StockFilterDialog | None = None
         self._filter_prev_known_symbols: set[str] = set()
-        self._filter_empty_by_deletion: bool = False
+        self._filter_empty_by_deletion: bool = bool(self._main_filter_state().get("empty_by_deletion", False))
         self._active_tooltip_tag: str | None = None
         self._tip_win: tk.Toplevel | None = None
         self._tip_lbl: tk.Label | None = None
@@ -1302,10 +1300,11 @@ class WidgetView:
                     return {
                         "category_filter": str(st.get("category_filter", "ALL")).upper(),
                         "selected_symbols": list(st.get("selected_symbols") or []),
+                        "empty_by_deletion": bool(st.get("empty_by_deletion", False)),
                     }
             except Exception:
                 pass
-        return {"category_filter": "ALL", "selected_symbols": []}
+        return {"category_filter": "ALL", "selected_symbols": [], "empty_by_deletion": False}
 
     def _set_main_filter_state(self, patch: dict) -> None:
         fn = getattr(self.ctrl, "set_main_filter_state", None)
@@ -1321,6 +1320,7 @@ class WidgetView:
             str(data.get("category_filter", "ALL")).upper() != "ALL"
             or data.get("selected_symbols")
             or self._filter_empty_by_deletion
+            or bool(data.get("empty_by_deletion", False))
         )
 
     @staticmethod
@@ -1340,11 +1340,14 @@ class WidgetView:
                 pruned = [s for s in sel if s in known]
                 if pruned != sel:
                     # Intentional: keep Main HUD blank instead of exposing hidden stocks when
-                    # the sole selected symbol is deleted; Clear/edit resets the filter.
-                    if not pruned and any(s in self._filter_prev_known_symbols for s in sel):
-                        self._filter_empty_by_deletion = True
-                    self._set_main_filter_state({"selected_symbols": pruned})
+                    # the sole selected symbol is deleted; persists across restarts via state.json
+                    # until Clear/edit resets the filter.
+                    empty_by_del = bool(not pruned and any(s in self._filter_prev_known_symbols for s in sel))
+                    self._filter_empty_by_deletion = empty_by_del
+                    self._set_main_filter_state({"selected_symbols": pruned, "empty_by_deletion": empty_by_del})
                     sel = pruned
+        elif callable(getattr(self.ctrl, "get_main_filter_state", None)):
+            self._filter_empty_by_deletion = bool(st.get("empty_by_deletion", False))
         if all_rows:
             self._filter_prev_known_symbols = known
         rows = list(all_rows)
@@ -1399,6 +1402,7 @@ class WidgetView:
 
         def _apply(**kw):
             self._filter_empty_by_deletion = False
+            kw["empty_by_deletion"] = False
             self._set_main_filter_state(kw)
             self.refresh(force=True)
 

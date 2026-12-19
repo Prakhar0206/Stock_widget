@@ -77,15 +77,15 @@ def test_zero_price_keeps_last_good_and_dispatches_nothing(tmp_path):
 
 def test_header_feed_states(tmp_path):
     c, rec, st = make(tmp_path)
-    assert c.header(T0).feed_dot == "green" and c.header(T0).market == "OPEN"
+    assert c.status_strip(T0).heartbeat_color == "green" and c.header(T0).market == "OPEN"
     c.on_error("network", "x", T0)
-    h = c.header(T0)
-    assert (h.feed_dot, h.feed_text) == ("red", "offline, retrying")
+    s = c.status_strip(T0)
+    assert c.feed_kind == "offline"
+    assert s.heartbeat_color == "amber" and s.problems[0].kind == "offline"
     c.on_error("rate", "HTTP 429", T0)
-    h = c.header(T0)
-    assert (h.feed_dot, h.feed_text) == ("amber", "feed degraded")
+    assert c.feed_kind == "degraded" and c.status_strip(T0).heartbeat_color == "amber"
     feed(c, T0, AAPL=("200", "198"))
-    assert c.header(T0).feed_dot == "green"
+    assert c.feed_kind == "ok" and c.status_strip(T0).heartbeat_color == "green"
     assert c.header(T0).ist == "20:30 IST" and c.header(T0).ny == "11:00 ET"
 
 
@@ -109,10 +109,10 @@ def test_stale_feed_alert_once_per_outage(tmp_path):
     assert len(rec.notes) == 1 and rec.notes[0].headline.kind == "feed_stale" and rec.notes[0].priority == "MEDIUM"
     c.housekeeping(T0 + timedelta(seconds=300))
     assert len(rec.notes) == 1
-    assert c.header(T0 + timedelta(seconds=300)).feed_dot == "amber"
+    assert c.feed.stale is True and c.status_strip(T0 + timedelta(seconds=300)).heartbeat_color == "red"
     feed(c, T0 + timedelta(seconds=310), AAPL=("200", "198"))
     c.housekeeping(T0 + timedelta(seconds=311))
-    assert c.header(T0 + timedelta(seconds=311)).feed_dot == "green"
+    assert c.feed.stale is False and c.status_strip(T0 + timedelta(seconds=311)).heartbeat_color == "green"
 
 
 def test_provider_market_status_overrides_calendar_for_a_holiday(tmp_path):
@@ -214,7 +214,7 @@ def test_update_removing_alert_and_remove_stock_clean_state(tmp_path):
 def test_missing_api_key_message_and_header(tmp_path):
     c, rec, st = make(tmp_path, polling_enabled=False)
     assert any("FINNHUB_API_KEY" in w for w in c.all_warnings())
-    assert c.header(T0).feed_dot == "red" and c.header(T0).feed_text == "no API key"
+    assert c.feed_kind == "nokey" and c.status_strip(T0).heartbeat_color == "red"
 
 
 def test_drain_queue_and_callbacks(tmp_path):

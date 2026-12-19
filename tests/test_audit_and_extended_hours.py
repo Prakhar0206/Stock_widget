@@ -1071,7 +1071,6 @@ import ui.editor as editor_mod
 import ui.mini_tracker as mini_mod
 import ui.popup as popup_mod
 from ui.common import ACCENT, BG2, DIM, GREY, MUTED
-from ui.editor import ApiKeysStatusDialog
 from ui.popup import AlertPopup
 from ui.widget import DEFAULT_LOOK, FLASH_BG
 
@@ -1704,7 +1703,7 @@ def test_audit_5_4_build_runtime_key_pool_info_and_status_dialog(tmp_path, tk_ro
     rt_none = main_mod.build_runtime(main_mod.parse_args(["--data-dir", str(d_none)]), environ={})
     assert rt_none.provider.key_source == "none"
 
-    # 2. AppController.key_pool_info() & ApiKeysStatusDialog with ok / rate_limited / rejected keys
+    # 2. AppController.key_pool_info() with ok / rate_limited / rejected keys
     class _Resp:
         def __init__(self, code, body=None):
             self.status_code = code
@@ -1741,39 +1740,9 @@ def test_audit_5_4_build_runtime_key_pool_info_and_status_dialog(tmp_path, tk_ro
     assert info["reject_code"] == 403
     assert [k["state"] for k in info["keys"]] == ["rate_limited", "rejected", "ok"]
 
-    def _walk_widgets(root_w):
-        out = [root_w]
-        for ch in root_w.winfo_children():
-            out.extend(_walk_widgets(ch))
-        return out
-
-    dlg = ApiKeysStatusDialog(tk_root, ctrl)
-    try:
-        dlg.update()
-        all_widgets = _walk_widgets(dlg)
-        assert not any(isinstance(w, (tk.Entry, tk.Text)) for w in all_widgets)
-        label_texts = [w.cget("text") for w in all_widgets if isinstance(w, tk.Label)]
-        assert "Configured keys: 3" in label_texts
-        assert "Source: Environment variables" in label_texts
-        assert "1 working, 1 rate-limited, 1 rejected" in label_texts
-        assert "Key #1" in label_texts and "Rate-limited (retry in 60s)" in label_texts
-        assert "Key #2" in label_texts and "Rejected (HTTP 403)" in label_texts
-        assert "Key #3" in label_texts and "Healthy / working" in label_texts
-        assert "Calls: 1" in label_texts
-    finally:
-        dlg.destroy()
-
-    # Demo mode & single-dialog guard via EditPanel "API Keys" button
+    # Demo mode & single-dialog guard via EditPanel "Settings" button
     ctrl_demo = AppController(cfg, Store(tmp_path / "demo_ctrl"), rt_mock.provider, notifier, now_fn=lambda: T0)
     assert ctrl_demo.key_pool_info()["source"] == "demo"
-    dlg_demo = ApiKeysStatusDialog(tk_root, ctrl_demo)
-    try:
-        texts_demo = [w.cget("text") for w in _walk_widgets(dlg_demo) if isinstance(w, tk.Label)]
-        assert "Configured keys: 0" in texts_demo
-        assert "Source: Demo mode" in texts_demo
-        assert "No Finnhub API keys configured (Demo mode)" in texts_demo
-    finally:
-        dlg_demo.destroy()
 
     view = WidgetView(tk_root, ctrl, _FakeLayer(), {}, now_fn=lambda: T0)
     try:
