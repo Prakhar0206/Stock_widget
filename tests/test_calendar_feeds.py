@@ -340,11 +340,13 @@ def test_parse_ipos_markets_fallback_and_service_fallback(tmp_path: Path):
 def test_two_week_grid_and_bounds_on_weekday_and_weekend():
     wed = date(2026, 12, 23)
     grid = two_week_grid_dates(wed, week_offset=0)
-    assert len(grid) == 2 and len(grid[0]) == 5 and len(grid[1]) == 5
+    assert len(grid) == 2 and len(grid[0]) == 7 and len(grid[1]) == 7
     assert grid[0][0] == date(2026, 12, 21)  # Mon
     assert grid[0][4] == date(2026, 12, 25)  # Fri
+    assert grid[0][6] == date(2026, 12, 27)  # Sun
     assert grid[1][0] == date(2026, 12, 28)  # Mon next week
     assert grid[1][4] == date(2027, 1, 1)    # Fri next week
+    assert grid[1][6] == date(2027, 1, 3)    # Sun next week
 
     lo, hi = two_week_bounds(wed, week_offset=0)
     assert lo == date(2026, 12, 21)

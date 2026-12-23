@@ -665,11 +665,11 @@ def format_compact_money(val: Optional[float], currency: str = "$") -> str:
 
 
 def two_week_grid_dates(today: date, week_offset: int = 0) -> list[list[date]]:
-    """Return 2 rows of 5 Mon–Fri dates starting at ``today``'s week + ``week_offset`` weeks."""
+    """Return 2 rows of 7 Mon–Sun dates starting at ``today``'s week + ``week_offset`` weeks."""
     monday = today - timedelta(days=today.weekday()) + timedelta(weeks=int(week_offset))
     return [
-        [monday + timedelta(days=d) for d in range(5)],
-        [monday + timedelta(days=7 + d) for d in range(5)],
+        [monday + timedelta(days=d) for d in range(7)],
+        [monday + timedelta(days=7 + d) for d in range(7)],
     ]
 
 

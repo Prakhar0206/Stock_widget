@@ -2932,12 +2932,12 @@ class WidgetView:
                 return
             self.root.update_idletasks()
             wl, wt, wr, wb = self._widget_work_area()
-            max_w = max(480, int((wr - wl) * 0.92))
-            max_h = max(320, int((wb - wt) * 0.88))
+            max_w = max(560, int((wr - wl) * 0.92))
+            max_h = max(360, int((wb - wt) * 0.88))
             req_w = int(self.calendar_panel.winfo_reqwidth() or 720)
-            req_h = int(self.calendar_panel.winfo_reqheight() or 520)
-            w = min(max_w, max(620, req_w + 8))
-            h = min(max_h, max(420, req_h + 8))
+            req_h = int(self.calendar_panel.winfo_reqheight() or 580)
+            w = min(max_w, max(700, req_w + 8))
+            h = min(max_h, max(560, min(680, req_h + 8)))
             self.layer.fit(w, h)
         except tk.TclError:
             pass

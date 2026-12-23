@@ -228,16 +228,16 @@ def tk_root():
         pass
 
 
-def test_grid_renders_10_weekday_tiles_and_week_stepping(tk_root):
+def test_grid_renders_14_weekday_and_weekend_tiles_and_week_stepping(tk_root):
     ctrl = _FakeCtrl()
     panel = CalendarPanel(tk_root, ctrl, on_back=lambda: None, now_fn=lambda: T0)
     panel.pack(fill="both", expand=True)
     tk_root.update_idletasks()
 
-    # 10 Mon-Fri tiles
+    # 14 Mon-Sun tiles
     grid = two_week_grid_dates(TODAY, 0)
     expected_isos = [d.isoformat() for week in grid for d in week]
-    assert len(panel.day_tiles) == 10
+    assert len(panel.day_tiles) == 14
     assert list(panel.day_tiles.keys()) == expected_isos
 
     # Today (Dec 23) selected initially; Today button disabled at offset 0
@@ -272,9 +272,14 @@ def test_grid_renders_10_weekday_tiles_and_week_stepping(tk_root):
     assert any("IN 1 Closes" in t for t in dec25_texts)
     assert not any("Last Day" in t for t in dec25_texts)
 
-    # Weekend indicator pill visible for Sat Dec 26 earnings
-    assert panel.btn_weekend_pill.winfo_manager()
-    assert "1" in panel.btn_weekend_pill.cget("text")
+    # Sat Dec 26 tile is directly in the grid and displays weekend earnings (no Sat/Sun pill workaround)
+    assert "2026-12-26" in panel.day_tiles
+    assert not hasattr(panel, "btn_weekend_pill")
+    dec26_texts = _all_texts(panel.day_tiles["2026-12-26"])
+    assert any("1E" in t for t in dec26_texts)
+    panel.select_date("2026-12-26")
+    tk_root.update_idletasks()
+    assert any("WKND" in " ".join(_all_texts(c)) for c in panel.event_cards.values())
 
     panel.cleanup()
 
@@ -644,5 +649,79 @@ def test_today_tile_shows_active_open_ipos_alongside_last_day_and_preserves_scro
     panel.select_date("2026-12-22")
     tk_root.update()
     assert panel._canvas.yview()[0] == 0.0
+
+    panel.cleanup()
+
+
+def test_unified_scroll_in_place_clicks_and_no_duplicate_sme_suffix(tk_root):
+    snap = CalendarSnapshot(
+        earnings=[
+            EarningsItem(
+                symbol="NVDA",
+                company_name="NVIDIA",
+                report_date="2026-12-22",
+                hour="amc",
+                eps_estimate=0.89,
+                is_major=True,
+                source="finnhub",
+            ),
+        ],
+        in_ipos=[
+            IpoItem(
+                id="in-kaveri",
+                country="IN",
+                name="Kaveri Precision SME",
+                board="SME",
+                status="open",
+                open_date="2026-12-22",
+                close_date="2026-12-24",
+                price_range="₹86–₹90",
+                source="theipolist",
+            ),
+        ],
+    )
+    ctrl = _FakeCtrl(snap)
+    snap_calls = []
+    orig_get_snap = ctrl.get_calendar_snapshot
+    ctrl.get_calendar_snapshot = lambda: (snap_calls.append(1), orig_get_snap())[1]
+
+    panel = CalendarPanel(tk_root, ctrl, on_back=lambda: None, now_fn=lambda: T0)
+    panel.pack(fill="both", expand=True)
+    tk_root.update_idletasks()
+
+    # Unified scroll hierarchy: _hdr stays pinned outside canvas; everything else is inside _scroll_inner
+    assert panel._hdr.master is panel
+    for section in (panel._filter_bar, panel._grid_wrap, panel._drawer_hdr, panel._drawer_inner):
+        assert section.master is panel._scroll_inner
+    assert panel._scroll_inner.master is panel._canvas
+
+    # Zero-lag in-place select_date: same tile widgets kept, zero snapshot re-reads
+    tiles_before = dict(panel.day_tiles)
+    snap_calls.clear()
+    panel.select_date("2026-12-22")
+    tk_root.update_idletasks()
+    assert len(snap_calls) == 0
+    assert panel.day_tiles["2026-12-22"] is tiles_before["2026-12-22"]
+    assert panel.day_tiles["2026-12-23"] is tiles_before["2026-12-23"]
+
+    # No duplicate "(SME)" suffix when name already ends in SME
+    kaveri_id = next(eid for eid in panel.event_cards if "Kaveri Precision SME" in " ".join(_all_texts(panel.event_cards[eid])))
+    nvda_id = next(eid for eid in panel.event_cards if "NVDA" in " ".join(_all_texts(panel.event_cards[eid])))
+    kaveri_text = " ".join(_all_texts(panel.event_cards[kaveri_id]))
+    assert "Kaveri Precision SME (SME)" not in kaveri_text
+
+    # Zero-lag in-place toggle_expand: sibling card widget instance stays identical
+    nvda_card_before = panel.event_cards[nvda_id]
+    kaveri_card_before = panel.event_cards[kaveri_id]
+    panel.toggle_expand(kaveri_id)
+    tk_root.update_idletasks()
+    assert panel.event_cards[nvda_id] is nvda_card_before
+    assert panel.event_cards[kaveri_id] is kaveri_card_before
+    assert panel._card_handles[kaveri_id]["detail_wrap"] is not None
+
+    panel.toggle_expand(kaveri_id)
+    tk_root.update_idletasks()
+    assert panel.event_cards[nvda_id] is nvda_card_before
+    assert panel._card_handles[kaveri_id]["detail_wrap"] is None
 
     panel.cleanup()
