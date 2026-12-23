@@ -2,7 +2,7 @@
 
 [![Platform](https://img.shields.io/badge/Platform-Windows%2010%20%7C%2011-0078D6?logo=windows&logoColor=white)](https://microsoft.com/windows)
 [![Python](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)](https://python.org)
-[![Tests](https://img.shields.io/badge/Tests-534%20Passed-brightgreen?logo=pytest&logoColor=white)](https://pytest.org)
+[![Tests](https://img.shields.io/badge/Tests-535%20Passed-brightgreen?logo=pytest&logoColor=white)](https://pytest.org)
 [![License](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Zero Cloud](https://img.shields.io/badge/Privacy-100%25%20Local%20%26%20Redacted-success)](README.md#privacy--security)
 
@@ -64,7 +64,7 @@ An ultra-responsive, privacy-focused desktop Heads-Up Display (HUD) and alert en
 * Click the **`📅`** button in the Main HUD header (left of Filter) to swap the desktop widget in-place into a compact **2-week Mon–Sun (7-day) calendar grid** inside a single unified scrollable view (turns amber with a subtle dot when a watchlist stock reports today/tomorrow or an India IPO closes today).
 * Combines Finnhub earnings & US IPO filings with free India Mainboard & SME IPO feeds on an isolated background session (respects TTLs and cooldowns, zero network calls in Demo/mock mode).
 * Filter by **`All | Earnings | IPOs`**, **`★ Watchlist | Major | All Mkt`**, **`All | US | IN`**, **`Mainboard | SME`**, or switch to the **`All 2w List`** view; step date ranges with **`◀` / `▶`**, jump to **`Today`**, refresh with **`↻`**, pop out into a floating window with **`⤢`**, or return to live stocks with **`← Stocks`** / **`Esc`**.
-* **Click-to-Expand Details**: Click any day cell to inspect its events in the drawer below, and click any individual Earnings or US/India IPO card to expand full details (EPS/revenue estimates & actuals, price band, lot size & min investment, dates, subscription, listing gain, and status) with 1-click **`Open Chart ↗`**, **`+ Add to Watchlist`** (pre-filled!), **`Edit Stock`**, and **`Open IPO Page ↗`**.
+* **Click-to-Expand Details & Ongoing Bidding Days**: Click any day cell to inspect its events below; ongoing India IPOs appear on every Mon–Fri bidding day with automatic **`DAY 1 / DAY 2 / DAY 3`** badges (skipping weekends) and expanded **`Bidding Day: Day X of Y`**. Click any individual Earnings or US/India IPO card to expand full details (EPS/revenue estimates & actuals, price band, lot size & min investment, dates, subscription, listing gain, and status) with 1-click **`Open Chart ↗`**, **`+ Add to Watchlist`** (pre-filled!), **`Edit Stock`**, and **`Open IPO Page ↗`**.
 * **Right-Click Next Earnings**: Right-clicking a stock in either the Main Widget or Mini Tracker displays its upcoming **`Next Earnings`** line inside `StockRowPopover` when available.
 
 ### 🪟 Floating Mini Tracker HUD (Always-on-Top)
@@ -280,7 +280,7 @@ All runtime and persistent user data is kept isolated in `%APPDATA%\StockAlertWi
 
 ## Testing & Quality Assurance
 
-The codebase includes an automated test suite (**534 tests**) covering all business logic, 13 alert operators, proximity warnings, shifted notifications, WebSocket streaming & multi-key pool management, Finnhub timeout classification & automatic Yahoo live backup, Unified 2-Week Earnings & US/India IPO Calendar (feeds, cache, UI panel, pop-out, HUD & popover integration), 4-tab settings/appearance/API-key persistence, 3-tab help guide, privacy hiding, compact HUD & Main Widget display filtering, Mini Tracker layout, popovers, chart links, drag-to-reorder, and Tkinter UI flows under fake Win32 layers.
+The codebase includes an automated test suite (**535 tests**) covering all business logic, 13 alert operators, proximity warnings, shifted notifications, WebSocket streaming & multi-key pool management, Finnhub timeout classification & automatic Yahoo live backup, Unified 2-Week Earnings & US/India IPO Calendar (feeds, cache, UI panel, pop-out, HUD & popover integration), 4-tab settings/appearance/API-key persistence, 3-tab help guide, privacy hiding, compact HUD & Main Widget display filtering, Mini Tracker layout, popovers, chart links, drag-to-reorder, and Tkinter UI flows under fake Win32 layers.
 
 To run the full suite (install dev dependencies from `requirements-dev.txt` first):
 ```powershell

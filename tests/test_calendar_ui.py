@@ -520,8 +520,30 @@ def test_india_ipo_badges_distinguish_today_future_and_past_dates(tk_root):
                 board="Mainboard",
                 status="open",
                 open_date="2026-12-21",
-                close_date="2026-12-23",  # today
+                close_date="2026-12-23",  # today = DAY 3 · LAST DAY
                 price_range="₹100–₹105",
+                source="theipolist",
+            ),
+            IpoItem(
+                id="in-today-day2",
+                country="IN",
+                name="Ongoing Day2 Co",
+                board="Mainboard",
+                status="open",
+                open_date="2026-12-22",
+                close_date="2026-12-24",  # today = DAY 2 · OPEN
+                price_range="₹120–₹125",
+                source="theipolist",
+            ),
+            IpoItem(
+                id="in-wknd-span",
+                country="IN",
+                name="Weekend Span Co",
+                board="SME",
+                status="closed",
+                open_date="2026-12-18",   # Fri = DAY 1
+                close_date="2026-12-22",  # Tue = DAY 3 · CLOSED (Mon Dec 21 = DAY 2)
+                price_range="₹80–₹84",
                 source="theipolist",
             ),
             IpoItem(
@@ -530,8 +552,8 @@ def test_india_ipo_badges_distinguish_today_future_and_past_dates(tk_root):
                 name="Future IPO Ltd",
                 board="Mainboard",
                 status="upcoming",
-                open_date="2026-12-28",   # future open -> OPENS
-                close_date="2026-12-30",  # future close -> CLOSES (never CLOSES TODAY)
+                open_date="2026-12-28",   # future open -> DAY 1 · OPENS
+                close_date="2026-12-30",  # future close -> DAY 3 · CLOSES (Dec 29 = DAY 2)
                 price_range="₹310–₹326",
                 source="theipolist",
             ),
@@ -542,37 +564,66 @@ def test_india_ipo_badges_distinguish_today_future_and_past_dates(tk_root):
     panel.pack(fill="both", expand=True)
     tk_root.update_idletasks()
 
-    # Today (Dec 23): tile says Last Day!, card says CLOSES TODAY
+    # Today (Dec 23): tile says Last Day!, close card says DAY 3 · LAST DAY, ongoing card says DAY 2 · OPEN
     assert any("Last Day!" in t for t in _all_texts(panel.day_tiles["2026-12-23"]))
-    today_id = next(iter(panel.event_cards))
-    assert "CLOSES TODAY" in _all_texts(panel.event_cards[today_id])
-    panel.toggle_expand(today_id)
+    close_today_id = next(eid for eid in panel.event_cards if "in-today-close" in eid)
+    day2_today_id = next(eid for eid in panel.event_cards if "in-today-day2" in eid)
+    assert "DAY 3 · LAST DAY" in _all_texts(panel.event_cards[close_today_id])
+    panel.toggle_expand(close_today_id)
     tk_root.update_idletasks()
-    assert "CLOSES TODAY" in _all_texts(panel.event_cards[today_id])
+    close_exp_texts = _all_texts(panel.event_cards[close_today_id])
+    assert close_exp_texts.count("DAY 3 · LAST DAY") >= 2
+    assert any("Day 3 of 3 (Last Day)" in t for t in close_exp_texts)
 
-    # Future open (Dec 28): tile says Opens, collapsed & expanded card say OPENS
+    assert "DAY 2 · OPEN" in _all_texts(panel.event_cards[day2_today_id])
+    panel.toggle_expand(day2_today_id)
+    tk_root.update_idletasks()
+    assert any("Day 2 of 3" in t for t in _all_texts(panel.event_cards[day2_today_id]))
+
+    # Weekend-spanning past IPO: Mon Dec 21 = DAY 2, Tue Dec 22 = DAY 3 · CLOSED
+    panel.select_date("2026-12-21")
+    tk_root.update_idletasks()
+    wknd_mon_id = next(eid for eid in panel.event_cards if "in-wknd-span" in eid)
+    assert "DAY 2" in _all_texts(panel.event_cards[wknd_mon_id])
+    panel.select_date("2026-12-22")
+    tk_root.update_idletasks()
+    wknd_tue_id = next(eid for eid in panel.event_cards if "in-wknd-span" in eid)
+    assert "DAY 3 · CLOSED" in _all_texts(panel.event_cards[wknd_tue_id])
+
+    # Future open (Dec 28): tile says IN 1 Opens, collapsed & expanded card say DAY 1 · OPENS
     assert any("IN 1 Opens" in t for t in _all_texts(panel.day_tiles["2026-12-28"]))
     panel.select_date("2026-12-28")
     tk_root.update_idletasks()
     open_id = next(iter(panel.event_cards))
-    assert "OPENS" in _all_texts(panel.event_cards[open_id])
-    assert "OPEN" not in _all_texts(panel.event_cards[open_id])
+    assert "DAY 1 · OPENS" in _all_texts(panel.event_cards[open_id])
     panel.toggle_expand(open_id)
     tk_root.update_idletasks()
-    assert _all_texts(panel.event_cards[open_id]).count("OPENS") >= 2
+    assert _all_texts(panel.event_cards[open_id]).count("DAY 1 · OPENS") >= 2
 
-    # Future close (Dec 30): tile says Closes, collapsed & expanded card say CLOSES (not CLOSES TODAY)
+    # Future Day 2 (Dec 29): tile says IN 1 Open (never IN 0 Opens!), card says DAY 2, expanded says Day 2 of 3
+    dec29_tile_texts = _all_texts(panel.day_tiles["2026-12-29"])
+    assert any("IN 1 Open" in t for t in dec29_tile_texts)
+    assert not any("0 Opens" in t for t in dec29_tile_texts)
+    panel.select_date("2026-12-29")
+    tk_root.update_idletasks()
+    day2_future_id = next(iter(panel.event_cards))
+    assert "DAY 2" in _all_texts(panel.event_cards[day2_future_id])
+    panel.toggle_expand(day2_future_id)
+    tk_root.update_idletasks()
+    assert any("Day 2 of 3" in t for t in _all_texts(panel.event_cards[day2_future_id]))
+
+    # Future close (Dec 30): tile says IN 1 Closes, collapsed & expanded card say DAY 3 · CLOSES
     assert any("IN 1 Closes" in t for t in _all_texts(panel.day_tiles["2026-12-30"]))
     panel.select_date("2026-12-30")
     tk_root.update_idletasks()
     close_id = next(iter(panel.event_cards))
     card_texts = _all_texts(panel.event_cards[close_id])
-    assert "CLOSES" in card_texts
+    assert "DAY 3 · CLOSES" in card_texts
     assert "CLOSES TODAY" not in card_texts
     panel.toggle_expand(close_id)
     tk_root.update_idletasks()
     exp_texts = _all_texts(panel.event_cards[close_id])
-    assert exp_texts.count("CLOSES") >= 2
+    assert exp_texts.count("DAY 3 · CLOSES") >= 2
     assert "CLOSES TODAY" not in exp_texts
 
     panel.cleanup()

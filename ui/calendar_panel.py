@@ -13,6 +13,7 @@ from providers.calendar_feeds import (
     IpoItem,
     collect_calendar_events,
     format_compact_money,
+    india_ipo_day_progress,
     two_week_bounds,
     two_week_grid_dates,
 )
@@ -275,15 +276,43 @@ def _ipo_status_style(
     st = (ipo.status or "").strip().lower()
     ev_d = str(event_date or "")[:10]
     td_d = str(today_iso or "")[:10]
-    if role == "in_close":
-        if td_d and ev_d != td_d:
-            label = "CLOSED" if (ev_d and ev_d < td_d) else "CLOSES"
-            return label, _AMBER_BADGE_BG, AMBER
-        return "CLOSES TODAY", _AMBER_BADGE_BG, AMBER
-    if role == "in_open":
-        if td_d and ev_d and ev_d > td_d:
-            return "OPENS", _GREEN_BADGE_BG, GREEN
-        return "OPEN", _GREEN_BADGE_BG, GREEN
+    if ipo.country == "IN" and role in ("in_open", "in_active", "in_close"):
+        prog = india_ipo_day_progress(ipo, ev_d)
+        day_prefix = f"DAY {prog[0]}" if prog is not None else ""
+        still_open_today = bool(
+            td_d and ipo.close_date and ipo.close_date >= td_d and ipo.open_date and ipo.open_date <= td_d
+        )
+        if role == "in_close":
+            if td_d and ev_d != td_d:
+                if ev_d and ev_d < td_d:
+                    lbl = f"{day_prefix} · CLOSED" if day_prefix else "CLOSED"
+                else:
+                    lbl = f"{day_prefix} · CLOSES" if day_prefix else "CLOSES"
+                return lbl, _AMBER_BADGE_BG, AMBER
+            lbl = f"{day_prefix} · LAST DAY" if day_prefix else "CLOSES TODAY"
+            return lbl, _AMBER_BADGE_BG, AMBER
+        if role == "in_open":
+            if td_d and ev_d and ev_d > td_d:
+                lbl = f"{day_prefix} · OPENS" if day_prefix else "OPENS"
+                return lbl, _GREEN_BADGE_BG, GREEN
+            if td_d and ev_d and ev_d < td_d:
+                lbl = day_prefix or "OPEN"
+                if still_open_today:
+                    return lbl, _GREEN_BADGE_BG, GREEN
+                return lbl, _NEUTRAL_BADGE_BG, "#CBD5E1"
+            lbl = f"{day_prefix} · OPEN" if day_prefix else "OPEN"
+            return lbl, _GREEN_BADGE_BG, GREEN
+        if role == "in_active":
+            if td_d and ev_d == td_d:
+                lbl = f"{day_prefix} · OPEN" if day_prefix else "OPEN"
+                return lbl, _GREEN_BADGE_BG, GREEN
+            if td_d and ev_d and ev_d > td_d:
+                lbl = day_prefix or "ONGOING"
+                return lbl, _GREEN_BADGE_BG, "#86EFAC"
+            lbl = day_prefix or "OPEN"
+            if still_open_today:
+                return lbl, _GREEN_BADGE_BG, "#86EFAC"
+            return lbl, _NEUTRAL_BADGE_BG, "#CBD5E1"
     if role == "in_listing":
         return "LISTING", _BLUE_BADGE_BG, _BLUE_SOFT
     if st == "open":
@@ -980,7 +1009,7 @@ class CalendarPanel(tk.Frame):
                 candidates.append((f"IN {in_close} Last Day!", AMBER, True))
         open_total = in_open + in_active
         if open_total:
-            if today_iso and tile_iso and tile_iso > today_iso:
+            if today_iso and tile_iso and tile_iso > today_iso and in_open and not in_active:
                 open_txt = f"IN {in_open} Opens"
             else:
                 open_txt = f"IN {open_total} Open"
@@ -1478,6 +1507,12 @@ class CalendarPanel(tk.Frame):
             ("Issue Size", issue_txt, FG),
             ("Subscription", sub_txt, AMBER if (ipo.subscription_times and ipo.subscription_times >= 1.0) else FG),
         ]
+        if ev.day_role in ("in_open", "in_active", "in_close"):
+            prog = india_ipo_day_progress(ipo, ev.event_date)
+            if prog is not None:
+                bid_txt = f"Day {prog[0]} of {prog[1]}" + (" (Last Day)" if ev.day_role == "in_close" else "")
+                bid_fg = AMBER if ev.day_role == "in_close" else GREEN
+                rows.insert(0, ("Bidding Day", bid_txt, bid_fg))
         if ipo.listing_gain_pct is not None:
             rows.append(("Listing Gain", gain_txt, gain_fg))
         self._add_kv_grid(parent, rows, bg)

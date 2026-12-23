@@ -39,6 +39,8 @@ from providers.calendar_feeds import (
     collect_calendar_events,
     format_compact_money,
     format_next_earnings_line,
+    india_ipo_bidding_days,
+    india_ipo_day_progress,
     next_earnings_for_symbol,
     two_week_bounds,
     two_week_grid_dates,
@@ -847,3 +849,64 @@ def test_controller_allow_live_calendar_override(tmp_path: Path):
     ctrl.allow_live_calendar = False
     assert ctrl.supports_live_calendar() is False
     ctrl.mark_shutdown()
+
+
+def test_india_ipo_bidding_days_and_day_progress_skip_weekends():
+    # Standard Tue-Thu 3-day IPO
+    ipo_midweek = IpoItem(
+        id="in:midweek",
+        country="IN",
+        name="Midweek IPO",
+        board="Mainboard",
+        status="open",
+        open_date="2026-12-22",
+        close_date="2026-12-24",
+        listing_date="2026-12-29",
+    )
+    assert india_ipo_bidding_days(ipo_midweek) == ["2026-12-22", "2026-12-23", "2026-12-24"]
+    assert india_ipo_day_progress(ipo_midweek, "2026-12-22") == (1, 3)
+    assert india_ipo_day_progress(ipo_midweek, "2026-12-23") == (2, 3)
+    assert india_ipo_day_progress(ipo_midweek, "2026-12-24") == (3, 3)
+    assert india_ipo_day_progress(ipo_midweek, "2026-12-29") is None
+
+    # Weekend-spanning Fri-Tue IPO skips Sat/Sun -> Fri=Day 1, Mon=Day 2, Tue=Day 3
+    ipo_wknd = IpoItem(
+        id="in:wknd",
+        country="IN",
+        name="Weekend Span IPO",
+        board="SME",
+        status="closed",
+        open_date="2026-12-18",
+        close_date="2026-12-22",
+        listing_date="2026-12-28",
+    )
+    assert india_ipo_bidding_days(ipo_wknd) == ["2026-12-18", "2026-12-21", "2026-12-22"]
+    assert india_ipo_day_progress(ipo_wknd, "2026-12-18") == (1, 3)
+    assert india_ipo_day_progress(ipo_wknd, "2026-12-21") == (2, 3)
+    assert india_ipo_day_progress(ipo_wknd, "2026-12-22") == (3, 3)
+
+    # Extended 4-day window
+    ipo_ext = IpoItem(
+        id="in:ext",
+        country="IN",
+        name="Extended IPO",
+        board="Mainboard",
+        status="upcoming",
+        open_date="2026-12-28",
+        close_date="2026-12-31",
+    )
+    assert india_ipo_bidding_days(ipo_ext) == ["2026-12-28", "2026-12-29", "2026-12-30", "2026-12-31"]
+    assert india_ipo_day_progress(ipo_ext, "2026-12-30") == (3, 4)
+
+    # collect_calendar_events emits in_active on past, today, AND future middle days (no Sat/Sun)
+    today = date(2026, 12, 23)
+    snap = CalendarSnapshot(in_ipos=[ipo_midweek, ipo_wknd, ipo_ext])
+    evs = collect_calendar_events(
+        snap, date(2026, 12, 14), date(2027, 1, 3),
+        watchlist_symbols=set(), type_filter="ipo", ipo_region="in", today=today,
+    )
+    assert any(e.ipo.id == "in:wknd" and e.day_role == "in_active" for e in evs["2026-12-21"])
+    assert "2026-12-19" not in evs and "2026-12-20" not in evs
+    assert any(e.ipo.id == "in:midweek" and e.day_role == "in_active" for e in evs["2026-12-23"])
+    assert any(e.ipo.id == "in:ext" and e.day_role == "in_active" for e in evs["2026-12-29"])
+    assert any(e.ipo.id == "in:ext" and e.day_role == "in_active" for e in evs["2026-12-30"])

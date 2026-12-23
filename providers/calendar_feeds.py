@@ -679,6 +679,45 @@ def two_week_bounds(today: date, week_offset: int = 0) -> tuple[date, date]:
     return monday, monday + timedelta(days=13)
 
 
+def india_ipo_bidding_days(ipo: IpoItem) -> list[str]:
+    """Return sorted ISO bidding dates for an India IPO, skipping Sat/Sun between open and close."""
+    open_s = _parse_iso_date_str(ipo.open_date)
+    close_s = _parse_iso_date_str(ipo.close_date)
+    if open_s and close_s:
+        try:
+            open_d = date.fromisoformat(open_s)
+            close_d = date.fromisoformat(close_s)
+        except ValueError:
+            return []
+        if close_d < open_d or (close_d - open_d).days > 45:
+            return []
+        days: list[str] = []
+        cur = open_d
+        while cur <= close_d:
+            if cur.weekday() < 5 or cur == open_d or cur == close_d:
+                days.append(cur.isoformat())
+            cur += timedelta(days=1)
+        return days
+    if open_s:
+        return [open_s]
+    if close_s:
+        return [close_s]
+    return []
+
+
+def india_ipo_day_progress(ipo: IpoItem, event_date: str) -> Optional[tuple[int, int]]:
+    """Return 1-indexed ``(day_num, total_days)`` for ``event_date`` within an India IPO bidding window."""
+    ev_s = str(event_date or "").strip()[:10]
+    if not ev_s:
+        return None
+    days = india_ipo_bidding_days(ipo)
+    try:
+        idx = days.index(ev_s)
+    except ValueError:
+        return None
+    return (idx + 1, len(days))
+
+
 def _event_sort_key(ev: CalendarDayEvent) -> tuple[int, str]:
     if ev.kind == "earnings" and ev.earnings is not None:
         return (ev.priority_rank, ev.earnings.symbol.upper())
@@ -796,14 +835,16 @@ def collect_calendar_events(
                     )
                     out.setdefault(ev_date, []).append(ev)
 
-                if ipo.open_date:
-                    _emit_in(ipo.open_date, "in_open", 2)
-                if ipo.close_date and ipo.close_date != ipo.open_date:
-                    _emit_in(ipo.close_date, "in_close", 1)
-                if ipo.listing_date and ipo.listing_date not in (ipo.open_date, ipo.close_date):
+                bid_days = india_ipo_bidding_days(ipo)
+                for d_iso in bid_days:
+                    if d_iso == ipo.close_date and ipo.close_date != ipo.open_date:
+                        _emit_in(d_iso, "in_close", 1)
+                    elif d_iso == ipo.open_date:
+                        _emit_in(d_iso, "in_open", 2)
+                    else:
+                        _emit_in(d_iso, "in_active", 2)
+                if ipo.listing_date and ipo.listing_date not in bid_days:
                     _emit_in(ipo.listing_date, "in_listing", 3)
-                if today_s and ipo.open_date and ipo.close_date and (ipo.open_date < today_s < ipo.close_date):
-                    _emit_in(today_s, "in_active", 2)
 
     for day_key in out:
         out[day_key].sort(key=_event_sort_key)
