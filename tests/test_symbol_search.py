@@ -214,6 +214,12 @@ def test_add_stock_dialog_autocomplete_keyboard_click_and_name_resolution(tmp_pa
         ctrl = AppController(Config(), st, mp, notif, now_fn=lambda: T0)
 
         dlg = AddStockDialog(root, ctrl, lambda _s: None)
+        def _all_labels(w):
+            out = [w] if isinstance(w, tk.Label) else []
+            for ch in w.winfo_children():
+                out.extend(_all_labels(ch))
+            return out
+        assert all(lbl.cget("text") != "Name (auto)" for lbl in _all_labels(dlg))
         # 1. Typing single letter "O" shows inline recommendations including O & ORCL; AAPL shows Added
         dlg.v_sym.set("O")
         dlg._on_sym_key_release(SimpleNamespace(keysym="o"))
@@ -226,7 +232,7 @@ def test_add_stock_dialog_autocomplete_keyboard_click_and_name_resolution(tmp_pa
         assert dlg._sugg_visible is False
         assert dlg.winfo_exists()
 
-        # 3. Down opens suggestions & navigates; Return selects ORCL, fills Name (auto), checks price
+        # 3. Down opens suggestions & navigates; Return selects ORCL, auto-captures name, checks price
         dlg._on_sugg_down()
         assert dlg._sugg_visible is True and dlg._sugg_idx == 0
         orcl_idx = shown_syms.index("ORCL")
@@ -238,7 +244,7 @@ def test_add_stock_dialog_autocomplete_keyboard_click_and_name_resolution(tmp_pa
         assert dlg.v_sym.get() == "ORCL"
         assert dlg.v_nick.get() == "Oracle"
         assert dlg._sugg_visible is False
-        assert "185.50" in dlg.lbl_status.cget("text")
+        assert "ORCL (Oracle): 185.50" in dlg.lbl_status.cget("text")
         assert str(dlg.btn_add.cget("state")) == "normal"
 
         # 4. Already-added symbol (AAPL) displays "Added" indicator in suggestion row

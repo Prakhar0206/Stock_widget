@@ -1654,13 +1654,11 @@ class AddStockDialog(tk.Toplevel):
         self._sugg_frame.grid_remove()
         self.lbl_status = label(g, "", fg=MUTED, wraplength=320, justify="left")
         self.lbl_status.grid(row=2, column=1, columnspan=3, sticky="w")
-        label(g, "Name (auto)").grid(row=3, column=0, sticky="w", pady=2)
-        entry(g, self.v_nick, 22).grid(row=3, column=1, columnspan=2, sticky="w")
-        label(g, "Category").grid(row=4, column=0, sticky="w", pady=2)
-        menu(g, self.v_cat, CATEGORIES, width=8).grid(row=4, column=1, sticky="w")
+        label(g, "Category").grid(row=3, column=0, sticky="w", pady=2)
+        menu(g, self.v_cat, CATEGORIES, width=8).grid(row=3, column=1, sticky="w")
 
         tf = tk.Frame(g, bg=BG)
-        tf.grid(row=5, column=0, columnspan=4, sticky="w", pady=(6, 2))
+        tf.grid(row=4, column=0, columnspan=4, sticky="w", pady=(6, 2))
         label(tf, "Optional trade figures:", fg=MUTED).grid(row=0, column=0, columnspan=4, sticky="w", pady=(0, 2))
         for r, (t, v) in enumerate((("Buy Price", self.v_buy), ("Shares", self.v_shares),
                                     ("Sell Price", self.v_sell), ("Fees", self.v_fees)), start=1):
@@ -2035,7 +2033,8 @@ class AddStockDialog(tk.Toplevel):
         if auto_name and (not cur_nick or cur_nick == self._auto_nick):
             self.v_nick.set(auto_name)
             self._auto_nick = auto_name
-        name_part = f" ({auto_name})" if auto_name else ""
+        display_name = auto_name or self._auto_nick
+        name_part = f" ({display_name})" if display_name else ""
         self.lbl_status.config(text=f"{sym}{name_part}: {tick.price:.2f} ({tick.source})", fg=GREEN)
         self.btn_add.config(state="normal")
 
