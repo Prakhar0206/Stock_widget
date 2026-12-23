@@ -57,8 +57,8 @@ LOCAL_US_SYMBOLS: tuple[tuple[str, str, str], ...] = (
     ("AAPL", "Apple", "NASDAQ"),
     ("MSFT", "Microsoft", "NASDAQ"),
     ("NVDA", "NVIDIA", "NASDAQ"),
-    ("GOOGL", "Alphabet Class A", "NASDAQ"),
-    ("GOOG", "Alphabet Class C", "NASDAQ"),
+    ("GOOGL", "Alphabet (Google) Class A", "NASDAQ"),
+    ("GOOG", "Alphabet (Google) Class C", "NASDAQ"),
     ("AMZN", "Amazon", "NASDAQ"),
     ("META", "Meta Platforms", "NASDAQ"),
     ("TSLA", "Tesla", "NASDAQ"),
@@ -112,12 +112,10 @@ LOCAL_US_SYMBOLS: tuple[tuple[str, str, str], ...] = (
     ("ARM", "Arm Holdings", "NASDAQ"),
     ("ASML", "ASML Holding", "NASDAQ"),
     ("ASTS", "AST SpaceMobile", "NASDAQ"),
-    ("ATVI", "Activision Blizzard", "NASDAQ"),
     ("AXON", "Axon Enterprise", "NASDAQ"),
     ("AXP", "American Express", "NYSE"),
     ("AZN", "AstraZeneca", "NASDAQ"),
     # B
-    ("B", "Barnes Group", "NYSE"),
     ("BA", "Boeing", "NYSE"),
     ("BABA", "Alibaba Group", "NYSE"),
     ("BAC", "Bank of America", "NYSE"),
@@ -201,6 +199,7 @@ LOCAL_US_SYMBOLS: tuple[tuple[str, str, str], ...] = (
     ("HAL", "Halliburton", "NYSE"),
     ("HCA", "HCA Healthcare", "NYSE"),
     ("HLT", "Hilton Worldwide", "NYSE"),
+    ("HMC", "Honda Motor", "NYSE"),
     ("HON", "Honeywell", "NASDAQ"),
     ("HPE", "Hewlett Packard Enterprise", "NYSE"),
     ("HPQ", "HP", "NYSE"),
@@ -220,7 +219,6 @@ LOCAL_US_SYMBOLS: tuple[tuple[str, str, str], ...] = (
     ("JBLU", "JetBlue Airways", "NASDAQ"),
     ("JD", "JD.com", "NASDAQ"),
     # K
-    ("K", "Kellanova", "NYSE"),
     ("KDP", "Keurig Dr Pepper", "NASDAQ"),
     ("KEY", "KeyCorp", "NYSE"),
     ("KHC", "Kraft Heinz", "NASDAQ"),
@@ -229,6 +227,7 @@ LOCAL_US_SYMBOLS: tuple[tuple[str, str, str], ...] = (
     ("KMB", "Kimberly-Clark", "NYSE"),
     ("KMI", "Kinder Morgan", "NYSE"),
     ("KO", "Coca-Cola", "NYSE"),
+    ("KR", "Kroger", "NYSE"),
     # L
     ("LCID", "Lucid Group", "NASDAQ"),
     ("LEN", "Lennar", "NYSE"),
@@ -258,7 +257,7 @@ LOCAL_US_SYMBOLS: tuple[tuple[str, str, str], ...] = (
     ("MRVL", "Marvell Technology", "NASDAQ"),
     ("MS", "Morgan Stanley", "NYSE"),
     ("MSCI", "MSCI", "NYSE"),
-    ("MSTR", "MicroStrategy", "NASDAQ"),
+    ("MSTR", "Strategy (MicroStrategy)", "NASDAQ"),
     ("MU", "Micron Technology", "NASDAQ"),
     # N
     ("NEE", "NextEra Energy", "NYSE"),
@@ -312,6 +311,7 @@ LOCAL_US_SYMBOLS: tuple[tuple[str, str, str], ...] = (
     ("ROST", "Ross Stores", "NASDAQ"),
     ("RTX", "RTX", "NYSE"),
     # S
+    ("SAP", "SAP", "NYSE"),
     ("SBUX", "Starbucks", "NASDAQ"),
     ("SCHD", "Schwab U.S. Dividend Equity ETF", "ARCA"),
     ("SCHW", "Charles Schwab", "NYSE"),
@@ -325,10 +325,10 @@ LOCAL_US_SYMBOLS: tuple[tuple[str, str, str], ...] = (
     ("SNAP", "Snap", "NYSE"),
     ("SNOW", "Snowflake", "NYSE"),
     ("SO", "Southern Company", "NYSE"),
+    ("SONY", "Sony Group", "NYSE"),
     ("SOXL", "Direxion Daily Semiconductor Bull 3X", "ARCA"),
     ("SPGI", "S&P Global", "NYSE"),
     ("SPOT", "Spotify", "NYSE"),
-    ("SQ", "Block", "NYSE"),
     ("SYK", "Stryker", "NYSE"),
     # T
     ("T", "AT&T", "NYSE"),
@@ -336,11 +336,12 @@ LOCAL_US_SYMBOLS: tuple[tuple[str, str, str], ...] = (
     ("TGT", "Target", "NYSE"),
     ("TJX", "TJX Companies", "NYSE"),
     ("TLT", "iShares 20+ Year Treasury Bond ETF", "NASDAQ"),
+    ("TM", "Toyota Motor", "NYSE"),
     ("TMO", "Thermo Fisher Scientific", "NYSE"),
     ("TMUS", "T-Mobile US", "NASDAQ"),
     ("TQQQ", "ProShares UltraPro QQQ", "NASDAQ"),
     ("TRV", "Travelers", "NYSE"),
-    ("TSM", "Taiwan Semiconductor", "NYSE"),
+    ("TSM", "Taiwan Semiconductor (TSMC)", "NYSE"),
     ("TXN", "Texas Instruments", "NASDAQ"),
     # U
     ("U", "Unity Software", "NYSE"),
@@ -360,7 +361,6 @@ LOCAL_US_SYMBOLS: tuple[tuple[str, str, str], ...] = (
     ("VXUS", "Vanguard Total International ETF", "NASDAQ"),
     ("VZ", "Verizon", "NYSE"),
     # W
-    ("WBA", "Walgreens Boots Alliance", "NASDAQ"),
     ("WBD", "Warner Bros. Discovery", "NASDAQ"),
     ("WDAY", "Workday", "NASDAQ"),
     ("WFC", "Wells Fargo", "NYSE"),
@@ -368,14 +368,14 @@ LOCAL_US_SYMBOLS: tuple[tuple[str, str, str], ...] = (
     ("WPM", "Wheaton Precious Metals", "NYSE"),
     ("WYNN", "Wynn Resorts", "NASDAQ"),
     # X
-    ("X", "United States Steel", "NYSE"),
+    ("XBI", "SPDR S&P Biotech ETF", "ARCA"),
     ("XLC", "Communication Services Select ETF", "ARCA"),
     ("XLE", "Energy Select Sector SPDR ETF", "ARCA"),
     ("XLF", "Financial Select Sector SPDR ETF", "ARCA"),
     ("XLI", "Industrial Select Sector SPDR ETF", "ARCA"),
     ("XLK", "Technology Select Sector SPDR ETF", "ARCA"),
     ("XLV", "Health Care Select Sector SPDR ETF", "ARCA"),
-    ("XYZ", "Block", "NYSE"),
+    ("XYZ", "Block (Square)", "NYSE"),
     # Y
     ("YUM", "Yum! Brands", "NYSE"),
     # Z
@@ -457,6 +457,63 @@ def search_local(
             idx += 1
     ranked.sort(key=lambda item: (item[0], item[1]))
     return [item[2] for item in ranked[:limit]]
+
+
+_PAREN_ALIAS_RE = re.compile(r"\(([^)]+)\)")
+
+
+def resolve_company_name_local(
+    raw: str,
+    *,
+    extra_symbols: Iterable[str] = (),
+) -> Optional[SymbolSuggestion]:
+    """Resolve a company name (including short 4-5 letter names like 'apple', 'nike', 'ford',
+    'zoom', 'visa') to its primary US ticker without hijacking valid/unknown exact tickers."""
+    q = str(raw or "").strip()
+    if not q:
+        return None
+    known_tickers = set(_LOCAL_SYMBOLS_SET)
+    for s in extra_symbols:
+        su = str(s or "").strip().upper()
+        if su:
+            known_tickers.add(su)
+    q_up = q.upper()
+    q_norm = normalize_us_symbol(q_up)
+    if q_up in known_tickers or (q_norm and q_norm in known_tickers):
+        return None
+
+    q_words = _tokens(q)
+    q_compact = " ".join(q_words)
+    if not q_compact:
+        return None
+
+    # 1. Exact normalized company name match (e.g., "apple", "tesla", "oracle", "nike").
+    for sym, name, exch in LOCAL_US_SYMBOLS:
+        name_compact = " ".join(_tokens(name))
+        if name_compact == q_compact:
+            return SymbolSuggestion(symbol=sym, name=name, exchange=exch, source="local")
+
+    # 2. Unambiguous single-word brand / alias match (len >= 4 so tickers like "APP"/"ON" stay safe).
+    if len(q_words) == 1 and len(q_compact) >= 4:
+        for sym, name, exch in LOCAL_US_SYMBOLS:
+            base_name = _PAREN_ALIAS_RE.sub("", name).strip()
+            base_words = _tokens(base_name)
+            first_word = base_words[0] if base_words else ""
+            alias_tokens: list[str] = []
+            for grp in _PAREN_ALIAS_RE.findall(name):
+                alias_tokens.extend(_tokens(grp))
+            if q_compact == first_word or q_compact in alias_tokens:
+                return SymbolSuggestion(symbol=sym, name=name, exchange=exch, source="local")
+
+    # 3. Multi-word query fallback (e.g., "take two" -> TTWO, "berkshire hathaway" -> BRK.B).
+    if len(q_words) >= 2:
+        hits = search_local(q, limit=1)
+        if hits:
+            h = hits[0]
+            tier = _match_tier(q_norm or q_up, q.lower(), q_compact, q_words, h.symbol, h.name)
+            if tier is not None and tier <= 3:
+                return h
+    return None
 
 
 def clear_search_cache() -> None:

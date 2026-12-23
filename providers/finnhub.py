@@ -949,6 +949,10 @@ class FinnhubProvider(QuoteProvider):
         # Quiet fallback: at most ONE isolated Finnhub /search call if Yahoo returned empty.
         if not self._uses_real_http and not callable(yahoo_fn):
             return []
+        with self._pool_lock:
+            in_cooldown = self._uses_real_http and (self._clock() < self._finnhub_down_until)
+        if in_cooldown:
+            return []
         entry = self._acquire_slot_entry(set())
         if entry is None:
             return []

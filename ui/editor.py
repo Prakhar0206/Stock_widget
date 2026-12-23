@@ -40,7 +40,7 @@ from models import (
     resolve_notification_spec,
 )
 from positions import manual_trade_summary, pct_from_price, price_from_pct, q2, resolve_pct_base
-from symbol_search import SymbolSuggestion, normalize_us_symbol, search_local
+from symbol_search import SymbolSuggestion, normalize_us_symbol, resolve_company_name_local, search_local
 from ui.common import (
     ACCENT,
     AMBER,
@@ -1613,7 +1613,10 @@ class AddStockDialog(tk.Toplevel):
         self.ctrl, self.on_added = ctrl, on_added
         self._checked: Optional[str] = None
         self._auto_nick: str = ""
+        self._auto_nick_sym: str = ""
         self._checking: bool = False
+        self._checking_sym: str = ""
+        self._check_seq: int = 0
         self._resolving_name: bool = False
         self._closed = False
         self._suggestions: list[SymbolSuggestion] = []
@@ -1891,6 +1894,35 @@ class AddStockDialog(tk.Toplevel):
             self._set_sugg_highlight(highlight_idx)
         else:
             self._sugg_idx = -1
+        self._clamp_vertically()
+
+    def _clamp_vertically(self) -> None:
+        if self._closed or not self.winfo_exists():
+            return
+        try:
+            self.update_idletasks()
+            req_h = int(self.winfo_reqheight())
+            wx, wy = int(self.winfo_x()), int(self.winfo_y())
+            border_w = title_h = 0
+            if not bool(self.overrideredirect()):
+                rx, ry = int(self.winfo_rootx()), int(self.winfo_rooty())
+                border_w = (rx - wx) if rx > wx else (8 if os.name == "nt" else 4)
+                title_h = (ry - wy) if ry > wy else (32 if os.name == "nt" else 28)
+            tot_h = req_h + title_h + border_w
+            wt, wb = 0, int(self.winfo_screenheight())
+            if work_area_for_point is not None:
+                try:
+                    _wl, t, _wr, b = work_area_for_point(wx, wy)
+                    if b > t:
+                        wt, wb = int(t), int(b)
+                except Exception:
+                    pass
+            if wy + tot_h > wb:
+                new_y = max(wt, wb - tot_h)
+                if new_y != wy:
+                    self.geometry(f"+{wx}+{new_y}")
+        except tk.TclError:
+            pass
 
     def _select_suggestion_click(self, item: SymbolSuggestion):
         self._select_suggestion(item)
@@ -1909,24 +1941,36 @@ class AddStockDialog(tk.Toplevel):
             if clean_name and clean_name.upper() != item.symbol.upper() and (not cur_nick or cur_nick == self._auto_nick):
                 self.v_nick.set(clean_name)
                 self._auto_nick = clean_name
+                self._auto_nick_sym = item.symbol.upper()
         finally:
             self._suppress_search = False
         self._check()
 
     def _invalidate(self):
         cur_sym = self.v_sym.get().strip().upper()
+        if self._auto_nick and cur_sym != self._auto_nick_sym:
+            if self.v_nick.get().strip() == self._auto_nick:
+                self.v_nick.set("")
+            self._auto_nick = ""
+            self._auto_nick_sym = ""
         if self._checked and cur_sym != self._checked:
             self._checked = None
             self.btn_add.config(state="disabled")
             self.lbl_status.config(text="", fg=MUTED)
-            if self._auto_nick and self.v_nick.get().strip() == self._auto_nick:
-                self.v_nick.set("")
-                self._auto_nick = ""
         elif self._checking and self.lbl_status.cget("text") in ("Checking…", "Searching…"):
             self.lbl_status.config(text="", fg=MUTED)
-            if self._auto_nick and self.v_nick.get().strip() == self._auto_nick:
-                self.v_nick.set("")
-                self._auto_nick = ""
+
+    def _provider_extra_symbols(self) -> list[str]:
+        extra: list[str] = []
+        prov = getattr(self.ctrl, "provider", None)
+        for attr in ("paths", "specs"):
+            mapping = getattr(prov, attr, None)
+            if isinstance(mapping, dict):
+                for raw_sym in mapping:
+                    s = str(raw_sym or "").strip().upper()
+                    if s:
+                        extra.append(s)
+        return extra
 
     def _looks_like_company_name(self, raw: str) -> bool:
         if " " in raw:
@@ -1939,18 +1983,18 @@ class AddStockDialog(tk.Toplevel):
         self._suppress_search = True
         try:
             self.v_sym.set(item.symbol)
+            self._invalidate()
             cur_nick = self.v_nick.get().strip()
             clean_name = (item.name or "").strip()
             if clean_name and clean_name.upper() != item.symbol.upper() and (not cur_nick or cur_nick == self._auto_nick):
                 self.v_nick.set(clean_name)
                 self._auto_nick = clean_name
+                self._auto_nick_sym = item.symbol.upper()
         finally:
             self._suppress_search = False
         return item.symbol
 
     def _check(self):
-        if self._checking or self._resolving_name:
-            return
         self._cancel_search_timer()
         self._search_seq += 1
         self._hide_suggestions()
@@ -1965,6 +2009,16 @@ class AddStockDialog(tk.Toplevel):
                 raw = norm
                 self.v_sym.set(raw)
 
+        target_key = raw.upper()
+        if (self._checking or self._resolving_name) and self._checking_sym == target_key:
+            return
+
+        resolved_short = resolve_company_name_local(raw, extra_symbols=self._provider_extra_symbols())
+        if resolved_short is not None:
+            sym = self._apply_resolved_symbol(resolved_short)
+            self._check_resolved_symbol(sym)
+            return
+
         if self._looks_like_company_name(raw):
             local_hits = self._local_search(raw, limit=1)
             if local_hits:
@@ -1973,12 +2027,15 @@ class AddStockDialog(tk.Toplevel):
                 return
             supports_remote = getattr(self.ctrl, "supports_remote_symbol_search", None)
             if callable(supports_remote) and supports_remote():
+                self._check_seq += 1
+                seq = self._check_seq
                 self._resolving_name = True
                 self._checking = True
+                self._checking_sym = target_key
                 self.lbl_status.config(text="Searching…", fg=MUTED)
                 self.ctrl.search_symbols(
                     raw,
-                    lambda items, exc, q=raw: self._on_name_resolved(q, items, exc),
+                    lambda items, exc, q=raw, s=seq: self._on_name_resolved(q, items, exc, seq=s),
                     limit=1,
                 )
                 return
@@ -1987,9 +2044,12 @@ class AddStockDialog(tk.Toplevel):
         self.v_sym.set(sym)
         self._check_resolved_symbol(sym)
 
-    def _on_name_resolved(self, raw: str, items, exc) -> None:
+    def _on_name_resolved(self, raw: str, items, exc, seq: Optional[int] = None) -> None:
+        if seq is not None and seq != self._check_seq:
+            return
         self._resolving_name = False
         self._checking = False
+        self._checking_sym = ""
         if self._closed or not self.winfo_exists():
             return
         if self.v_sym.get().strip() != raw:
@@ -2008,13 +2068,20 @@ class AddStockDialog(tk.Toplevel):
         self._check_resolved_symbol(sym)
 
     def _check_resolved_symbol(self, sym: str) -> None:
+        self._check_seq += 1
+        seq = self._check_seq
+        self._resolving_name = False
         self._checking = True
+        self._checking_sym = sym.upper()
         self.lbl_status.config(text="Checking…", fg=MUTED)
-        self.ctrl.check_symbol(sym, lambda tick, exc, sym=sym: self._checked_cb(sym, tick, exc))
+        self.ctrl.check_symbol(sym, lambda tick, exc, sym=sym, s=seq: self._checked_cb(sym, tick, exc, seq=s))
 
-    def _checked_cb(self, sym, tick, exc):
+    def _checked_cb(self, sym, tick, exc, seq: Optional[int] = None):
+        if seq is not None and seq != self._check_seq:
+            return
         self._checking = False
         self._resolving_name = False
+        self._checking_sym = ""
         if self._closed or not self.winfo_exists():
             return
         if self.v_sym.get().strip().upper() != sym:
@@ -2033,6 +2100,7 @@ class AddStockDialog(tk.Toplevel):
         if auto_name and (not cur_nick or cur_nick == self._auto_nick):
             self.v_nick.set(auto_name)
             self._auto_nick = auto_name
+            self._auto_nick_sym = sym.upper()
         display_name = auto_name or self._auto_nick
         name_part = f" ({display_name})" if display_name else ""
         self.lbl_status.config(text=f"{sym}{name_part}: {tick.price:.2f} ({tick.source})", fg=GREEN)

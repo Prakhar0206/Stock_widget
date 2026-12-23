@@ -19,10 +19,12 @@ from providers.finnhub import FinnhubProvider
 from providers.mock import DemoProvider, MockProvider
 from store import Store
 from symbol_search import (
+    LOCAL_US_SYMBOLS,
     SymbolSuggestion,
     clear_search_cache,
     merge_suggestions,
     normalize_us_symbol,
+    resolve_company_name_local,
     search_local,
     search_yahoo_symbols,
 )
@@ -326,6 +328,124 @@ def test_add_stock_dialog_async_company_name_resolution_not_in_local(tmp_path):
         root.update()
         assert "No US stock found" in dlg.lbl_status.cget("text")
         assert str(dlg.btn_add.cget("state")) == "disabled"
+        dlg.destroy()
+    finally:
+        root.destroy()
+
+
+def test_catalog_cleanup_aliases_and_short_company_name_resolution():
+    syms = {sym for sym, _name, _ex in LOCAL_US_SYMBOLS}
+    for delisted in ("ATVI", "SQ", "WBA", "X", "K", "B"):
+        assert delisted not in syms
+
+    # Common aliases resolve cleanly offline
+    assert resolve_company_name_local("google").symbol == "GOOGL"
+    assert resolve_company_name_local("block").symbol == "XYZ"
+    assert resolve_company_name_local("square").symbol == "XYZ"
+    assert resolve_company_name_local("strategy").symbol == "MSTR"
+    assert resolve_company_name_local("microstrategy").symbol == "MSTR"
+    assert resolve_company_name_local("tsmc").symbol == "TSM"
+
+    # Short 4-5 letter company names resolve without needing a dropdown click
+    assert resolve_company_name_local("apple").symbol == "AAPL"
+    assert resolve_company_name_local("tesla").symbol == "TSLA"
+    assert resolve_company_name_local("nike").symbol == "NKE"
+    assert resolve_company_name_local("ford").symbol == "F"
+    assert resolve_company_name_local("intel").symbol == "INTC"
+    assert resolve_company_name_local("visa").symbol == "V"
+    assert resolve_company_name_local("zoom").symbol == "ZM"
+
+    # Exact tickers and unknown/test strings are NOT hijacked
+    for exact_or_unknown in ("APP", "META", "UBER", "NOPE", "DEAD", "MSFTX"):
+        assert resolve_company_name_local(exact_or_unknown) is None
+    assert resolve_company_name_local("FOOB", extra_symbols=("FOOB",)) is None
+
+
+def test_finnhub_search_skips_fallback_during_outage_cooldown():
+    http_calls = []
+
+    def _handler(url, params):
+        http_calls.append((url, params))
+        return _FakeResp(200, {"result": [{"symbol": "PLTR", "description": "Palantir", "type": "Common Stock"}]})
+
+    fp = FinnhubProvider(["k1"], session=_FakeSession(_handler), sleep_fn=lambda _s: None, clock_fn=lambda: 100.0)
+    fp._uses_real_http = True
+    fp._search_yahoo_fn = lambda q, limit=8: []
+    fp._finnhub_down_until = 145.0
+    assert fp.search_symbols("palantir") == []
+    assert http_calls == []
+
+
+@_NEED_DISPLAY
+def test_add_stock_dialog_edge_cases_stale_nick_inflight_check_short_name_and_clamp(tmp_path, monkeypatch):
+    import ui.editor as ed_mod
+
+    root = _make_tk_root()
+    try:
+        st = Store(tmp_path)
+        write(st.watchlist_path, EXAMPLE)
+        notif = Notifier(Config(), NullBackends(), TkTimers(root), lambda: T0)
+        pending_checks = []
+
+        def _deferred_run_call(work, cb):
+            pending_checks.append((work, cb))
+
+        mp = MockProvider({"TSLA": [350.00], "NVDA": [135.00], "ORCL": [180.00], "SPCX": [20.00]})
+        ctrl = AppController(Config(), st, mp, notif, now_fn=lambda: T0, run_call=_deferred_run_call)
+
+        dlg = AddStockDialog(root, ctrl, lambda _s: None)
+        # 1. Duplicate check sets _auto_nick for AAPL; typing SPCX clears stale _auto_nick
+        dlg._render_suggestions([SymbolSuggestion("AAPL", "Apple", "NASDAQ", "local")])
+        dlg._select_suggestion(dlg._suggestions[0])
+        assert dlg.v_nick.get() == "Apple"
+        assert "already in the watchlist" in dlg.lbl_status.cget("text")
+        dlg.v_sym.set("SPCX")
+        dlg._invalidate()
+        assert dlg.v_nick.get() == ""
+        assert dlg._auto_nick == ""
+        assert dlg._auto_nick_sym == ""
+
+        # 2. Selecting NVDA while ORCL check is still in flight starts NVDA immediately & ignores late ORCL
+        dlg.v_sym.set("ORCL")
+        dlg._check()
+        assert len(pending_checks) == 1
+        orcl_work, orcl_cb = pending_checks[0]
+        dlg._render_suggestions([SymbolSuggestion("NVDA", "NVIDIA", "NASDAQ", "local")])
+        dlg._select_suggestion(dlg._suggestions[0])
+        assert len(pending_checks) == 2
+        nvda_work, nvda_cb = pending_checks[1]
+        # Deliver late ORCL response -> ignored completely
+        orcl_cb(orcl_work(), None)
+        assert dlg._checking is True
+        assert dlg.v_sym.get() == "NVDA"
+        assert dlg.v_nick.get() == "NVIDIA"
+        # Deliver NVDA response -> completes cleanly
+        nvda_cb(nvda_work(), None)
+        assert dlg._checking is False
+        assert dlg._checked == "NVDA"
+        assert "135.00" in dlg.lbl_status.cget("text")
+        assert str(dlg.btn_add.cget("state")) == "normal"
+
+        # 3. Short company name "tesla" resolves to TSLA directly via _check()
+        dlg.v_sym.set("tesla")
+        dlg._invalidate()
+        dlg._check()
+        assert dlg.v_sym.get() == "TSLA"
+        assert dlg.v_nick.get() == "Tesla"
+        tsla_work, tsla_cb = pending_checks[-1]
+        tsla_cb(tsla_work(), None)
+        assert "350.00" in dlg.lbl_status.cget("text")
+
+        # 4. Opening suggestions near bottom of monitor work area clamps dialog upward
+        monkeypatch.setattr(ed_mod, "work_area_for_point", lambda _x, _y: (0, 0, 1280, 420))
+        dlg.geometry("+200+320")
+        dlg.update_idletasks()
+        dlg._render_suggestions([
+            SymbolSuggestion(s, f"Company {s}", "NASDAQ", "local")
+            for s in ("AAPL", "MSFT", "NVDA", "AMZN", "META", "GOOGL")
+        ])
+        dlg.update_idletasks()
+        assert dlg.winfo_y() < 320
         dlg.destroy()
     finally:
         root.destroy()
