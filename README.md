@@ -2,7 +2,7 @@
 
 [![Platform](https://img.shields.io/badge/Platform-Windows%2010%20%7C%2011-0078D6?logo=windows&logoColor=white)](https://microsoft.com/windows)
 [![Python](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)](https://python.org)
-[![Tests](https://img.shields.io/badge/Tests-491%20Passed-brightgreen?logo=pytest&logoColor=white)](https://pytest.org)
+[![Tests](https://img.shields.io/badge/Tests-499%20Passed-brightgreen?logo=pytest&logoColor=white)](https://pytest.org)
 [![License](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Zero Cloud](https://img.shields.io/badge/Privacy-100%25%20Local%20%26%20Redacted-success)](README.md#privacy--security)
 
@@ -70,7 +70,7 @@ An ultra-responsive, privacy-focused desktop Heads-Up Display (HUD) and alert en
 
 ### 🕒 Compact Ticker-Only HUD, Stock Display Filter & Extended Hours (`PH` / `RH` / `AH`)
 * **Main Widget Display Filter (`Filter` button & `Filter...` Popover)**: Click the header funnel icon beside `🔔` (or **`Filter...`** in any row's right-click popover) to choose exactly which stocks appear on the Main HUD using category pills (`ALL`, `SELL`, `HOLD`, `BUY`, `WATCH`) and an independent scrollable ticker checklist stored separately in `state.json` (`main_filter`). Displays a crisp `shown/total` badge when active while hidden stocks continue polling/streaming, staying visible in Edit Mode, and firing all alerts normally.
-* **Ticker-Only HUD & Automatic Company Names**: Main HUD rows stay sleek and ticker-only (`Symbol`, `PH`, `RH`, `AH`, `Change`, `Category`, `Warning`, `Alerts`). Company names are automatically extracted for free from Yahoo Finance chart metadata (`shortName`/`longName`), saved in `state.json`, auto-filled in `+ Add stock` (`Name (auto)`), and displayed in Edit Mode and the right-click **`StockRowPopover`**.
+* **Ticker-Only HUD, Smart Search & Automatic Company Names**: Main HUD rows stay sleek and ticker-only (`Symbol`, `PH`, `RH`, `AH`, `Change`, `Category`, `Warning`, `Alerts`). **`+ Add stock`** supports searching by **ticker or company name** (e.g., `O` → `O`, `ORCL`, `OXY`; `"Take Two"` → `TTWO`) via an instant local A–Z index plus debounced zero-key Yahoo Finance autocomplete (with isolated Finnhub `/search` fallback and `↑`/`↓`/`Enter` keyboard nav). Company names are automatically extracted for free from Yahoo Finance chart metadata (`shortName`/`longName`), saved in `state.json`, auto-filled in `+ Add stock` (`Name (auto)`), and displayed in Edit Mode and the right-click **`StockRowPopover`**.
 * **Separate Session Columns & RH-Only Tick Flash**: Both Main HUD and Edit Mode display dedicated Pre-Market (`PH`), Regular Hours (`RH`), and After-Hours (`AH`) columns alongside the latest directional change (`▲`/`▼` `%`). Active session numbers highlight while closed markets switch to a calm, uniform silver/muted off-hours palette, and the brief 700ms green/red live tick flash triggers strictly during Regular Hours (`RH`).
 * **Right-Click Row Popover & Double-Click on Main HUD**: Right-clicking any Main HUD stock row opens `StockRowPopover` (Company Name + live Day Range bar or Pre-Market **`PH Range`** + **`Open Chart (SYMBOL) ↗`** + **`Edit SYMBOL...`** + **`Filter...`**); double-clicking any row opens Edit Mode expanded to that stock.
 * **Yahoo Finance Supplementation & Live Timeout Backup**: When `extended_hours` is enabled in `Config` (on by default), Yahoo Finance extended-hours chart metadata and 1-minute extended-session bars supplement Finnhub quotes so `PH`, `RH`, and `AH` display live extended prices and retain the last trading day's session closes across `CLOSED`, `PRE`, `REGULAR`, and `AFTER` (with 15-minute cached backfill during `REGULAR`). If Finnhub times out while your internet is online, it accurately flags **`☁️❌`** (*"Finnhub not responding, using Yahoo backup"* instead of blaming Wi-Fi `🚫📶`) and automatically serves live quotes via Yahoo Finance until Finnhub recovers.
@@ -223,6 +223,7 @@ stock_alert_widget/
 ├── market_clock.py          # US market hours, NYSE rule calendar, session & expiration helpers
 ├── config.py                # Config parser, validation, env+config key pool merging/masking, adaptive budget math
 ├── charts.py                # Chart provider templates, custom URL validation, and safe browser opening
+├── symbol_search.py         # Hybrid US stock/ETF ticker & company-name search (local index + Yahoo Finance)
 ├── models.py                # Domain dataclasses & constants (Alert, TradeInfo, Notification, PriceTick, company names)
 ├── engine.py                # TradingView-style 13-operator alert state machine & target resolver
 ├── watchlist.py             # Watchlist parser/serializer with legacy migration & budget validation
@@ -245,7 +246,7 @@ stock_alert_widget/
     ├── help.py              # Plain-English 3-tab Help & Quick Guide modal (Basics, Clicks & Shortcuts, Sessions & Alerts)
     ├── mini_tracker.py      # Compact DPI-safe Mini Tracker HUD, shared StockFilterDialog & right-click popover
     ├── inbox.py             # Clean unacknowledged Alerts Inbox dialog (Peak vs Now, Chart ↗, Re-arm, live sync)
-    ├── editor.py            # Edit mode StockEditor (Chart ↗), AlertDialog, AddStock (Name auto) & Pool Status modal
+    ├── editor.py            # Edit mode StockEditor (Chart ↗), AlertDialog & AddStock (smart search + Name auto)
     ├── popup.py             # Centered dark-card desktop alert overlay pop-up with Chart ↗ shortcut
     └── common.py            # Dark palette, Day Range metrics & StockRowPopover card, Tk timers & widgets
 ```
@@ -270,7 +271,7 @@ All runtime and persistent user data is kept isolated in `%APPDATA%\StockAlertWi
 
 ## Testing & Quality Assurance
 
-The codebase includes an automated test suite (**491 tests**) covering all business logic, 13 alert operators, proximity warnings, shifted notifications, WebSocket streaming & multi-key pool management, Finnhub timeout classification & automatic Yahoo live backup, 4-tab settings/appearance/API-key persistence, 3-tab help guide, privacy hiding, compact HUD & Main Widget display filtering, Mini Tracker layout, popovers, chart links, drag-to-reorder, and Tkinter UI flows under fake Win32 layers.
+The codebase includes an automated test suite (**499 tests**) covering all business logic, 13 alert operators, proximity warnings, shifted notifications, WebSocket streaming & multi-key pool management, Finnhub timeout classification & automatic Yahoo live backup, 4-tab settings/appearance/API-key persistence, 3-tab help guide, privacy hiding, compact HUD & Main Widget display filtering, Mini Tracker layout, popovers, chart links, drag-to-reorder, and Tkinter UI flows under fake Win32 layers.
 
 To run the full suite (install dev dependencies from `requirements-dev.txt` first):
 ```powershell

@@ -4,6 +4,7 @@ Alert creation/editing/toggling/deleting persist immediately via AppController (
 from __future__ import annotations
 
 import os
+import re
 import uuid
 import tkinter as tk
 from datetime import datetime, timezone
@@ -39,6 +40,7 @@ from models import (
     resolve_notification_spec,
 )
 from positions import manual_trade_summary, pct_from_price, price_from_pct, q2, resolve_pct_base
+from symbol_search import SymbolSuggestion, normalize_us_symbol, search_local
 from ui.common import (
     ACCENT,
     AMBER,
@@ -1586,8 +1588,25 @@ class StockEditor(tk.Frame):
         )
 
 
+_NAV_IGNORE_KEYSYMS = frozenset({
+    "Up", "Down", "Left", "Right", "Return", "KP_Enter", "Escape", "Tab",
+    "Shift_L", "Shift_R", "Control_L", "Control_R", "Alt_L", "Alt_R",
+    "Caps_Lock", "Super_L", "Super_R",
+})
+_SUGG_ROW_BG = "#2D2D2D"
+_SUGG_ROW_ACTIVE_BG = "#374151"
+_HYPHEN_CLASS_RE = re.compile(r"^([A-Za-z0-9]{1,5})-([A-Ca-c])$")
+
+
+def _truncate_text(text: str, max_chars: int = 26) -> str:
+    s = " ".join(str(text or "").split())
+    if len(s) <= max_chars:
+        return s
+    return s[: max_chars - 1].rstrip() + "…"
+
+
 class AddStockDialog(tk.Toplevel):
-    """+ Add stock: ticker (checked live), nickname, category, and optional manual trade figures."""
+    """+ Add stock: ticker or company name search (instant local + live Yahoo), category, and optional trade figures."""
 
     def __init__(self, master, ctrl, on_added: Callable[[str], None]):
         super().__init__(master, bg=BG)
@@ -1595,7 +1614,15 @@ class AddStockDialog(tk.Toplevel):
         self._checked: Optional[str] = None
         self._auto_nick: str = ""
         self._checking: bool = False
+        self._resolving_name: bool = False
         self._closed = False
+        self._suggestions: list[SymbolSuggestion] = []
+        self._sugg_rows: list[tuple[tk.Frame, list[tk.Widget], SymbolSuggestion]] = []
+        self._sugg_idx: int = -1
+        self._sugg_visible: bool = False
+        self._search_after_id = None
+        self._search_seq: int = 0
+        self._suppress_search: bool = False
         n, cap = len(ctrl.symbols()), ctrl.cfg.max_symbols
         if n >= cap:
             nkeys = int(getattr(getattr(ctrl, "provider", None), "key_count", 1) or 1)
@@ -1613,21 +1640,27 @@ class AddStockDialog(tk.Toplevel):
 
         g = tk.Frame(self, bg=BG)
         g.pack(padx=16, pady=12)
-        label(g, "Ticker").grid(row=0, column=0, sticky="w", pady=2)
-        e = entry(g, self.v_sym, 10)
-        e.grid(row=0, column=1, sticky="w")
-        e.bind("<Return>", lambda _ev: self._check())
-        e.bind("<KeyRelease>", lambda _ev: self._invalidate())
-        button(g, "Check price", self._check).grid(row=0, column=2, padx=6)
+        label(g, "Ticker or Name").grid(row=0, column=0, sticky="w", pady=2)
+        e = entry(g, self.v_sym, 22)
+        self.ent_sym = e
+        e.grid(row=0, column=1, sticky="ew")
+        e.bind("<Return>", self._on_sym_return)
+        e.bind("<KeyRelease>", self._on_sym_key_release)
+        e.bind("<Down>", self._on_sugg_down)
+        e.bind("<Up>", self._on_sugg_up)
+        button(g, "Check price", self._check).grid(row=0, column=2, padx=(6, 0))
+        self._sugg_frame = tk.Frame(g, bg=BG2, highlightthickness=1, highlightbackground="#3F3F46")
+        self._sugg_frame.grid(row=1, column=1, columnspan=2, sticky="ew", pady=(2, 2))
+        self._sugg_frame.grid_remove()
         self.lbl_status = label(g, "", fg=MUTED, wraplength=320, justify="left")
-        self.lbl_status.grid(row=1, column=1, columnspan=3, sticky="w")
-        label(g, "Name (auto)").grid(row=2, column=0, sticky="w", pady=2)
-        entry(g, self.v_nick, 20).grid(row=2, column=1, columnspan=2, sticky="w")
-        label(g, "Category").grid(row=3, column=0, sticky="w", pady=2)
-        menu(g, self.v_cat, CATEGORIES, width=8).grid(row=3, column=1, sticky="w")
+        self.lbl_status.grid(row=2, column=1, columnspan=3, sticky="w")
+        label(g, "Name (auto)").grid(row=3, column=0, sticky="w", pady=2)
+        entry(g, self.v_nick, 22).grid(row=3, column=1, columnspan=2, sticky="w")
+        label(g, "Category").grid(row=4, column=0, sticky="w", pady=2)
+        menu(g, self.v_cat, CATEGORIES, width=8).grid(row=4, column=1, sticky="w")
 
         tf = tk.Frame(g, bg=BG)
-        tf.grid(row=4, column=0, columnspan=4, sticky="w", pady=(6, 2))
+        tf.grid(row=5, column=0, columnspan=4, sticky="w", pady=(6, 2))
         label(tf, "Optional trade figures:", fg=MUTED).grid(row=0, column=0, columnspan=4, sticky="w", pady=(0, 2))
         for r, (t, v) in enumerate((("Buy Price", self.v_buy), ("Shares", self.v_shares),
                                     ("Sell Price", self.v_sell), ("Fees", self.v_fees)), start=1):
@@ -1642,15 +1675,245 @@ class AddStockDialog(tk.Toplevel):
         self.btn_add.pack(side="left", padx=4)
         self.btn_add.config(state="disabled")
         button(bar, "Cancel", self.destroy).pack(side="left", padx=4)
-        self.bind("<Escape>", lambda _ev: self.destroy())
+        self.bind("<Escape>", self._on_escape)
         self.bind("<Destroy>", self._on_destroy)
         if not self._closed:
             place_near_widget(self, master)
         e.focus_set()
 
+    def _cancel_search_timer(self) -> None:
+        if self._search_after_id is not None:
+            try:
+                self.after_cancel(self._search_after_id)
+            except tk.TclError:
+                pass
+            self._search_after_id = None
+
     def _on_destroy(self, ev):
         if ev.widget is self:
             self._closed = True
+            self._cancel_search_timer()
+
+    def _on_escape(self, _ev=None):
+        if self._sugg_visible:
+            self._hide_suggestions()
+            return "break"
+        self.destroy()
+        return "break"
+
+    def _on_sym_key_release(self, ev=None):
+        keysym = getattr(ev, "keysym", "") if ev is not None else ""
+        if keysym in _NAV_IGNORE_KEYSYMS:
+            return
+        self._invalidate()
+        self._on_query_changed()
+
+    def _on_sym_return(self, _ev=None):
+        if self._sugg_visible and 0 <= self._sugg_idx < len(self._suggestions):
+            self._select_suggestion(self._suggestions[self._sugg_idx])
+            return "break"
+        self._check()
+        return "break"
+
+    def _on_sugg_down(self, _ev=None):
+        if not self._sugg_visible:
+            q = self.v_sym.get().strip()
+            if not q:
+                return "break"
+            self._show_local_suggestions(q)
+            if not self._sugg_visible:
+                return "break"
+            self._set_sugg_highlight(0)
+            return "break"
+        if self._suggestions:
+            nxt = (self._sugg_idx + 1) % len(self._suggestions)
+            self._set_sugg_highlight(nxt)
+        return "break"
+
+    def _on_sugg_up(self, _ev=None):
+        if not self._sugg_visible or not self._suggestions:
+            return "break"
+        if self._sugg_idx <= 0:
+            self._set_sugg_highlight(len(self._suggestions) - 1)
+        else:
+            self._set_sugg_highlight(self._sugg_idx - 1)
+        return "break"
+
+    def _local_search(self, query: str, limit: int = 6) -> list[SymbolSuggestion]:
+        fn = getattr(self.ctrl, "search_symbols_local", None)
+        if callable(fn):
+            try:
+                return list(fn(query, limit=limit) or [])
+            except Exception:
+                pass
+        return search_local(query, limit=limit)
+
+    def _show_local_suggestions(self, query: str) -> None:
+        items = self._local_search(query, limit=6)
+        self._render_suggestions(items)
+
+    def _on_query_changed(self) -> None:
+        self._cancel_search_timer()
+        self._search_seq += 1
+        if self._suppress_search or self._closed or not self.winfo_exists():
+            return
+        q = self.v_sym.get().strip()
+        if not q:
+            self._hide_suggestions()
+            return
+        self._show_local_suggestions(q)
+        supports_remote = getattr(self.ctrl, "supports_remote_symbol_search", None)
+        if len(q) >= 2 and callable(supports_remote) and supports_remote():
+            seq = self._search_seq
+            self._search_after_id = self.after(
+                250,
+                lambda s=seq, qry=q: self._start_remote_search(s, qry),
+            )
+
+    def _start_remote_search(self, seq: int, query: str) -> None:
+        self._search_after_id = None
+        if self._closed or not self.winfo_exists():
+            return
+        if seq != self._search_seq or self.v_sym.get().strip() != query:
+            return
+        search_fn = getattr(self.ctrl, "search_symbols", None)
+        if not callable(search_fn):
+            return
+        search_fn(
+            query,
+            lambda items, exc, s=seq, qry=query: self._on_remote_search(s, qry, items, exc),
+            limit=6,
+        )
+
+    def _on_remote_search(self, seq: int, query: str, items, exc) -> None:
+        if self._closed or not self.winfo_exists():
+            return
+        if seq != self._search_seq or self.v_sym.get().strip() != query:
+            return
+        if exc is not None or not items:
+            return
+        prev_sym = (
+            self._suggestions[self._sugg_idx].symbol
+            if (0 <= self._sugg_idx < len(self._suggestions))
+            else None
+        )
+        self._render_suggestions(list(items), preserve_symbol=prev_sym)
+
+    def _hide_suggestions(self) -> None:
+        self._suggestions = []
+        self._sugg_rows = []
+        self._sugg_idx = -1
+        self._sugg_visible = False
+        try:
+            if hasattr(self, "_sugg_frame") and self._sugg_frame.winfo_exists():
+                self._sugg_frame.grid_remove()
+        except tk.TclError:
+            pass
+
+    def _set_sugg_highlight(self, idx: int) -> None:
+        self._sugg_idx = idx
+        for i, (row, widgets, _item) in enumerate(self._sugg_rows):
+            bg = _SUGG_ROW_ACTIVE_BG if i == idx else _SUGG_ROW_BG
+            try:
+                row.config(bg=bg)
+                for w in widgets:
+                    w.config(bg=bg)
+            except tk.TclError:
+                pass
+
+    def _render_suggestions(
+        self,
+        items: list[SymbolSuggestion],
+        *,
+        preserve_symbol: Optional[str] = None,
+    ) -> None:
+        if self._closed or not self.winfo_exists():
+            return
+        for ch in list(self._sugg_frame.winfo_children()):
+            ch.destroy()
+        self._sugg_rows = []
+        self._suggestions = list(items[:6])
+        if not self._suggestions:
+            self._hide_suggestions()
+            return
+
+        highlight_idx = -1
+        for i, item in enumerate(self._suggestions):
+            if preserve_symbol and item.symbol == preserve_symbol:
+                highlight_idx = i
+            exists = False
+            try:
+                exists = self.ctrl.stock(item.symbol) is not None
+            except Exception:
+                exists = False
+            row = tk.Frame(self._sugg_frame, bg=_SUGG_ROW_BG, padx=6, pady=3, cursor="hand2")
+            row.pack(fill="x")
+            lbl_sym = tk.Label(
+                row,
+                text=item.symbol,
+                width=7,
+                anchor="w",
+                bg=_SUGG_ROW_BG,
+                fg=MUTED if exists else FG,
+                font=("Consolas", 9, "bold"),
+                cursor="hand2",
+            )
+            lbl_sym.pack(side="left")
+            lbl_name = tk.Label(
+                row,
+                text=_truncate_text(item.name or item.symbol, 26),
+                anchor="w",
+                bg=_SUGG_ROW_BG,
+                fg=MUTED if exists else FG,
+                font=("Segoe UI", 9),
+                cursor="hand2",
+            )
+            lbl_name.pack(side="left", fill="x", expand=True, padx=(4, 6))
+            right_txt = "Added" if exists else (item.exchange or "")
+            lbl_right = tk.Label(
+                row,
+                text=right_txt,
+                anchor="e",
+                bg=_SUGG_ROW_BG,
+                fg=AMBER if exists else MUTED,
+                font=("Segoe UI", 8),
+                cursor="hand2",
+            )
+            lbl_right.pack(side="right")
+
+            widgets = [lbl_sym, lbl_name, lbl_right]
+            for target in (row, *widgets):
+                target.bind("<Enter>", lambda _e, idx=i: self._set_sugg_highlight(idx))
+                target.bind("<Button-1>", lambda _e, it=item: self._select_suggestion_click(it))
+            self._sugg_rows.append((row, widgets, item))
+
+        self._sugg_visible = True
+        self._sugg_frame.grid()
+        if highlight_idx >= 0:
+            self._set_sugg_highlight(highlight_idx)
+        else:
+            self._sugg_idx = -1
+
+    def _select_suggestion_click(self, item: SymbolSuggestion):
+        self._select_suggestion(item)
+        return "break"
+
+    def _select_suggestion(self, item: SymbolSuggestion) -> None:
+        self._cancel_search_timer()
+        self._search_seq += 1
+        self._hide_suggestions()
+        self._suppress_search = True
+        try:
+            self.v_sym.set(item.symbol)
+            self._invalidate()
+            cur_nick = self.v_nick.get().strip()
+            clean_name = (item.name or "").strip()
+            if clean_name and clean_name.upper() != item.symbol.upper() and (not cur_nick or cur_nick == self._auto_nick):
+                self.v_nick.set(clean_name)
+                self._auto_nick = clean_name
+        finally:
+            self._suppress_search = False
+        self._check()
 
     def _invalidate(self):
         cur_sym = self.v_sym.get().strip().upper()
@@ -1661,30 +1924,103 @@ class AddStockDialog(tk.Toplevel):
             if self._auto_nick and self.v_nick.get().strip() == self._auto_nick:
                 self.v_nick.set("")
                 self._auto_nick = ""
-        elif self._checking and self.lbl_status.cget("text") == "Checking…":
+        elif self._checking and self.lbl_status.cget("text") in ("Checking…", "Searching…"):
             self.lbl_status.config(text="", fg=MUTED)
             if self._auto_nick and self.v_nick.get().strip() == self._auto_nick:
                 self.v_nick.set("")
                 self._auto_nick = ""
 
+    def _looks_like_company_name(self, raw: str) -> bool:
+        if " " in raw:
+            return True
+        if len(raw) > 5 and "." not in raw and "-" not in raw:
+            return True
+        return False
+
+    def _apply_resolved_symbol(self, item: SymbolSuggestion) -> str:
+        self._suppress_search = True
+        try:
+            self.v_sym.set(item.symbol)
+            cur_nick = self.v_nick.get().strip()
+            clean_name = (item.name or "").strip()
+            if clean_name and clean_name.upper() != item.symbol.upper() and (not cur_nick or cur_nick == self._auto_nick):
+                self.v_nick.set(clean_name)
+                self._auto_nick = clean_name
+        finally:
+            self._suppress_search = False
+        return item.symbol
+
     def _check(self):
-        if self._checking:
+        if self._checking or self._resolving_name:
             return
-        sym = self.v_sym.get().strip().upper()
+        self._cancel_search_timer()
+        self._search_seq += 1
+        self._hide_suggestions()
+        raw = self.v_sym.get().strip()
+        if not raw:
+            self.lbl_status.config(text="Enter a ticker or company name.", fg=RED)
+            return
+
+        if _HYPHEN_CLASS_RE.match(raw):
+            norm = normalize_us_symbol(raw)
+            if norm:
+                raw = norm
+                self.v_sym.set(raw)
+
+        if self._looks_like_company_name(raw):
+            local_hits = self._local_search(raw, limit=1)
+            if local_hits:
+                sym = self._apply_resolved_symbol(local_hits[0])
+                self._check_resolved_symbol(sym)
+                return
+            supports_remote = getattr(self.ctrl, "supports_remote_symbol_search", None)
+            if callable(supports_remote) and supports_remote():
+                self._resolving_name = True
+                self._checking = True
+                self.lbl_status.config(text="Searching…", fg=MUTED)
+                self.ctrl.search_symbols(
+                    raw,
+                    lambda items, exc, q=raw: self._on_name_resolved(q, items, exc),
+                    limit=1,
+                )
+                return
+
+        sym = raw.upper()
         self.v_sym.set(sym)
-        if not sym:
-            self.lbl_status.config(text="Enter a ticker.", fg=RED)
+        self._check_resolved_symbol(sym)
+
+    def _on_name_resolved(self, raw: str, items, exc) -> None:
+        self._resolving_name = False
+        self._checking = False
+        if self._closed or not self.winfo_exists():
             return
+        if self.v_sym.get().strip() != raw:
+            if self.lbl_status.cget("text") == "Searching…":
+                self.lbl_status.config(text="", fg=MUTED)
+            return
+        if exc is not None or not items:
+            self.lbl_status.config(
+                text=f"No US stock found for '{raw}'. Check the name or enter a ticker.",
+                fg=RED,
+            )
+            self._checked = None
+            self.btn_add.config(state="disabled")
+            return
+        sym = self._apply_resolved_symbol(items[0])
+        self._check_resolved_symbol(sym)
+
+    def _check_resolved_symbol(self, sym: str) -> None:
         self._checking = True
         self.lbl_status.config(text="Checking…", fg=MUTED)
         self.ctrl.check_symbol(sym, lambda tick, exc, sym=sym: self._checked_cb(sym, tick, exc))
 
     def _checked_cb(self, sym, tick, exc):
         self._checking = False
+        self._resolving_name = False
         if self._closed or not self.winfo_exists():
             return
         if self.v_sym.get().strip().upper() != sym:
-            if self.lbl_status.cget("text") == "Checking…":
+            if self.lbl_status.cget("text") in ("Checking…", "Searching…"):
                 self.lbl_status.config(text="", fg=MUTED)
             return
         if exc is not None:

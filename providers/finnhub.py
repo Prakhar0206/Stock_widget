@@ -48,6 +48,7 @@ from market_clock import ET, MarketCalendar
 from models import OHLCBar, PriceTick, clean_company_name
 from providers.base import (MalformedResponse, NetworkFailure, ProviderError, QuoteProvider,
                             RateLimited)
+from symbol_search import SymbolSuggestion, normalize_us_symbol, search_yahoo_symbols
 
 log = logging.getLogger("saw.finnhub")
 BASE = "https://finnhub.io/api/v1"
@@ -926,6 +927,60 @@ class FinnhubProvider(QuoteProvider):
         if last_exc is not None:
             raise last_exc
         raise RateLimited("HTTP 429")
+
+    def search_symbols(self, query: str, limit: int = 8) -> list[SymbolSuggestion]:
+        """Search US stocks/ETFs via zero-key Yahoo Finance first, falling back to isolated Finnhub /search."""
+        q = str(query or "").strip()
+        if len(q) < 2 or limit <= 0:
+            return []
+        yahoo_fn = getattr(self, "_search_yahoo_fn", None)
+        if callable(yahoo_fn):
+            try:
+                items = list(yahoo_fn(q, limit=limit) or [])
+                if items:
+                    return items[:limit]
+            except Exception:
+                log.debug("custom yahoo search hook failed for %r", q, exc_info=True)
+        elif self._uses_real_http:
+            items = search_yahoo_symbols(q, limit=limit)
+            if items:
+                return items[:limit]
+
+        # Quiet fallback: at most ONE isolated Finnhub /search call if Yahoo returned empty.
+        if not self._uses_real_http and not callable(yahoo_fn):
+            return []
+        entry = self._acquire_slot_entry(set())
+        if entry is None:
+            return []
+        idx, key, gen = entry
+        try:
+            raw = self._request_with_key(
+                idx, "/search", {"q": q, "exchange": "US"}, key=key, gen=gen, isolated=True
+            )
+        except Exception:
+            log.debug("finnhub isolated /search failed for %r", q, exc_info=True)
+            return []
+        results = raw.get("result") if isinstance(raw, dict) else None
+        if not isinstance(results, list):
+            return []
+        out: list[SymbolSuggestion] = []
+        seen: set[str] = set()
+        for row in results:
+            if not isinstance(row, dict):
+                continue
+            rtype = str(row.get("type") or "").strip().lower()
+            if rtype and rtype not in ("common stock", "etp", "etf", "adr", "equity", "nyse arca"):
+                continue
+            sym = normalize_us_symbol(str(row.get("symbol") or ""))
+            if not sym or sym in seen:
+                continue
+            desc = str(row.get("description") or "").strip()
+            name = clean_company_name(desc) or desc or sym
+            seen.add(sym)
+            out.append(SymbolSuggestion(symbol=sym, name=name, exchange="US", source="finnhub"))
+            if len(out) >= limit:
+                break
+        return out
 
     def fetch_quotes(self, symbols: list, session: Optional[str] = None) -> list:
         """In each 15s slot, ONE key is assigned to fetch all watched stocks.

@@ -28,6 +28,7 @@ from models import (ARMED, CHANNEL_OPERATORS, COOLDOWN, DISABLED, DISARMED, DONE
 from positions import q2
 from scheduler import CLOSED_POLL_S
 from store import Store
+from symbol_search import SymbolSuggestion, merge_suggestions, search_local
 
 log = logging.getLogger("saw.app")
 DEFAULT_SESSION_ALERTS = {"enabled": False, "scope": "rh", "chime": True, "notification": True}
@@ -1662,6 +1663,40 @@ class AppController:
     def stock(self, symbol: str) -> Optional[StockConfig]:
         with self._state_lock:
             return self.wl.get(symbol)
+
+    def supports_remote_symbol_search(self) -> bool:
+        """True when the active quote provider supports live remote ticker/company search."""
+        return callable(getattr(self.provider, "search_symbols", None))
+
+    def search_symbols_local(self, query: str, limit: int = 7) -> list[SymbolSuggestion]:
+        """Instant 0ms local search across curated US stocks/ETFs plus mock/demo provider symbols."""
+        extra: list[tuple[str, str, str]] = []
+        for attr in ("paths", "specs"):
+            mapping = getattr(self.provider, attr, None)
+            if isinstance(mapping, dict):
+                for raw_sym in mapping:
+                    s = str(raw_sym or "").strip().upper()
+                    if s:
+                        extra.append((s, "", ""))
+        return search_local(query, limit=limit, extra_entries=extra)
+
+    def search_symbols(self, query: str, callback: Callable, limit: int = 7) -> None:
+        """Search US stocks/ETFs by ticker or company name. callback(suggestions, exception)."""
+        q = str(query or "").strip()
+        if not q:
+            callback([], None)
+            return
+        local_items = self.search_symbols_local(q, limit=limit)
+        if not self.supports_remote_symbol_search():
+            callback(local_items, None)
+            return
+        search_fn = getattr(self.provider, "search_symbols")
+
+        def work():
+            remote_items = list(search_fn(q, limit=max(limit, 8)) or [])
+            return merge_suggestions(q, local_items, remote_items, limit=limit)
+
+        self.run_call(work, callback)
 
     def check_symbol(self, symbol: str, callback: Callable) -> None:
         """Validate a ticker with the provider on the worker thread. callback(tick, exception)."""
