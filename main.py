@@ -469,6 +469,7 @@ def run(argv=None) -> None:
         ctrl.config_path = rt.folder / "config.json"
         ctrl.env_keys = list(rt.env_keys)
         ctrl.is_demo = bool(rt.demo)
+        ctrl.allow_live_calendar = (not rt.demo)
         holder["ctrl"] = ctrl
         res["ctrl"] = ctrl
         sched = Scheduler(rt.provider, ctrl.symbols, q, cfg)
@@ -517,6 +518,11 @@ def run(argv=None) -> None:
             sched.cfg = new_cfg
             if sched.is_alive() and not getattr(sched, "paused", False):
                 sched.request_now()
+            if callable(getattr(ctrl, "refresh_calendar", None)):
+                try:
+                    ctrl.refresh_calendar()
+                except Exception:
+                    log.exception("calendar refresh on key update failed")
             v = holder.get("view")
             if v is not None:
                 v.refresh(force=False)
@@ -586,6 +592,11 @@ def run(argv=None) -> None:
                         except Exception:
                             pass
                     threading.Thread(target=_stop_ws_async, name="ws-stop", daemon=True).start()
+            if callable(getattr(ctrl, "refresh_calendar", None)):
+                try:
+                    ctrl.refresh_calendar()
+                except Exception:
+                    log.exception("calendar refresh on key update failed")
             v = holder.get("view")
             if v is not None:
                 v.refresh(force=False)
@@ -714,6 +725,17 @@ def run(argv=None) -> None:
         pump()
         drain()
         root.after(HOUSEKEEP_MS, housekeeping)
+
+        def _idle_calendar_refresh():
+            if not res["done"]:
+                ref_fn = getattr(ctrl, "refresh_calendar", None)
+                if callable(ref_fn):
+                    try:
+                        ref_fn()
+                    except Exception:
+                        log.exception("calendar idle refresh failure")
+
+        root.after(2500, _idle_calendar_refresh)
         root.mainloop()
     except BaseException as exc:
         if not logging_ready:

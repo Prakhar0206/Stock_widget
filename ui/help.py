@@ -313,11 +313,12 @@ class HelpDialog(tk.Toplevel):
         )
 
         c3 = self._card(tab, "Top-Right Header Icons")
-        g3 = self._grid_body(c3)
-        self._kv_row(g3, 0, "Filter (funnel)", "Choose which stocks appear on the Main Widget (hidden stocks still fire alerts).")
-        self._kv_row(g3, 1, "Bell (🔔)", "Opens the Alerts Inbox for alerts triggered while you were away.")
-        self._kv_row(g3, 2, "Mini switch", "Turns the floating Mini Tracker on or off.")
-        self._kv_row(g3, 3, "Gear (⚙)", "Opens Edit Mode.", bottom_pad=0)
+        g3 = self._grid_body(c3, bottom_pad=4)
+        self._kv_row(g3, 0, "Calendar (📅)", "2-Week Earnings & US/India IPO Calendar (Esc = back, ⤢ = pop out).", bottom_pad=1)
+        self._kv_row(g3, 1, "Filter (funnel)", "Choose which stocks appear on the Main Widget (hidden stocks still fire alerts).", bottom_pad=1)
+        self._kv_row(g3, 2, "Bell (🔔)", "Opens the Alerts Inbox for alerts triggered while you were away.", bottom_pad=1)
+        self._kv_row(g3, 3, "Mini switch", "Turns the floating Mini Tracker on or off.", bottom_pad=1)
+        self._kv_row(g3, 4, "Gear (⚙)", "Opens Edit Mode.", bottom_pad=0)
 
         c4 = self._card(tab, "API Keys (First-Time Setup)", last=True)
         self._bullet(

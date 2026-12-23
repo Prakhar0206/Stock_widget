@@ -307,7 +307,7 @@ def test_hud_and_mini_tracker_right_click_context_menus(tmp_path, monkeypatch):
             if view.canvas.type(i) == "polygon"
             and not any(
                 view.canvas.gettags(i) and tag in str(view.canvas.gettags(i))
-                for tag in ("mini_toggle", "inbox_badge", "settings_gear", "main_filter")
+                for tag in ("mini_toggle", "inbox_badge", "settings_gear", "main_filter", "calendar_btn")
             )
         ]
         assert len(card_polys) == 3

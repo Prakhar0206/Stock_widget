@@ -14,7 +14,8 @@ from typing import Callable, Optional
 from uuid import uuid4
 
 from charts import (CHART_PROVIDERS, DEFAULT_CHART_PROVIDER, build_chart_url,
-                    open_chart_url, validate_custom_chart_url)
+                    open_chart_url, open_external_url as _open_external_url,
+                    validate_custom_chart_url)
 from config import (Config, adaptive_poll_seconds, calls_per_minute, combine_api_keys,
                     dump_config, mask_api_key, max_calls_per_minute, min_poll_seconds,
                     parse_config, save_config)
@@ -26,6 +27,10 @@ from models import (ARMED, CHANNEL_OPERATORS, COOLDOWN, DISABLED, DISARMED, DONE
                     MOVING_OPERATORS, OPERATOR_LABELS, WAIT_CROSS, Alert, AlertEvent,
                     PriceTick, StockConfig, ValidationError, Watchlist, resolve_notification_spec)
 from positions import q2
+from providers.calendar_feeds import (CalendarFeedService, CalendarSnapshot,
+                                      build_demo_calendar, calendar_badge_summary,
+                                      format_next_earnings_line,
+                                      next_earnings_for_symbol)
 from scheduler import CLOSED_POLL_S
 from store import Store
 from symbol_search import SymbolSuggestion, merge_suggestions, search_local
@@ -36,6 +41,20 @@ DEFAULT_PROXIMITY_ALERTS = {"enabled": False, "threshold_pct": 1, "chime": True,
 VALID_PROXIMITY_THRESHOLDS = (1, 2, 3)
 DEFAULT_MAIN_FILTER = {"category_filter": "ALL", "selected_symbols": [], "empty_by_deletion": False}
 VALID_FILTER_CATEGORIES = ("ALL", "SELL", "HOLD", "BUY", "WATCH")
+DEFAULT_CALENDAR_PREFS = {
+    "type_filter": "all",
+    "earnings_scope": "major",
+    "ipo_region": "all",
+    "india_board": "all",
+    "view_mode": "day",
+}
+_CALENDAR_PREF_VALUES = {
+    "type_filter": ("all", "earnings", "ipo"),
+    "earnings_scope": ("watchlist", "major", "all"),
+    "ipo_region": ("all", "us", "in"),
+    "india_board": ("all", "mainboard", "sme"),
+    "view_mode": ("day", "list"),
+}
 STATE_SAVE_INTERVAL_S = 30.0
 
 
@@ -171,6 +190,11 @@ class AppController:
         self._last_session: Optional[Session] = None
         self._quote_listeners: list[Callable] = []
         self._inbox_listeners: list[Callable] = []
+        self._calendar_listeners: list[Callable] = []
+        self.calendar_service = CalendarFeedService(
+            store.dir / "calendar_cache.json",
+            get_api_key=self._first_live_api_key,
+        )
         self._catchup_in_flight: bool = False
         self._catchup_since: Optional[datetime] = None
         self._last_catchup_at: Optional[datetime] = None
@@ -199,6 +223,7 @@ class AppController:
         self.config_path = store.dir / "config.json"
         self.env_keys: list[str] = []
         self.is_demo: bool = False
+        self.allow_live_calendar: Optional[bool] = None
         self.on_config_changed: Optional[Callable[[Config], None]] = None
         self.on_keys_updated: Optional[Callable[[list[str]], None]] = None
         self.on_look_changed: Optional[Callable[[dict], None]] = None
@@ -273,6 +298,121 @@ class AppController:
                 fn()
             except Exception:
                 log.exception("inbox listener failed")
+
+    # ---- 2-week Earnings & US/India IPO Calendar ------------------------------------------
+    def _today_et(self, now: Optional[datetime] = None):
+        return _to_utc(now or self.now_fn()).astimezone(ET).date()
+
+    def _first_live_api_key(self) -> Optional[str]:
+        """Read the first non-quarantined/available Finnhub API key without mutating pool state."""
+        prov = self.provider
+        lock = getattr(prov, "_pool_lock", None)
+        keys = getattr(prov, "_keys", None)
+        if lock is not None and isinstance(keys, (list, tuple)):
+            clock_fn = getattr(prov, "_clock", None)
+            usable_fn = getattr(prov, "_usable", None)
+            try:
+                with lock:
+                    now_m = clock_fn() if callable(clock_fn) else 0.0
+                    key_list = list(keys)
+                    if callable(usable_fn):
+                        for k in key_list:
+                            if k and usable_fn(k, now_m):
+                                return str(k).strip() or None
+                    for k in key_list:
+                        if k:
+                            return str(k).strip() or None
+            except Exception:
+                pass
+        combined = combine_api_keys(list(self.env_keys or []), list(getattr(self.cfg, "api_keys", None) or []))
+        return combined[0] if combined else None
+
+    def supports_live_calendar(self) -> bool:
+        """True when live calendar fetches are enabled (or Finnhub is active); MockProvider stays offline by default."""
+        if self.allow_live_calendar is not None:
+            return bool(self.allow_live_calendar)
+        return getattr(self.provider, "name", "") == "finnhub"
+
+    @staticmethod
+    def _normalize_calendar_prefs(raw) -> dict:
+        data = raw if isinstance(raw, dict) else {}
+        out: dict = {}
+        for key, default in DEFAULT_CALENDAR_PREFS.items():
+            val = str(data.get(key, default) or default).strip().lower()
+            if val not in _CALENDAR_PREF_VALUES[key]:
+                val = default
+            out[key] = val
+        return out
+
+    def get_calendar_prefs(self) -> dict:
+        return self._normalize_calendar_prefs(self.engine.state.get("calendar_prefs"))
+
+    def set_calendar_prefs(self, patch: dict) -> dict:
+        cur = self.get_calendar_prefs()
+        if isinstance(patch, dict):
+            cur.update(patch)
+        clean = self._normalize_calendar_prefs(cur)
+        self.engine.state["calendar_prefs"] = dict(clean)
+        self._save_state()
+        return clean
+
+    def add_calendar_listener(self, fn: Callable) -> None:
+        if fn not in self._calendar_listeners:
+            self._calendar_listeners.append(fn)
+
+    def remove_calendar_listener(self, fn: Callable) -> None:
+        if fn in self._calendar_listeners:
+            self._calendar_listeners.remove(fn)
+
+    def _notify_calendar_listeners(self) -> None:
+        for fn in list(self._calendar_listeners):
+            try:
+                fn()
+            except Exception:
+                log.exception("calendar listener failed")
+
+    def get_calendar_snapshot(self) -> CalendarSnapshot:
+        if self.is_demo:
+            return build_demo_calendar(self._today_et())
+        return self.calendar_service.get_snapshot()
+
+    def refresh_calendar(self, callback: Optional[Callable] = None, *, force: bool = False) -> None:
+        """Refresh stale calendar feeds off-thread and notify listeners."""
+        today = self._today_et()
+        demo = bool(self.is_demo)
+        allow_network = self.supports_live_calendar()
+
+        def work():
+            return self.calendar_service.refresh(
+                today,
+                force=force,
+                demo=demo,
+                allow_network=allow_network,
+            )
+
+        def done(snap, err):
+            if err is None:
+                self._notify_calendar_listeners()
+            if callback is not None:
+                callback(snap, err)
+
+        self.run_call(work, done)
+
+    def next_earnings_summary(self, symbol: str, now: Optional[datetime] = None) -> str:
+        today = self._today_et(now)
+        snap = self.get_calendar_snapshot()
+        item = next_earnings_for_symbol(snap, symbol, today)
+        return format_next_earnings_line(item, today)
+
+    def calendar_badge_info(self, now: Optional[datetime] = None) -> dict:
+        today = self._today_et(now)
+        snap = self.get_calendar_snapshot()
+        with self._state_lock:
+            wl_syms = {s.symbol.upper() for s in self.wl.symbols}
+        return calendar_badge_summary(snap, wl_syms, today)
+
+    def open_external_url(self, url: str) -> Optional[str]:
+        return _open_external_url(url)
 
     def _touch_active(self, now: datetime) -> None:
         self.engine.state["last_active_at"] = _to_utc(now).isoformat(timespec="seconds")
@@ -1414,6 +1554,10 @@ class AppController:
             self._set_pending_catchup_since(None)
             self._touch_active(t_now)
         self._save_state(t_now, active_touched=True)
+        try:
+            self.calendar_service.close()
+        except Exception:
+            pass
 
     def on_wake(self, now: datetime) -> None:
         """Wake, unlock or remote-desktop reconnect: poll immediately and run async offline catch-up."""

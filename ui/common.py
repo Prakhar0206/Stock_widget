@@ -24,8 +24,10 @@ def label(parent, text="", fg=FG, bold=False, **kw):
 
 
 def button(parent, text, cmd: Callable, **kw):
-    return tk.Button(parent, text=text, command=cmd, bg=kw.pop("bg", BTN), fg=FG, activebackground="#4B4B4B",
-                     activeforeground=FG, relief="flat", bd=0, padx=10, pady=4, font=FONT, cursor="hand2", **kw)
+    return tk.Button(parent, text=text, command=cmd, bg=kw.pop("bg", BTN), fg=kw.pop("fg", FG),
+                     activebackground="#4B4B4B", activeforeground=FG, relief="flat", bd=0,
+                     padx=kw.pop("padx", 10), pady=kw.pop("pady", 4), font=kw.pop("font", FONT),
+                     cursor="hand2", **kw)
 
 
 def entry(parent, var: tk.StringVar, width=10, **kw):
@@ -153,6 +155,7 @@ class StockRowPopover:
         self._lbl_low: Optional[tk.Label] = None
         self._lbl_cur: Optional[tk.Label] = None
         self._lbl_high: Optional[tk.Label] = None
+        self._lbl_earnings: Optional[tk.Label] = None
         self._actions_sep: Optional[tk.Frame] = None
         self._actions_frame: Optional[tk.Frame] = None
         self._action_entries: list[tuple[str, Optional[Callable], tk.Misc]] = []
@@ -313,6 +316,10 @@ class StockRowPopover:
         self._lbl_high = tk.Label(self._bounds_row, text="", bg="#18181B", fg=MUTED, font=("Consolas", 8), anchor="e")
         self._lbl_high.pack(side="right")
 
+        self._lbl_earnings = tk.Label(
+            card, text="", bg="#18181B", fg=AMBER, font=("Segoe UI", 8), anchor="w", justify="left",
+        )
+
         self._actions_sep = tk.Frame(card, bg="#2E2E36", height=1)
         self._actions_sep.pack(fill="x", pady=(7, 5))
 
@@ -327,6 +334,7 @@ class StockRowPopover:
         day_high,
         company_name: str = "",
         range_label: str = "Day Range",
+        earnings_text: str = "",
     ) -> None:
         self._ensure_win()
         cname = " ".join(str(company_name or "").split())
@@ -347,31 +355,45 @@ class StockRowPopover:
                 self._bar_canvas.pack_forget()
             if self._bounds_row.winfo_manager():
                 self._bounds_row.pack_forget()
-            return
-        before_kw = {"before": self._actions_sep} if self._actions_sep.winfo_manager() else {}
-        if not self._bar_canvas.winfo_manager():
-            self._bar_canvas.pack(fill="x", pady=(4, 2), **before_kw)
-        if not self._bounds_row.winfo_manager():
-            self._bounds_row.pack(fill="x", **before_kw)
-        lbl_txt = str(range_label or "Day Range").strip() or "Day Range"
-        self._lbl_title.config(text=title_base or f"{symbol} · {lbl_txt}", fg=FG)
-        pct_base = "Flat" if info["pct"] is None else f"{info['pct']}%"
-        self._lbl_pct.config(text=f"PH · {pct_base}" if (is_ph and title_base) else pct_base, fg=ACCENT)
-        self._lbl_low.config(text=f"L ${info['low']:.2f}")
-        self._lbl_cur.config(text="" if info["price"] is None else f"${info['price']:.2f}")
-        self._lbl_high.config(text=f"H ${info['high']:.2f}")
+        else:
+            before_w = (
+                self._lbl_earnings
+                if self._lbl_earnings.winfo_manager()
+                else (self._actions_sep if self._actions_sep.winfo_manager() else None)
+            )
+            before_kw = {"before": before_w} if before_w is not None else {}
+            if not self._bar_canvas.winfo_manager():
+                self._bar_canvas.pack(fill="x", pady=(4, 2), **before_kw)
+            if not self._bounds_row.winfo_manager():
+                self._bounds_row.pack(fill="x", **before_kw)
+            lbl_txt = str(range_label or "Day Range").strip() or "Day Range"
+            self._lbl_title.config(text=title_base or f"{symbol} · {lbl_txt}", fg=FG)
+            pct_base = "Flat" if info["pct"] is None else f"{info['pct']}%"
+            self._lbl_pct.config(text=f"PH · {pct_base}" if (is_ph and title_base) else pct_base, fg=ACCENT)
+            self._lbl_low.config(text=f"L ${info['low']:.2f}")
+            self._lbl_cur.config(text="" if info["price"] is None else f"${info['price']:.2f}")
+            self._lbl_high.config(text=f"H ${info['high']:.2f}")
 
-        c = self._bar_canvas
-        c.delete("all")
-        x1 = self._PAD_X
-        x2 = self._BAR_W - self._PAD_X
-        mid_y = self._BAR_H // 2
-        dot_x = x1 + info["frac"] * (x2 - x1)
-        c.create_rectangle(x1, mid_y - 2, x2, mid_y + 2, fill="#2E3440", outline="")
-        if dot_x > x1:
-            c.create_rectangle(x1, mid_y - 2, dot_x, mid_y + 2, fill=ACCENT, outline="")
-        r = 4
-        c.create_oval(dot_x - r, mid_y - r, dot_x + r, mid_y + r, fill="#F8FAFC", outline=ACCENT, width=1.5)
+            c = self._bar_canvas
+            c.delete("all")
+            x1 = self._PAD_X
+            x2 = self._BAR_W - self._PAD_X
+            mid_y = self._BAR_H // 2
+            dot_x = x1 + info["frac"] * (x2 - x1)
+            c.create_rectangle(x1, mid_y - 2, x2, mid_y + 2, fill="#2E3440", outline="")
+            if dot_x > x1:
+                c.create_rectangle(x1, mid_y - 2, dot_x, mid_y + 2, fill=ACCENT, outline="")
+            r = 4
+            c.create_oval(dot_x - r, mid_y - r, dot_x + r, mid_y + r, fill="#F8FAFC", outline=ACCENT, width=1.5)
+
+        e_txt = " ".join(str(earnings_text or "").split())
+        if e_txt:
+            self._lbl_earnings.config(text=e_txt, fg=AMBER)
+            e_before_kw = {"before": self._actions_sep} if self._actions_sep.winfo_manager() else {}
+            if not self._lbl_earnings.winfo_manager():
+                self._lbl_earnings.pack(fill="x", pady=(4, 0), **e_before_kw)
+        elif self._lbl_earnings.winfo_manager():
+            self._lbl_earnings.pack_forget()
 
     def _populate_actions(self, actions) -> None:
         for ch in list(self._actions_frame.winfo_children()):
@@ -454,6 +476,7 @@ class StockRowPopover:
         work_area_fn=None,
         company_name: str = "",
         range_label: str = "Day Range",
+        earnings_text: str = "",
     ) -> None:
         try:
             self._cancel_focus_job()
@@ -463,6 +486,7 @@ class StockRowPopover:
             self._populate_header(
                 symbol, price, day_low, day_high,
                 company_name=company_name, range_label=range_label,
+                earnings_text=earnings_text,
             )
             self._populate_actions(actions)
             self._position_within_work_area(int(x_root), int(y_root), work_area_fn)
@@ -480,6 +504,7 @@ class StockRowPopover:
     def update_if_visible(
         self, symbol: str, price, day_low, day_high,
         company_name: str = "", range_label: str = "Day Range",
+        earnings_text: str = "",
     ) -> None:
         if not self.is_open or self.symbol != symbol:
             return
@@ -487,6 +512,7 @@ class StockRowPopover:
             self._populate_header(
                 symbol, price, day_low, day_high,
                 company_name=company_name, range_label=range_label,
+                earnings_text=earnings_text,
             )
             if self._last_anchor_xy is not None:
                 self._position_within_work_area(

@@ -7,8 +7,9 @@ import time
 import tkinter as tk
 import tkinter.font as tkfont
 from tkinter import messagebox
-from typing import Callable
+from typing import Callable, Optional
 
+from ui.calendar_panel import CalendarPanel, CalendarPopoutWindow
 from ui.common import (ACCENT, AMBER, BG, BG2, BTN, DIM, FG, GREEN, GREY,
                        MUTED, RED, TRANSPARENT_KEY, StockRowPopover, button, label)
 from ui.editor import AddStockDialog, AlertDialog, ChoiceDialog, StockEditor
@@ -725,6 +726,7 @@ class EditPanel(tk.Frame):
     def _removed(self):
         self.open_symbol = None
         self.rebuild()
+        self.view._refresh_calendar_popout(force=True)
 
     # ---- header actions --------------------------------------------------------------------------
     def _add(self):
@@ -744,6 +746,7 @@ class EditPanel(tk.Frame):
         self.open_symbol = symbol                  # open it so alerts can be added (blueprint 9.6 step 4)
         self.rebuild()
         self._scroll_to_symbol(symbol)
+        self.view._refresh_calendar_popout(force=True)
 
     def _scroll_to_symbol(self, symbol: str) -> None:
         if not symbol or symbol not in self._rows or not self.winfo_exists():
@@ -953,6 +956,7 @@ class WidgetView:
         self.tooltips: dict[str, str] = {}         # canvas tag -> tooltip text
         self._bound_tooltip_tags: set[str] = set()
         self._filter_items: dict | None = None
+        self._calendar_items: dict | None = None
         self._inbox_items: dict | None = None
         self._gear_items: dict | None = None
         self._row_hitboxes: list[tuple[float, float, str]] = []
@@ -969,6 +973,8 @@ class WidgetView:
         self._tip_lbl: tk.Label | None = None
         self.mini: MiniTrackerWindow | None = None
         self.inbox_dlg: AlertInboxDialog | None = None
+        self.calendar_panel: Optional[CalendarPanel] = None
+        self.calendar_popout: Optional[CalendarPopoutWindow] = None
         self._onboarding_dlg: FirstRunKeyDialog | None = None
         self._pending_onboarding: bool = False
         self.hidden: bool = False
@@ -983,6 +989,9 @@ class WidgetView:
         self._quote_refresh_pending: bool = False
         self._inbox_refresh_pending: bool = False
         self._mini_refresh_pending: bool = False
+        self._calendar_refresh_pending: bool = False
+        self._calendar_panel_sig: tuple | None = None
+        self._calendar_popout_wl_sig: tuple | None = None
         self._bind_static_tags()
         try:
             self.layer.on_peek_change = self._on_peek_change
@@ -996,9 +1005,12 @@ class WidgetView:
         self._quote_listener = self._schedule_quote_refresh
         self._inbox_listener = self._schedule_inbox_refresh
         self._notifier_listener = self._schedule_mini_refresh
+        self._calendar_listener = self._schedule_calendar_refresh
         self.ctrl.add_quote_listener(self._quote_listener)
         if callable(getattr(self.ctrl, "add_inbox_listener", None)):
             self.ctrl.add_inbox_listener(self._inbox_listener)
+        if callable(getattr(self.ctrl, "add_calendar_listener", None)):
+            self.ctrl.add_calendar_listener(self._calendar_listener)
         if callable(getattr(getattr(self.ctrl, "notifier", None), "add_listener", None)):
             self.ctrl.notifier.add_listener(self._notifier_listener)
         try:
@@ -1046,6 +1058,52 @@ class WidgetView:
         except tk.TclError:
             self._mini_refresh_pending = False
 
+    def _schedule_calendar_refresh(self) -> None:
+        if self._calendar_refresh_pending or self._cleaned_up or not self._root_exists():
+            return
+        self._calendar_refresh_pending = True
+        try:
+            self.root.after(0, self._on_calendar_changed)
+        except tk.TclError:
+            self._calendar_refresh_pending = False
+
+    def _calendar_sync_sig(self) -> tuple:
+        try:
+            syms = tuple(self.ctrl.symbols())
+        except Exception:
+            syms = ()
+        try:
+            today_fn = getattr(self.ctrl, "_today_et", None)
+            day = today_fn(self.now_fn()) if callable(today_fn) else self.now_fn().date()
+        except Exception:
+            day = None
+        return (syms, day)
+
+    def _on_calendar_changed(self) -> None:
+        self._calendar_refresh_pending = False
+        if self._cleaned_up or not self._root_exists():
+            return
+        if self.calendar_panel is not None:
+            try:
+                if self.calendar_panel.winfo_exists():
+                    self._calendar_panel_sig = self._calendar_sync_sig()
+                    self.calendar_panel.refresh()
+                else:
+                    self.calendar_panel = None
+                    self._calendar_panel_sig = None
+            except tk.TclError:
+                self.calendar_panel = None
+                self._calendar_panel_sig = None
+        if self.calendar_popout_open:
+            try:
+                self._calendar_popout_wl_sig = self._calendar_sync_sig()
+                self.calendar_popout.refresh()
+            except tk.TclError:
+                self.calendar_popout = None
+                self._calendar_popout_wl_sig = None
+        if not self.editing and not self.in_calendar and (not self.hidden or self.peeking):
+            self.refresh(force=False)
+
     def _on_quote_changed(self) -> None:
         self._quote_refresh_pending = False
         if self._cleaned_up or not self._root_exists():
@@ -1082,6 +1140,9 @@ class WidgetView:
         rm_inbox = getattr(self.ctrl, "remove_inbox_listener", None)
         if callable(rm_inbox):
             rm_inbox(self._inbox_listener)
+        rm_cal = getattr(self.ctrl, "remove_calendar_listener", None)
+        if callable(rm_cal):
+            rm_cal(self._calendar_listener)
         notifier = getattr(self.ctrl, "notifier", None)
         rm_notifier = getattr(notifier, "remove_listener", None)
         if callable(rm_notifier):
@@ -1145,6 +1206,26 @@ class WidgetView:
             except tk.TclError:
                 pass
             self.inbox_dlg = None
+        if getattr(self, "calendar_panel", None) is not None:
+            try:
+                if callable(getattr(self.calendar_panel, "cleanup", None)):
+                    self.calendar_panel.cleanup()
+                if self.calendar_panel.winfo_exists():
+                    self.calendar_panel.destroy()
+            except tk.TclError:
+                pass
+            self.calendar_panel = None
+            self._calendar_panel_sig = None
+        if getattr(self, "calendar_popout", None) is not None:
+            try:
+                if callable(getattr(self.calendar_popout, "close", None)):
+                    self.calendar_popout.close()
+                elif self.calendar_popout.winfo_exists():
+                    self.calendar_popout.destroy()
+            except tk.TclError:
+                pass
+            self.calendar_popout = None
+            self._calendar_popout_wl_sig = None
         if self.panel is not None:
             for jattr in ("_resize_job", "_anim_job"):
                 job = getattr(self.panel, jattr, None)
@@ -1173,6 +1254,44 @@ class WidgetView:
     @property
     def editing(self) -> bool:
         return self.panel is not None
+
+    @property
+    def in_calendar(self) -> bool:
+        return self.calendar_panel is not None
+
+    @property
+    def calendar_popout_open(self) -> bool:
+        if self.calendar_popout is not None:
+            try:
+                if self.calendar_popout.winfo_exists():
+                    return True
+            except tk.TclError:
+                pass
+            self.calendar_popout = None
+        return False
+
+    def _calendar_badge_info(self, now=None) -> dict:
+        fn = getattr(self.ctrl, "calendar_badge_info", None)
+        if callable(fn):
+            try:
+                info = fn(self.now_fn() if now is None else now)
+                if isinstance(info, dict):
+                    return {
+                        "urgent": bool(info.get("urgent", False)),
+                        "tooltip": str(info.get("tooltip") or "2-Week Earnings & IPO Calendar"),
+                    }
+            except Exception:
+                pass
+        return {"urgent": False, "tooltip": "2-Week Earnings & IPO Calendar"}
+
+    def _earnings_summary(self, symbol: str, now=None) -> str:
+        fn = getattr(self.ctrl, "next_earnings_summary", None)
+        if callable(fn):
+            try:
+                return str(fn(symbol, self.now_fn() if now is None else now) or "")
+            except Exception:
+                pass
+        return ""
 
     @property
     def peeking(self) -> bool:
@@ -1431,7 +1550,8 @@ class WidgetView:
 
     def _render_signature(self, strip, hv, rows, warns, flashing, unacked_n: int, mini_open: bool,
                           tick_flashes: dict[str, str] | None = None,
-                          filter_meta: tuple[bool, int, int] | None = None) -> tuple:
+                          filter_meta: tuple[bool, int, int] | None = None,
+                          cal_urgent: bool = False) -> tuple:
         tfs = tick_flashes if tick_flashes is not None else {}
         return (
             strip.session_icon,
@@ -1463,12 +1583,14 @@ class WidgetView:
             unacked_n,
             mini_open,
             filter_meta,
+            bool(cal_urgent),
             self.transparent,
             self.moving,
         )
 
     def _sync_tooltips(self, strip, hv, unacked_n: int, mini_open: bool,
-                       filter_meta: tuple[bool, int, int] = (False, 0, 0)) -> None:
+                       filter_meta: tuple[bool, int, int] = (False, 0, 0),
+                       cal_tooltip: str = "2-Week Earnings & IPO Calendar") -> None:
         self.tooltips["status_sun_moon"] = strip.session_tooltip
         self.tooltips["status_heartbeat"] = strip.heartbeat_tooltip
         self.tooltips["status_clocks"] = f"{strip.session_tooltip} · {strip.heartbeat_tooltip}"
@@ -1479,6 +1601,7 @@ class WidgetView:
             self.tooltips["status_problem_overflow"] = strip.overflow_tooltip or f"{strip.overflow_count} more problem(s)"
         if hv.muted:
             self.tooltips["status_muted"] = "Alerts muted"
+        self.tooltips["status_calendar_btn"] = cal_tooltip or "2-Week Earnings & IPO Calendar"
         f_active, shown_n, total_n = filter_meta
         self.tooltips["status_main_filter"] = self._main_filter_tooltip(f_active, shown_n, total_n)
         self.tooltips["status_inbox_badge"] = (
@@ -1511,6 +1634,19 @@ class WidgetView:
             return
         if self.editing:
             self.panel.refresh()
+        elif self.in_calendar:
+            try:
+                if self.calendar_panel.winfo_exists():
+                    cur_sig = self._calendar_sync_sig()
+                    if force or cur_sig != self._calendar_panel_sig:
+                        self._calendar_panel_sig = cur_sig
+                        self.calendar_panel.refresh()
+                else:
+                    self.calendar_panel = None
+                    self._calendar_panel_sig = None
+            except tk.TclError:
+                self.calendar_panel = None
+                self._calendar_panel_sig = None
         else:
             if not force:
                 now = self.now_fn()
@@ -1519,13 +1655,14 @@ class WidgetView:
                 all_rows = self.ctrl.row_views(now)
                 rows = self._filtered_main_rows(all_rows)
                 filter_meta = (self._main_filter_active(), len(rows), len(all_rows))
+                cal_info = self._calendar_badge_info(now)
                 warns = self.ctrl.all_warnings()
                 flashing = self.flashing()
                 unacked_n = self._unacked_count()
                 mini_open = self.mini_open
                 sig = self._render_signature(
                     strip, hv, rows, warns, flashing, unacked_n, mini_open,
-                    self._active_tick_flashes(), filter_meta,
+                    self._active_tick_flashes(), filter_meta, cal_urgent=cal_info["urgent"],
                 )
                 clock_str = f"{hv.ist}  |  {hv.ny}"
                 if sig == self._last_render_sig:
@@ -1547,13 +1684,14 @@ class WidgetView:
                         if psym in self._row_range_data:
                             p, lo, hi, cname, rlbl = self._row_range_data[psym]
                             self._row_popover.update_if_visible(
-                                psym, p, lo, hi, company_name=cname, range_label=rlbl
+                                psym, p, lo, hi, company_name=cname, range_label=rlbl,
+                                earnings_text=self._earnings_summary(psym, now),
                             )
                         else:
                             self._hide_row_popover()
                     self._sync_filter_dialog()
                     if self._update_clock_in_place(clock_str) or self._pulse_job is not None:
-                        self._sync_tooltips(strip, hv, unacked_n, mini_open, filter_meta)
+                        self._sync_tooltips(strip, hv, unacked_n, mini_open, filter_meta, cal_info["tooltip"])
                         if not self.hidden:
                             self._refresh_mini()
                             self._refresh_inbox_prices()
@@ -1563,6 +1701,7 @@ class WidgetView:
         if not self.hidden:
             self._refresh_mini()
             self._refresh_inbox_prices()
+        self._refresh_calendar_popout()
 
     def _t(self, x, y, text, fill, font, anchor="nw", width=None, tags=()):
         c, lk = self.canvas, self.look
@@ -1581,6 +1720,12 @@ class WidgetView:
             c.tag_bind(tag, "<Enter>", lambda e, t=tag: self.show_tooltip(t, e))
             c.tag_bind(tag, "<Leave>", lambda _e, t=tag: self.hide_tooltip(t))
             self._bound_tooltip_tags.add(tag)
+
+        c.tag_bind("status_calendar_btn", "<Enter>", self._on_calendar_enter)
+        c.tag_bind("status_calendar_btn", "<Leave>", self._on_calendar_leave)
+        c.tag_bind("status_calendar_btn", "<ButtonPress-1>", self._on_calendar_press)
+        c.tag_bind("status_calendar_btn", "<ButtonRelease-1>", self._on_calendar_release)
+        self._bound_tooltip_tags.add("status_calendar_btn")
 
         c.tag_bind("status_main_filter", "<Enter>", self._on_filter_enter)
         c.tag_bind("status_main_filter", "<Leave>", self._on_filter_leave)
@@ -1812,7 +1957,7 @@ class WidgetView:
 
     def render(self) -> tuple:
         """Draw the corner status strip and stock rows, then fit the window. Returns (width, height)."""
-        if self.editing or (self.hidden and not self.peeking):
+        if self.editing or self.in_calendar or (self.hidden and not self.peeking):
             return (0, 0)
         now = self.now_fn()
         c, lk, f, fb = self.canvas, self.look, self.f, self.fb
@@ -1842,6 +1987,7 @@ class WidgetView:
         self._row_hitboxes.clear()
         self._row_range_data.clear()
         self._filter_items = None
+        self._calendar_items = None
         self._inbox_items = None
         self._gear_items = None
         pad, gap = lk["padding"], 10
@@ -1956,7 +2102,11 @@ class WidgetView:
             self._bind_tooltip(mtag, "Alerts muted")
             hx = c.bbox(m_item)[2] + 8
 
-        # 5. Filter button + Inbox badge + Mini Tracker switch + Settings gear: reserve room now, draw right-aligned
+        # 5. Calendar + Filter button + Inbox badge + Mini Tracker switch + Settings gear: reserve room now, draw right-aligned
+        cal_info = self._calendar_badge_info(now)
+        cal_urgent = bool(cal_info["urgent"])
+        cal_gap = 6
+        cal_w = max(24, self.fs.measure("📅") + 10)
         filter_gap = 6
         if filter_active:
             filter_w = max(44, 18 + self.fs.measure(f"{shown_n}/{total_n}") + 8)
@@ -1969,7 +2119,7 @@ class WidgetView:
         mini_open = self.mini_open
         gear_w, gear_gap = max(16, min(28, self.fs.measure("⚙") + 4)), 5
         mini_w = self.fs.measure("Mini") + 6 + TOGGLE_W
-        hx_end = hx + inbox_gap + filter_w + filter_gap + inbox_w + TOGGLE_GAP + mini_w + 4 + gear_gap + gear_w
+        hx_end = hx + inbox_gap + cal_w + cal_gap + filter_w + filter_gap + inbox_w + TOGGLE_GAP + mini_w + 4 + gear_gap + gear_w
 
         y = hdr_y2 + 4
         strip_div_y = y
@@ -2117,6 +2267,8 @@ class WidgetView:
         mini_x1 = gear_x2 - gear_w - gear_gap - mini_w - 4
         inbox_x2 = mini_x1 - 8
         filter_x2 = inbox_x2 - inbox_w - filter_gap
+        cal_x2 = filter_x2 - filter_w - cal_gap
+        self._draw_calendar_btn(cal_x2, header_mid, cal_w, cal_info, pill_hh=pill_hh)
         self._draw_main_filter_btn(filter_x2, header_mid, filter_w, filter_active, shown_n, total_n, pill_hh=pill_hh)
         self._draw_inbox_badge(inbox_x2, header_mid, inbox_w, unacked_n, pill_hh=pill_hh)
         self._draw_mini_toggle(mini_x1, header_mid, mini_open)
@@ -2125,7 +2277,8 @@ class WidgetView:
         bw = 0 if self.transparent else 1
         self.layer.fit(total_w + 2 * bw, total_h + 2 * bw)
         self._last_render_sig = self._render_signature(
-            strip, hv, rows, warns, flashing, unacked_n, mini_open, active_tfs, filter_meta
+            strip, hv, rows, warns, flashing, unacked_n, mini_open, active_tfs, filter_meta,
+            cal_urgent=cal_urgent,
         )
         self._clock_str = clock_str
         self._clock_slot_w = f.measure(clock_str)
@@ -2134,7 +2287,8 @@ class WidgetView:
             if psym in self._row_range_data:
                 p, lo, hi, cname, rlbl = self._row_range_data[psym]
                 self._row_popover.update_if_visible(
-                    psym, p, lo, hi, company_name=cname, range_label=rlbl
+                    psym, p, lo, hi, company_name=cname, range_label=rlbl,
+                    earnings_text=self._earnings_summary(psym, now),
                 )
             else:
                 self._hide_row_popover()
@@ -2267,6 +2421,7 @@ class WidgetView:
             work_area_fn=self._tooltip_work_area,
             company_name=cname,
             range_label=rlbl,
+            earnings_text=self._earnings_summary(sym),
         )
         return "break"
 
@@ -2303,7 +2458,7 @@ class WidgetView:
             self.root.attributes("-transparentcolor", TRANSPARENT_KEY if self.transparent else "")
         except tk.TclError:
             pass
-        if self.editing:
+        if self.editing or self.in_calendar:
             self.root.configure(bg=BG)
         elif self.moving:
             move_bg = BG if self.transparent else self.bg
@@ -2338,8 +2493,14 @@ class WidgetView:
                     self._filter_dlg.set_opacity(min(0.96, max(0.85, float(lk.get("opacity", 0.92)))))
             except tk.TclError:
                 pass
+        if self.calendar_popout_open:
+            if callable(getattr(self.calendar_popout, "set_opacity", None)):
+                try:
+                    self.calendar_popout.set_opacity(float(lk.get("opacity", 0.92)))
+                except tk.TclError:
+                    pass
         self._last_render_sig = None
-        if not self.editing and (not self.hidden or self.peeking):
+        if not self.editing and not self.in_calendar and (not self.hidden or self.peeking):
             self.render()
 
     def open_api_key_onboarding(self) -> None:
@@ -2382,6 +2543,82 @@ class WidgetView:
             alert = next((a for a in stock.alerts if a.id == alert_id), None) if stock else None
             if alert is not None:
                 self.panel.editor._open_alert(alert)
+
+    def _on_calendar_enter(self, e) -> None:
+        if self.moving:
+            return
+        self.show_tooltip("status_calendar_btn", e)
+        c = self.canvas
+        items = self._calendar_items
+        try:
+            c.config(cursor="hand2")
+            if items:
+                c.itemconfig(items["lbl"], fill="#FFFFFF")
+                if not self.transparent:
+                    c.itemconfig(items["bg"], fill="#78350F" if items["urgent"] else BTN)
+        except tk.TclError:
+            pass
+
+    def _on_calendar_leave(self, _e) -> None:
+        if self.moving:
+            return
+        self.hide_tooltip("status_calendar_btn")
+        c = self.canvas
+        items = self._calendar_items
+        try:
+            c.config(cursor="")
+            if items:
+                c.itemconfig(items["lbl"], fill=items["fg"])
+                if not self.transparent:
+                    c.itemconfig(items["bg"], fill=items["base_fill"])
+        except tk.TclError:
+            pass
+
+    def _on_calendar_press(self, _e):
+        if self.moving or self.hidden:
+            return None
+        self._hide_row_popover()
+        return "break"
+
+    def _on_calendar_release(self, e) -> None:
+        if self.moving or self.hidden:
+            return
+        bbox = self.canvas.bbox("status_calendar_btn")
+        if bbox and bbox[0] <= e.x <= bbox[2] and bbox[1] <= e.y <= bbox[3]:
+            self.hide_tooltip()
+            self.toggle_calendar()
+
+    def _draw_calendar_btn(self, x2: int, cy: int, w: int, cal_info: dict, *, pill_hh: int = 9) -> None:
+        c, tag = self.canvas, "status_calendar_btn"
+        cx1, cx2 = x2 - w, x2
+        cy1, cy2 = cy - pill_hh, cy + pill_hh
+        urgent = bool(cal_info.get("urgent", False))
+        base_fill = "" if self.transparent else ("#452A06" if urgent else BG2)
+        bg_poly = c.create_polygon(
+            rounded_rect_points(cx1, cy1, cx2, cy2, 4), smooth=True,
+            fill=base_fill, outline="", width=0,
+            tags=(tag, "calendar_btn_bg"),
+        )
+        fg = AMBER if urgent else MUTED
+        lbl = c.create_text(
+            (cx1 + cx2) // 2, cy, text="📅", fill=fg,
+            font=self.fs, anchor="center", tags=(tag, "calendar_btn_label"),
+        )
+        dot = None
+        if urgent:
+            dot = c.create_oval(
+                cx2 - 6, cy1 + 1, cx2 - 1, cy1 + 6,
+                fill=AMBER, outline="", tags=(tag, "calendar_btn_dot"),
+            )
+        self._calendar_items = {
+            "bg": bg_poly,
+            "lbl": lbl,
+            "dot": dot,
+            "fg": fg,
+            "base_fill": base_fill,
+            "urgent": urgent,
+        }
+        self._bind_tooltip(tag, str(cal_info.get("tooltip") or "2-Week Earnings & IPO Calendar"))
 
     def _on_filter_enter(self, e) -> None:
         if self.moving:
@@ -2687,9 +2924,169 @@ class WidgetView:
             return
         (self.exit_edit if self.editing else self.enter_edit)()
 
+    def _fit_calendar_panel(self) -> None:
+        if self.calendar_panel is None or not self._root_exists():
+            return
+        try:
+            if not self.calendar_panel.winfo_exists():
+                return
+            self.root.update_idletasks()
+            wl, wt, wr, wb = self._widget_work_area()
+            max_w = max(480, int((wr - wl) * 0.92))
+            max_h = max(320, int((wb - wt) * 0.88))
+            req_w = int(self.calendar_panel.winfo_reqwidth() or 720)
+            req_h = int(self.calendar_panel.winfo_reqheight() or 520)
+            w = min(max_w, max(620, req_w + 8))
+            h = min(max_h, max(420, req_h + 8))
+            self.layer.fit(w, h)
+        except tk.TclError:
+            pass
+
+    def toggle_calendar(self) -> None:
+        if self.in_calendar:
+            self.exit_calendar()
+        else:
+            self.enter_calendar()
+
+    def enter_calendar(self) -> None:
+        if self.moving:
+            self.exit_move_mode()
+        if self.editing and not self.exit_edit():
+            return
+        if self.hidden:
+            self.set_hidden(False)
+        if self.calendar_popout_open:
+            try:
+                self.calendar_popout.deiconify()
+                self.calendar_popout.lift()
+                self.calendar_popout.focus_force()
+            except tk.TclError:
+                pass
+            return
+        if self.in_calendar:
+            return
+        self.hide_tooltip()
+        self._hide_row_popover()
+        self._close_main_filter()
+        self.layer.set_interactive(True)
+        self.canvas.pack_forget()
+        self.root.configure(bg=BG)
+        try:
+            self.calendar_panel = CalendarPanel(
+                self.root,
+                self.ctrl,
+                on_back=self.exit_calendar,
+                on_popout=self.popout_calendar,
+                on_open_chart=self.open_chart,
+                on_edit_stock=self.open_stock_editor,
+                on_add_stock=self.open_add_stock_prefilled,
+                now_fn=self.now_fn,
+            )
+        except Exception:
+            self.calendar_panel = None
+            for w in list(self.root.winfo_children()):
+                if isinstance(w, CalendarPanel):
+                    w.destroy()
+            self.root.configure(bg=self.bg)
+            self.canvas.pack()
+            self.layer.set_interactive(False)
+            raise
+        self.calendar_panel.pack(fill="both", expand=True)
+        self._calendar_panel_sig = self._calendar_sync_sig()
+        self._fit_calendar_panel()
+        ref_fn = getattr(self.ctrl, "refresh_calendar", None)
+        if callable(ref_fn):
+            try:
+                ref_fn()
+            except Exception:
+                pass
+
+    def exit_calendar(self, *, hide_after: bool = False) -> None:
+        if not self.in_calendar:
+            return
+        panel = self.calendar_panel
+        self.calendar_panel = None
+        self._calendar_panel_sig = None
+        if panel is not None:
+            try:
+                if callable(getattr(panel, "cleanup", None)):
+                    panel.cleanup()
+                if panel.winfo_exists():
+                    panel.destroy()
+            except tk.TclError:
+                pass
+        self.root.configure(bg=self.bg)
+        self.canvas.pack()
+        if not hide_after:
+            self.layer.set_interactive(False)
+            self.render()
+
+    def _on_calendar_popout_closed(self) -> None:
+        self.calendar_popout = None
+        self._calendar_popout_wl_sig = None
+
+    def _refresh_calendar_popout(self, *, force: bool = False) -> None:
+        if not self.calendar_popout_open:
+            return
+        cur_sig = self._calendar_sync_sig()
+        if not force and cur_sig == self._calendar_popout_wl_sig:
+            return
+        self._calendar_popout_wl_sig = cur_sig
+        try:
+            self.calendar_popout.refresh()
+        except tk.TclError:
+            self.calendar_popout = None
+            self._calendar_popout_wl_sig = None
+
+    def popout_calendar(self) -> None:
+        if self.in_calendar:
+            self.exit_calendar()
+        if self.calendar_popout_open:
+            try:
+                self.calendar_popout.deiconify()
+                self.calendar_popout.lift()
+                self.calendar_popout.focus_force()
+            except tk.TclError:
+                pass
+            return
+        self.calendar_popout = CalendarPopoutWindow(
+            self.root,
+            self.ctrl,
+            on_open_chart=self.open_chart,
+            on_edit_stock=self.open_stock_editor,
+            on_add_stock=self.open_add_stock_prefilled,
+            now_fn=self.now_fn,
+            alpha=float(self.look.get("opacity", 0.92)),
+            on_closed=self._on_calendar_popout_closed,
+        )
+        self._calendar_popout_wl_sig = self._calendar_sync_sig()
+
+    def open_add_stock_prefilled(self, symbol: str) -> None:
+        sym = str(symbol or "").strip().upper()
+        if not self.editing:
+            self.enter_edit()
+        if not self.editing or self.panel is None:
+            return
+        if not self._confirm_discard_unsaved():
+            self._touch()
+            return
+        if self.panel._add_dlg is not None:
+            try:
+                if self.panel._add_dlg.winfo_exists():
+                    self.panel._add_dlg.destroy()
+            except tk.TclError:
+                pass
+            self.panel._add_dlg = None
+        dlg = AddStockDialog(self.root, self.ctrl, self.panel._added, initial_query=sym)
+        if dlg.winfo_exists():
+            self.panel._add_dlg = dlg
+        self._touch()
+
     def enter_edit(self):
         if self.moving:
             self.exit_move_mode()
+        if self.in_calendar:
+            self.exit_calendar()
         if self.editing:
             return
         if self.hidden:
@@ -2773,6 +3170,8 @@ class WidgetView:
         """Temporarily show the compact HUD with an interactive drag frame and Reset/Done bar."""
         if self.moving:
             return True
+        if self.in_calendar:
+            self.exit_calendar()
         if self.editing and not self._confirm_discard_unsaved():
             self._touch()
             return False
@@ -3056,6 +3455,9 @@ class WidgetView:
                 self._position_move_bar(sx, sy)
             self.exit_move_mode()
             return
+        if self.in_calendar and top is self.root:
+            self.exit_calendar()
+            return
         if self.editing and top is self.root:
             if self.panel is not None and getattr(self.panel, "_reordering", False):
                 self.panel.cancel_reorder_drag()
@@ -3147,6 +3549,8 @@ class WidgetView:
                 except tk.TclError:
                     pass
                 self._onboarding_dlg = None
+            if self.in_calendar:
+                self.exit_calendar(hide_after=True)
             if self.editing:
                 # Intentional: Alt+Shift+H Privacy Hide uses force=True so the boss-key hides
                 # instantly without blocking on an unsaved-changes modal.
@@ -3155,6 +3559,8 @@ class WidgetView:
                 self.exit_move_mode(hide_after=True)
             if self.mini_open:
                 self.mini.set_privacy_hidden(True)
+            if self.calendar_popout_open and callable(getattr(self.calendar_popout, "set_privacy_hidden", None)):
+                self.calendar_popout.set_privacy_hidden(True)
             setter = getattr(self.layer, "set_hidden", None)
             if callable(setter):
                 setter(True)
@@ -3166,6 +3572,8 @@ class WidgetView:
                 setter(False)
             if self.mini_open:
                 self.mini.set_privacy_hidden(False)
+            if self.calendar_popout_open and callable(getattr(self.calendar_popout, "set_privacy_hidden", None)):
+                self.calendar_popout.set_privacy_hidden(False)
             if self._pending_onboarding:
                 self._pending_onboarding = False
                 if not getattr(self.ctrl, "is_demo", False):
@@ -3314,6 +3722,7 @@ class WidgetView:
                 "day_low": day_lo,
                 "day_high": day_hi,
                 "range_label": range_lbl,
+                "earnings_text": self._earnings_summary(s.symbol, now),
                 "session_active": active_sess,
                 "tick_flash_enabled": tf_on,
             })

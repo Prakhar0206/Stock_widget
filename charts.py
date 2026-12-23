@@ -122,3 +122,33 @@ def open_chart_url(url: str, opener=None) -> bool:
     except Exception as exc:
         log.warning("could not open chart URL: %s", type(exc).__name__)
         return False
+
+
+def open_external_url(url: str) -> Optional[str]:
+    """Open an external https:// URL safely in the user's browser.
+
+    Returns None on success or a human-readable error string on failure.
+    Strictly rejects non-https schemes, missing netloc, whitespace, and control characters.
+    """
+    if not isinstance(url, str):
+        return "Invalid URL."
+    clean_url = url.strip()
+    if not clean_url:
+        return "URL is empty."
+    if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in clean_url):
+        return "URL contains invalid whitespace or control characters."
+    try:
+        parsed = urllib.parse.urlparse(clean_url)
+        _ = parsed.port
+    except ValueError:
+        return "URL is malformed."
+    if parsed.scheme.lower() != "https" or not parsed.netloc:
+        return "Only https:// links can be opened."
+    try:
+        ok = webbrowser.open(clean_url, new=2)
+    except Exception as exc:
+        log.warning("could not open external URL: %s", type(exc).__name__)
+        return f"Could not open link ({type(exc).__name__})."
+    if not ok:
+        return "Browser declined to open link."
+    return None

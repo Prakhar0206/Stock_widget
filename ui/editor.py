@@ -1608,7 +1608,7 @@ def _truncate_text(text: str, max_chars: int = 26) -> str:
 class AddStockDialog(tk.Toplevel):
     """+ Add stock: ticker or company name search (instant local + live Yahoo), category, and optional trade figures."""
 
-    def __init__(self, master, ctrl, on_added: Callable[[str], None]):
+    def __init__(self, master, ctrl, on_added: Callable[[str], None], initial_query: str = ""):
         super().__init__(master, bg=BG)
         self.ctrl, self.on_added = ctrl, on_added
         self._checked: Optional[str] = None
@@ -1681,6 +1681,26 @@ class AddStockDialog(tk.Toplevel):
         if not self._closed:
             place_near_widget(self, master)
         e.focus_set()
+        q_init = str(initial_query or "").strip().upper()
+        if q_init and not self._closed:
+            self._suppress_search = True
+            try:
+                self.v_sym.set(q_init)
+                for item in self._local_search(q_init, limit=4):
+                    if item.symbol.upper() == q_init:
+                        clean_name = (item.name or "").strip()
+                        if clean_name and clean_name.upper() != q_init:
+                            self.v_nick.set(clean_name)
+                            self._auto_nick = clean_name
+                            self._auto_nick_sym = q_init
+                        break
+            finally:
+                self._suppress_search = False
+            self.after(50, self._check_if_alive)
+
+    def _check_if_alive(self) -> None:
+        if not self._closed and self.winfo_exists():
+            self._check()
 
     def _cancel_search_timer(self) -> None:
         if self._search_after_id is not None:

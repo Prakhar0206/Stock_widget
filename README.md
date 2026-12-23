@@ -2,7 +2,7 @@
 
 [![Platform](https://img.shields.io/badge/Platform-Windows%2010%20%7C%2011-0078D6?logo=windows&logoColor=white)](https://microsoft.com/windows)
 [![Python](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)](https://python.org)
-[![Tests](https://img.shields.io/badge/Tests-502%20Passed-brightgreen?logo=pytest&logoColor=white)](https://pytest.org)
+[![Tests](https://img.shields.io/badge/Tests-533%20Passed-brightgreen?logo=pytest&logoColor=white)](https://pytest.org)
 [![License](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Zero Cloud](https://img.shields.io/badge/Privacy-100%25%20Local%20%26%20Redacted-success)](README.md#privacy--security)
 
@@ -59,6 +59,13 @@ An ultra-responsive, privacy-focused desktop Heads-Up Display (HUD) and alert en
 * **Single Summary Notification**: Offline catch-up lights up the `🔔 N` badge and fires one single summary pop-up/toast/chime (`offline_summary`). Dismissing that summary pop-up (`Alt + A` / **Acknowledge**) never clears individual unread offline cards in the inbox, and failed wake fetches automatically retry once live quotes reconnect.
 * **Offline Peak vs Live Price & 1-Click Re-Arm**: Deduplicates repeated hits during an offline gap to one card per rule showing first trigger time/price, extreme **Peak** (when moved past trigger), and live **Now** price comparison. Any `Once only` alert hit while offline transitions to `DONE` and offers a 1-click **`↻ Re-arm`** button alongside **`Chart ↗`** right on the inbox card.
 * **Clean Single-Bar UI & Quick Controls**: Top bar with unacknowledged counter, **`✓ Acknowledge All`**, and **`Close`** (auto-hides scrollbar when short), plus **`↻` Restart** and **`Alerts (N)`** buttons in Edit Mode, Main Widget **`🔔 N`** header badge, Mini Tracker **`🔔 N`** header button, and stock row right-click popover (`Alerts Inbox`).
+
+### 📅 Unified 2-Week Earnings & US/India IPO Calendar
+* Click the **`📅`** button in the Main HUD header (left of Filter) to swap the desktop widget in-place into a compact **2-week Mon–Fri calendar grid** (turns amber with a subtle dot when a watchlist stock reports today/tomorrow or an India IPO closes today).
+* Combines Finnhub earnings & US IPO filings with free India Mainboard & SME IPO feeds on an isolated background session (respects TTLs and cooldowns, zero network calls in Demo/mock mode).
+* Filter by **`All | Earnings | IPOs`**, **`★ Watchlist | Major | All Mkt`**, **`All | US | IN`**, **`Mainboard | SME`**, or switch to the **`All 2w List`** view; step date ranges with **`◀` / `▶`**, jump to **`Today`**, refresh with **`↻`**, pop out into a floating window with **`⤢`**, or return to live stocks with **`← Stocks`** / **`Esc`**.
+* **Click-to-Expand Details**: Click any day cell to inspect its events in the drawer below, and click any individual Earnings or US/India IPO card to expand full details (EPS/revenue estimates & actuals, price band, lot size & min investment, dates, subscription, listing gain, and status) with 1-click **`Open Chart ↗`**, **`+ Add to Watchlist`** (pre-filled!), **`Edit Stock`**, and **`Open IPO Page ↗`**.
+* **Right-Click Next Earnings**: Right-clicking a stock in either the Main Widget or Mini Tracker displays its upcoming **`Next Earnings`** line inside `StockRowPopover` when available.
 
 ### 🪟 Floating Mini Tracker HUD (Always-on-Top)
 * **Translucent Compact Panel**: DPI-safe, auto-sized floating companion matching the main widget palette (`#202020`/`#2D2D2D` dark cards with `#444444` outlines and live-synced opacity from Appearance settings), freely draggable anywhere with saved monitor-clamped coordinates and global **`Alt + Shift + T`** toggle.
@@ -234,6 +241,7 @@ stock_alert_widget/
 ├── store.py                 # Crash-safe atomic JSON writes, throttled persistence, alert archiving, PII redaction
 ├── providers/
 │   ├── base.py              # QuoteProvider abstract interface & provider error hierarchy
+│   ├── calendar_feeds.py    # Isolated Finnhub earnings/US IPO & India Mainboard/SME IPO feeds
 │   ├── finnhub.py           # Multi-key round-robin rotation, live key validator, Yahoo PH/AH & company names
 │   ├── finnhub_ws.py        # Finnhub Regular Hours ~1s WebSocket stream with SIP filtering & 1s coalescing
 │   └── mock.py              # Demo/mock provider with scripted price trajectories
@@ -241,7 +249,8 @@ stock_alert_widget/
 │   ├── startup_shortcut.py  # Windows Startup + Ctrl+Alt+S launch shortcut manager & CLI
 │   └── make_sample_day.py   # Sample fixture generator for replay/soak verification
 └── ui/
-    ├── widget.py            # Ticker-only Canvas HUD, Main Filter button, RH tick flash, double-click/right-click popover, 60 FPS reorder
+    ├── widget.py            # Ticker-only Canvas HUD, Calendar/Filter buttons, RH tick flash, double-click/right-click popover, 60 FPS reorder
+    ├── calendar_panel.py    # Unified 2-Week Earnings & US/India IPO Calendar panel & floating pop-out window
     ├── settings.py          # Unified 4-tab Settings dialog & First-Run API Key onboarding modal
     ├── help.py              # Plain-English 3-tab Help & Quick Guide modal (Basics, Clicks & Shortcuts, Sessions & Alerts)
     ├── mini_tracker.py      # Compact DPI-safe Mini Tracker HUD, shared StockFilterDialog & right-click popover
@@ -271,7 +280,7 @@ All runtime and persistent user data is kept isolated in `%APPDATA%\StockAlertWi
 
 ## Testing & Quality Assurance
 
-The codebase includes an automated test suite (**502 tests**) covering all business logic, 13 alert operators, proximity warnings, shifted notifications, WebSocket streaming & multi-key pool management, Finnhub timeout classification & automatic Yahoo live backup, 4-tab settings/appearance/API-key persistence, 3-tab help guide, privacy hiding, compact HUD & Main Widget display filtering, Mini Tracker layout, popovers, chart links, drag-to-reorder, and Tkinter UI flows under fake Win32 layers.
+The codebase includes an automated test suite (**533 tests**) covering all business logic, 13 alert operators, proximity warnings, shifted notifications, WebSocket streaming & multi-key pool management, Finnhub timeout classification & automatic Yahoo live backup, Unified 2-Week Earnings & US/India IPO Calendar (feeds, cache, UI panel, pop-out, HUD & popover integration), 4-tab settings/appearance/API-key persistence, 3-tab help guide, privacy hiding, compact HUD & Main Widget display filtering, Mini Tracker layout, popovers, chart links, drag-to-reorder, and Tkinter UI flows under fake Win32 layers.
 
 To run the full suite (install dev dependencies from `requirements-dev.txt` first):
 ```powershell

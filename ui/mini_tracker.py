@@ -240,6 +240,7 @@ class MiniTrackerWindow(tk.Toplevel):
         self._tick_flash: dict[str, tuple[str, float]] = {}
         self._tick_flash_job: str | None = None
         self._row_range_data: dict[str, tuple] = {}
+        self._row_earnings_data: dict[str, str] = {}
         self._row_popover = StockRowPopover(self)
         self._drag = None
         self._dragging = False
@@ -607,6 +608,11 @@ class MiniTrackerWindow(tk.Toplevel):
             for r in self._visible
             if r.get("symbol")
         }
+        self._row_earnings_data = {
+            r["symbol"]: str(r.get("earnings_text") or "")
+            for r in self._visible
+            if r.get("symbol")
+        }
         _, sym_chars, pct_chars, badge_reserve = self._layout_metrics(self._visible, overflow=False)
         self._sym_chars = sym_chars
         self._pct_chars = pct_chars
@@ -726,7 +732,8 @@ class MiniTrackerWindow(tk.Toplevel):
             if psym in self._row_range_data:
                 p, lo, hi, cname, rlbl = self._row_range_data[psym]
                 self._row_popover.update_if_visible(
-                    psym, p, lo, hi, company_name=cname, range_label=rlbl
+                    psym, p, lo, hi, company_name=cname, range_label=rlbl,
+                    earnings_text=self._row_earnings_data.get(psym, ""),
                 )
             else:
                 self._hide_row_popover()
@@ -761,6 +768,7 @@ class MiniTrackerWindow(tk.Toplevel):
             work_area_fn=lambda px, py: _work_area_for_rect(px, py, 1, 1),
             company_name=cname,
             range_label=rlbl,
+            earnings_text=self._row_earnings_data.get(symbol, ""),
         )
         return "break"
 
