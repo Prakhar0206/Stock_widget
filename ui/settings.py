@@ -166,6 +166,7 @@ class SettingsDialog(tk.Toplevel):
 
         self._sync_session_controls()
         self._sync_proximity_controls()
+        self._sync_earnings_controls()
         self._sync_quiet_controls()
         self._sync_chart_controls()
         self.refresh_keys_list()
@@ -407,9 +408,9 @@ class SettingsDialog(tk.Toplevel):
 
         # Card 1: Quiet Hours & Delivery Defaults
         sec_q = tk.Frame(tab, bg=BG2, highlightthickness=1, highlightbackground="#383838")
-        sec_q.pack(fill="x", pady=(0, 8))
+        sec_q.pack(fill="x", pady=(0, 5))
         hdr_q = tk.Frame(sec_q, bg=BG2)
-        hdr_q.pack(fill="x", padx=12, pady=(8, 4))
+        hdr_q.pack(fill="x", padx=12, pady=(5, 2))
         label(hdr_q, "Delivery & Quiet Hours (IST)", fg=FG, bold=True, bg=BG2).pack(side="left")
         self.btn_test_alert = button(hdr_q, "Test Alert", self._on_test_alert, bg=BTN)
         self.btn_test_alert.pack(side="right")
@@ -426,10 +427,10 @@ class SettingsDialog(tk.Toplevel):
             command=self._on_toggle_quiet_hours,
             **cb_kw,
         )
-        self.cb_quiet.pack(fill="x", padx=10, pady=(0, 2))
+        self.cb_quiet.pack(fill="x", padx=10, pady=(0, 1))
 
         qh_row = tk.Frame(sec_q, bg=BG2)
-        qh_row.pack(fill="x", padx=(26, 12), pady=(0, 6))
+        qh_row.pack(fill="x", padx=(26, 12), pady=(0, 3))
         label(qh_row, "From", fg=MUTED, bg=BG2).pack(side="left", padx=(0, 6))
         self.ent_quiet_start = entry(qh_row, self.v_quiet_start, 6)
         self.ent_quiet_start.pack(side="left")
@@ -442,7 +443,7 @@ class SettingsDialog(tk.Toplevel):
         self.btn_save_quiet.pack(side="left", padx=(8, 0))
 
         master_row = tk.Frame(sec_q, bg=BG2)
-        master_row.pack(fill="x", padx=10, pady=(0, 4))
+        master_row.pack(fill="x", padx=10, pady=(0, 2))
         self.v_master_sound = tk.BooleanVar(value=bool(getattr(cfg, "sound", True)))
         self.v_master_toast = tk.BooleanVar(value=bool(getattr(cfg, "toast", True)))
         self.cb_master_sound = tk.Checkbutton(
@@ -457,7 +458,7 @@ class SettingsDialog(tk.Toplevel):
         self.cb_master_toast.pack(side="left")
 
         opts_row = tk.Frame(sec_q, bg=BG2)
-        opts_row.pack(fill="x", padx=12, pady=(2, 8))
+        opts_row.pack(fill="x", padx=12, pady=(1, 5))
         cur_prio = str(getattr(cfg, "default_priority", "MEDIUM")).upper()
         prio_opts = ("LOW", "MEDIUM", "HIGH", "CUSTOM") if cur_prio == "CUSTOM" else ("LOW", "MEDIUM", "HIGH")
         if cur_prio not in prio_opts:
@@ -490,9 +491,9 @@ class SettingsDialog(tk.Toplevel):
 
         # Card 2: Market Session Alerts
         sec2 = tk.Frame(tab, bg=BG2, highlightthickness=1, highlightbackground="#383838")
-        sec2.pack(fill="x", pady=(0, 8))
+        sec2.pack(fill="x", pady=(0, 5))
         label(sec2, "Market Session Alerts", fg=FG, bold=True, bg=BG2).pack(
-            anchor="w", padx=12, pady=(8, 2)
+            anchor="w", padx=12, pady=(5, 1)
         )
 
         prefs = self.ctrl.get_session_alert_settings()
@@ -508,20 +509,20 @@ class SettingsDialog(tk.Toplevel):
             command=self._on_session_pref_changed,
             **cb_kw,
         )
-        self.cb_sess_enabled.pack(fill="x", padx=10, pady=(0, 2))
+        self.cb_sess_enabled.pack(fill="x", padx=10, pady=(0, 1))
 
         sub = tk.Frame(sec2, bg=BG2)
-        sub.pack(fill="x", padx=(24, 12), pady=(0, 6))
+        sub.pack(fill="x", padx=(24, 12), pady=(0, 4))
         self.rb_rh = tk.Radiobutton(
             sub, text="Regular Hours only (RH Open & Close)", variable=self.v_scope,
             value="rh", command=self._on_session_pref_changed, **rb_kw,
         )
-        self.rb_rh.pack(fill="x", pady=1)
+        self.rb_rh.pack(fill="x", pady=0)
         self.rb_all = tk.Radiobutton(
             sub, text="All sessions (PH, RH, AH & Market Closed)", variable=self.v_scope,
             value="all", command=self._on_session_pref_changed, **rb_kw,
         )
-        self.rb_all.pack(fill="x", pady=(1, 2))
+        self.rb_all.pack(fill="x", pady=(0, 1))
 
         sess_deliv = tk.Frame(sub, bg=BG2)
         sess_deliv.pack(fill="x")
@@ -538,9 +539,9 @@ class SettingsDialog(tk.Toplevel):
 
         # Card 3: Approaching Alert Notifications
         sec2b = tk.Frame(tab, bg=BG2, highlightthickness=1, highlightbackground="#383838")
-        sec2b.pack(fill="x", pady=(0, 2))
+        sec2b.pack(fill="x", pady=(0, 5))
         label(sec2b, "Approaching Alert Notifications", fg=FG, bold=True, bg=BG2).pack(
-            anchor="w", padx=12, pady=(8, 2)
+            anchor="w", padx=12, pady=(5, 1)
         )
 
         get_prox_fn = getattr(self.ctrl, "get_proximity_alert_settings", None)
@@ -565,13 +566,13 @@ class SettingsDialog(tk.Toplevel):
             command=self._on_proximity_pref_changed,
             **cb_kw,
         )
-        self.cb_prox_enabled.pack(fill="x", padx=10, pady=(0, 2))
+        self.cb_prox_enabled.pack(fill="x", padx=10, pady=(0, 1))
 
         prox_sub = tk.Frame(sec2b, bg=BG2)
-        prox_sub.pack(fill="x", padx=(24, 12), pady=(0, 8))
+        prox_sub.pack(fill="x", padx=(24, 12), pady=(0, 4))
 
         thresh_row = tk.Frame(prox_sub, bg=BG2)
-        thresh_row.pack(fill="x", pady=(0, 2))
+        thresh_row.pack(fill="x", pady=(0, 1))
         label(thresh_row, "Threshold:", fg=MUTED, bg=BG2).pack(side="left", padx=(0, 8))
         self.rb_prox_1 = tk.Radiobutton(
             thresh_row, text="1%", variable=self.v_prox_thresh, value=1,
@@ -601,6 +602,42 @@ class SettingsDialog(tk.Toplevel):
         )
         self.cb_prox_chime.pack(side="left", padx=(0, 12))
         self.cb_prox_notif.pack(side="left")
+
+        # Card 4: Watchlist Earnings Reminders
+        sec2c = tk.Frame(tab, bg=BG2, highlightthickness=1, highlightbackground="#383838")
+        sec2c.pack(fill="x", pady=(0, 2))
+        label(sec2c, "Watchlist Earnings Reminders", fg=FG, bold=True, bg=BG2).pack(
+            anchor="w", padx=12, pady=(5, 1)
+        )
+        get_earn_fn = getattr(self.ctrl, "get_earnings_reminder_settings", None)
+        earn_prefs = get_earn_fn() if callable(get_earn_fn) else {
+            "enabled": True, "chime": True, "notification": True,
+        }
+        self.v_earn_enabled = tk.BooleanVar(value=bool(earn_prefs.get("enabled", True)))
+        self.v_earn_chime = tk.BooleanVar(value=bool(earn_prefs.get("chime", True)))
+        self.v_earn_notif = tk.BooleanVar(value=bool(earn_prefs.get("notification", True)))
+
+        self.cb_earn_enabled = tk.Checkbutton(
+            sec2c,
+            text="Notify before watchlist earnings (1 day before & day of)",
+            variable=self.v_earn_enabled,
+            command=self._on_earnings_pref_changed,
+            **cb_kw,
+        )
+        self.cb_earn_enabled.pack(fill="x", padx=10, pady=(0, 1))
+
+        earn_sub = tk.Frame(sec2c, bg=BG2)
+        earn_sub.pack(fill="x", padx=(24, 12), pady=(0, 4))
+        self.cb_earn_chime = tk.Checkbutton(
+            earn_sub, text="Play chime", variable=self.v_earn_chime,
+            command=self._on_earnings_pref_changed, **cb_kw,
+        )
+        self.cb_earn_notif = tk.Checkbutton(
+            earn_sub, text="Show Windows notification", variable=self.v_earn_notif,
+            command=self._on_earnings_pref_changed, **cb_kw,
+        )
+        self.cb_earn_chime.pack(side="left", padx=(0, 12))
+        self.cb_earn_notif.pack(side="left")
 
     # ---- Tab 3: Live Feed & Keys -------------------------------------------------------------
     def _build_feed_keys_tab(self, cb_kw: dict) -> None:
@@ -796,6 +833,11 @@ class SettingsDialog(tk.Toplevel):
         for w in (self.rb_prox_1, self.rb_prox_2, self.rb_prox_3, self.cb_prox_chime, self.cb_prox_notif):
             w.config(state=st)
 
+    def _sync_earnings_controls(self) -> None:
+        st = "normal" if self.v_earn_enabled.get() else "disabled"
+        for w in (self.cb_earn_chime, self.cb_earn_notif):
+            w.config(state=st)
+
     def _sync_quiet_controls(self) -> None:
         st = "normal" if self.v_quiet_enabled.get() else "disabled"
         for w in (self.ent_quiet_start, self.ent_quiet_end, self.btn_save_quiet):
@@ -925,6 +967,28 @@ class SettingsDialog(tk.Toplevel):
                     self.v_prox_notif.set(bool(pp.get("notification", True)))
                 self._sync_proximity_controls()
                 self.lbl_status.config(text=str(exc) or "Could not save proximity settings.", fg=RED)
+                return
+        self._show_state_saved_status()
+
+    def _on_earnings_pref_changed(self) -> None:
+        self._sync_earnings_controls()
+        fn = getattr(self.ctrl, "set_earnings_reminder_settings", None)
+        if callable(fn):
+            try:
+                fn(
+                    enabled=bool(self.v_earn_enabled.get()),
+                    chime=bool(self.v_earn_chime.get()),
+                    notification=bool(self.v_earn_notif.get()),
+                )
+            except Exception as exc:
+                get_fn = getattr(self.ctrl, "get_earnings_reminder_settings", None)
+                if callable(get_fn):
+                    ep = get_fn()
+                    self.v_earn_enabled.set(bool(ep.get("enabled", True)))
+                    self.v_earn_chime.set(bool(ep.get("chime", True)))
+                    self.v_earn_notif.set(bool(ep.get("notification", True)))
+                self._sync_earnings_controls()
+                self.lbl_status.config(text=str(exc) or "Could not save earnings reminder settings.", fg=RED)
                 return
         self._show_state_saved_status()
 

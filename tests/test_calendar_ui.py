@@ -629,6 +629,49 @@ def test_india_ipo_badges_distinguish_today_future_and_past_dates(tk_root):
     panel.cleanup()
 
 
+def test_settings_dialog_earnings_reminders_controls_and_persistence(tk_root, tmp_path):
+    from app_core import AppController
+    from config import Config
+    from providers.mock import MockProvider
+    from store import Store
+    from ui.settings import SettingsDialog
+
+    class _DummyNotifier:
+        muted = False
+
+        def add_ack_listener(self, _fn):
+            pass
+
+    store = Store(tmp_path)
+    ctrl = AppController(Config(), store, MockProvider({}), _DummyNotifier(), now_fn=lambda: T0)
+    dlg = SettingsDialog(tk_root, ctrl, initial_tab="alerts")
+    tk_root.update_idletasks()
+
+    assert dlg.v_earn_enabled.get() is True
+    assert dlg.v_earn_chime.get() is True
+    assert dlg.v_earn_notif.get() is True
+    assert str(dlg.cb_earn_chime.cget("state")) == "normal"
+
+    # Toggle off -> disables sub-checkboxes and persists
+    dlg.v_earn_enabled.set(False)
+    dlg._on_earnings_pref_changed()
+    tk_root.update_idletasks()
+    assert str(dlg.cb_earn_chime.cget("state")) == "disabled"
+    assert str(dlg.cb_earn_notif.cget("state")) == "disabled"
+    assert ctrl.get_earnings_reminder_settings()["enabled"] is False
+    dlg.destroy()
+
+    # Reopen SettingsDialog -> reflects persisted state
+    ctrl2 = AppController(Config(), store, MockProvider({}), _DummyNotifier(), now_fn=lambda: T0)
+    dlg2 = SettingsDialog(tk_root, ctrl2, initial_tab="alerts")
+    tk_root.update_idletasks()
+    assert dlg2.v_earn_enabled.get() is False
+    assert str(dlg2.cb_earn_chime.cget("state")) == "disabled"
+    dlg2.destroy()
+    ctrl2.mark_shutdown()
+    ctrl.mark_shutdown()
+
+
 def test_today_tile_shows_active_open_ipos_alongside_last_day_and_preserves_scroll(tk_root):
     snap = CalendarSnapshot(
         earnings=[

@@ -910,3 +910,143 @@ def test_india_ipo_bidding_days_and_day_progress_skip_weekends():
     assert any(e.ipo.id == "in:midweek" and e.day_role == "in_active" for e in evs["2026-12-23"])
     assert any(e.ipo.id == "in:ext" and e.day_role == "in_active" for e in evs["2026-12-29"])
     assert any(e.ipo.id == "in:ext" and e.day_role == "in_active" for e in evs["2026-12-30"])
+
+
+def test_notifier_earnings_reminder_respects_mute_quiet_and_flags():
+    from datetime import time as dtime
+    from notifier import Notifier
+
+    class _RecBackends:
+        def __init__(self):
+            self.toasts = []
+            self.beeps = []
+
+        def toast(self, text, stay=False, silent=False):
+            self.toasts.append((text, stay, silent))
+
+        def beep(self, kind):
+            self.beeps.append(kind)
+
+    class _Timers:
+        def schedule(self, ms, fn):
+            return 1
+
+        def cancel(self, handle):
+            pass
+
+    rec = _RecBackends()
+    cfg = Config(sound=True, toast=True, quiet_hours_ist=(dtime(23, 0), dtime(7, 0)))
+    # 15:00 UTC == 20:30 IST (outside quiet hours)
+    day_now = datetime(2026, 12, 23, 15, 0, tzinfo=timezone.utc)
+    # 19:00 UTC == 00:30 IST (inside quiet hours)
+    quiet_now = datetime(2026, 12, 23, 19, 0, tzinfo=timezone.utc)
+
+    n = Notifier(cfg, rec, _Timers(), lambda: day_now)
+    assert n.notify_earnings_reminder("📅 Earnings Tomorrow: NVDA", "AMC · Est $0.89", chime=True, toast=True, now=day_now) is True
+    assert len(rec.toasts) == 1 and "NVDA" in rec.toasts[0][0]
+    assert rec.beeps == ["chime"]
+    assert n._latest is None  # never touches alert popup state
+
+    # Quiet hours suppresses both
+    rec.toasts.clear()
+    rec.beeps.clear()
+    assert n.notify_earnings_reminder("Title", "Body", chime=True, toast=True, now=quiet_now) is False
+    assert rec.toasts == [] and rec.beeps == []
+
+    # Mute suppresses both
+    n.muted = True
+    assert n.notify_earnings_reminder("Title", "Body", chime=True, toast=True, now=day_now) is False
+    assert rec.toasts == [] and rec.beeps == []
+
+    # Master toast=False / sound=False respected
+    from dataclasses import replace
+    n.muted = False
+    n.cfg = replace(cfg, toast=False)
+    assert n.notify_earnings_reminder("Title", "Body", chime=True, toast=True, now=day_now) is True
+    assert rec.toasts == [] and rec.beeps == ["chime"]
+    rec.beeps.clear()
+    n.cfg = replace(cfg, toast=False, sound=False)
+    assert n.notify_earnings_reminder("Title", "Body", chime=True, toast=True, now=day_now) is False
+    assert rec.toasts == [] and rec.beeps == []
+
+
+def test_controller_earnings_reminders_dedup_tomorrow_today_quiet_and_prune(tmp_path: Path):
+    from datetime import time as dtime
+    from notifier import Notifier
+
+    class _RecBackends:
+        def __init__(self):
+            self.toasts = []
+            self.beeps = []
+
+        def toast(self, text, stay=False, silent=False):
+            self.toasts.append(text)
+
+        def beep(self, kind):
+            self.beeps.append(kind)
+
+    class _Timers:
+        def schedule(self, ms, fn):
+            return 1
+
+        def cancel(self, handle):
+            pass
+
+    rec = _RecBackends()
+    cfg = Config(sound=True, toast=True, quiet_hours_ist=(dtime(23, 0), dtime(7, 0)))
+    store = Store(tmp_path)
+    wl = Watchlist(1, [StockConfig("NVDA", "HOLD"), StockConfig("TTWO", "WATCH")])
+    store.save_watchlist(wl, cfg)
+
+    now_box = [datetime(2026, 12, 23, 19, 0, tzinfo=timezone.utc)]  # 00:30 IST (quiet), Wed Dec 23 ET
+    notifier = Notifier(cfg, rec, _Timers(), lambda: now_box[0])
+    ctrl = AppController(cfg, store, MockProvider({}), notifier, now_fn=lambda: now_box[0])
+    ctrl.engine.state["earnings_reminders_sent"] = {"OLD|2026-12-01|today": "2026-12-01"}
+    ctrl.calendar_service._snapshot = CalendarSnapshot(
+        earnings=[
+            EarningsItem("NVDA", "NVIDIA", "2026-12-24", "amc", eps_estimate=0.89),   # tomorrow
+            EarningsItem("TTWO", "Take-Two", "2026-12-26", "bmo", eps_estimate=0.58), # 3 days away -> skip
+            EarningsItem("OTHER", "Other Co", "2026-12-23", "bmo", eps_estimate=1.0), # non-watchlist -> skip
+        ]
+    )
+
+    # Quiet hours: suppressed and NOT marked sent
+    assert ctrl._check_earnings_reminders(now_box[0]) == 0
+    assert rec.toasts == []
+    assert "NVDA|2026-12-24|tomorrow" not in (ctrl.engine.state.get("earnings_reminders_sent") or {})
+    # Old entry >7 days pruned
+    assert "OLD|2026-12-01|today" not in (ctrl.engine.state.get("earnings_reminders_sent") or {})
+
+    # Outside quiet hours (20:30 IST Wed Dec 23): fires tomorrow reminder for NVDA once
+    now_box[0] = datetime(2026, 12, 23, 15, 0, tzinfo=timezone.utc)
+    assert ctrl._check_earnings_reminders(now_box[0]) == 1
+    assert len(rec.toasts) == 1 and "Earnings Tomorrow: NVDA" in rec.toasts[0]
+    assert "Est $0.89" in rec.toasts[0]
+
+    # Duplicate check same day -> 0
+    assert ctrl._check_earnings_reminders(now_box[0]) == 0
+
+    # Reload from state.json -> still deduped across restart!
+    ctrl2 = AppController(cfg, store, MockProvider({}), notifier, now_fn=lambda: now_box[0])
+    ctrl2.calendar_service._snapshot = ctrl.calendar_service._snapshot
+    assert ctrl2._check_earnings_reminders(now_box[0]) == 0
+
+    # Advance to Thu Dec 24 -> fires separate "Earnings Today: NVDA" reminder
+    now_box[0] = datetime(2026, 12, 24, 15, 0, tzinfo=timezone.utc)
+    assert ctrl2._check_earnings_reminders(now_box[0]) == 1
+    assert len(rec.toasts) == 2 and "Earnings Today: NVDA" in rec.toasts[1]
+
+    # Disabled toggle skips reminders and persists
+    ctrl2.set_earnings_reminder_settings(enabled=False, chime=False)
+    assert ctrl2.get_earnings_reminder_settings() == {"enabled": False, "chime": False, "notification": True}
+    ctrl2.calendar_service._snapshot = CalendarSnapshot(
+        earnings=[EarningsItem("TTWO", "Take-Two", "2026-12-24", "amc")]
+    )
+    assert ctrl2._check_earnings_reminders(now_box[0]) == 0
+
+    # Demo mode skips reminders
+    ctrl2.set_earnings_reminder_settings(enabled=True)
+    ctrl2.is_demo = True
+    assert ctrl2._check_earnings_reminders(now_box[0]) == 0
+    ctrl2.mark_shutdown()
+    ctrl.mark_shutdown()

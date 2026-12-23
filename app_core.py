@@ -38,6 +38,7 @@ from symbol_search import SymbolSuggestion, merge_suggestions, search_local
 log = logging.getLogger("saw.app")
 DEFAULT_SESSION_ALERTS = {"enabled": False, "scope": "rh", "chime": True, "notification": True}
 DEFAULT_PROXIMITY_ALERTS = {"enabled": False, "threshold_pct": 1, "chime": True, "notification": True}
+DEFAULT_EARNINGS_REMINDERS = {"enabled": True, "chime": True, "notification": True}
 VALID_PROXIMITY_THRESHOLDS = (1, 2, 3)
 DEFAULT_MAIN_FILTER = {"category_filter": "ALL", "selected_symbols": [], "empty_by_deletion": False}
 VALID_FILTER_CATEGORIES = ("ALL", "SELL", "HOLD", "BUY", "WATCH")
@@ -392,11 +393,114 @@ class AppController:
 
         def done(snap, err):
             if err is None:
+                self._check_earnings_reminders()
                 self._notify_calendar_listeners()
             if callback is not None:
                 callback(snap, err)
 
         self.run_call(work, done)
+
+    def get_earnings_reminder_settings(self) -> dict:
+        raw = self.engine.state.get("earnings_reminders")
+        if not isinstance(raw, dict):
+            raw = {}
+        return {
+            "enabled": bool(raw.get("enabled", DEFAULT_EARNINGS_REMINDERS["enabled"])),
+            "chime": bool(raw.get("chime", DEFAULT_EARNINGS_REMINDERS["chime"])),
+            "notification": bool(raw.get("notification", DEFAULT_EARNINGS_REMINDERS["notification"])),
+        }
+
+    def set_earnings_reminder_settings(
+        self,
+        *,
+        enabled: Optional[bool] = None,
+        chime: Optional[bool] = None,
+        notification: Optional[bool] = None,
+    ) -> dict:
+        cur = self.get_earnings_reminder_settings()
+        if enabled is not None:
+            cur["enabled"] = bool(enabled)
+        if chime is not None:
+            cur["chime"] = bool(chime)
+        if notification is not None:
+            cur["notification"] = bool(notification)
+        self.engine.state["earnings_reminders"] = dict(cur)
+        self._save_state()
+        return cur
+
+    def _check_earnings_reminders(self, now: Optional[datetime] = None) -> int:
+        if self.is_demo:
+            return 0
+        prefs = self.get_earnings_reminder_settings()
+        if not prefs["enabled"] or (not prefs["chime"] and not prefs["notification"]):
+            return 0
+        notify_fn = getattr(self.notifier, "notify_earnings_reminder", None)
+        if not callable(notify_fn):
+            return 0
+
+        t_now = _to_utc(now or self.now_fn())
+        today = self._today_et(t_now)
+        today_s = today.isoformat()
+        tomorrow_s = (today + timedelta(days=1)).isoformat()
+        prune_before = (today - timedelta(days=7)).isoformat()
+
+        raw_sent = self.engine.state.get("earnings_reminders_sent")
+        sent = dict(raw_sent) if isinstance(raw_sent, dict) else {}
+        dirty = False
+        for k in list(sent.keys()):
+            parts = str(k).split("|")
+            if len(parts) >= 2 and parts[1] < prune_before:
+                sent.pop(k, None)
+                dirty = True
+
+        snap = self.get_calendar_snapshot()
+        with self._state_lock:
+            wl_syms = {s.symbol.strip().upper() for s in self.wl.symbols if s.symbol}
+
+        hr_map = {
+            "bmo": "Before Market Open (BMO)",
+            "amc": "After Market Close (AMC)",
+            "dmh": "During Market Hours",
+        }
+        delivered_count = 0
+        for item in snap.earnings:
+            sym = str(item.symbol or "").strip().upper()
+            if not sym or sym not in wl_syms:
+                continue
+            if item.report_date not in (today_s, tomorrow_s):
+                continue
+            stage = "today" if item.report_date == today_s else "tomorrow"
+            dedup_key = f"{sym}|{item.report_date}|{stage}"
+            if dedup_key in sent:
+                continue
+            msg_parts = []
+            hr_lbl = hr_map.get((item.hour or "").lower(), "")
+            if hr_lbl:
+                msg_parts.append(hr_lbl)
+            if item.eps_estimate is not None:
+                msg_parts.append(f"Est ${item.eps_estimate:.2f}")
+            title = f"📅 Earnings Today: {sym}" if stage == "today" else f"📅 Earnings Tomorrow: {sym}"
+            body = " · ".join(msg_parts) if msg_parts else f"{sym} reports earnings {stage}."
+            try:
+                ok = bool(notify_fn(
+                    title,
+                    body,
+                    chime=bool(prefs["chime"]),
+                    toast=bool(prefs["notification"]),
+                    now=t_now,
+                ))
+            except Exception:
+                log.exception("earnings reminder notification failed for %s", sym)
+                ok = False
+            if ok:
+                sent[dedup_key] = today_s
+                delivered_count += 1
+                dirty = True
+
+        if dirty:
+            self.engine.state["earnings_reminders_sent"] = sent
+            self._save_state()
+        return delivered_count
 
     def next_earnings_summary(self, symbol: str, now: Optional[datetime] = None) -> str:
         today = self._today_et(now)
@@ -1518,6 +1622,7 @@ class AppController:
         self._check_provider_invalid_keys(now)
         session = self.session(now)
         self._check_session_transition(session, now)
+        self._check_earnings_reminders(now)
         self.feed.note_session(is_active_session(session, getattr(self.cfg, "extended_hours", True)), now)
         if self.polling_enabled:
             r = self.feed.check(now)
@@ -1880,6 +1985,7 @@ class AppController:
                 self.on_symbols_changed()
             except Exception:
                 log.exception("on_symbols_changed failed")
+        self._check_earnings_reminders()
         self.poll_now()
 
     def update_stock(self, new: StockConfig, choices: Optional[dict] = None) -> None:

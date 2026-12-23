@@ -280,6 +280,32 @@ class Notifier:
             delivered = True
         return delivered
 
+    def notify_earnings_reminder(
+        self,
+        title: str,
+        body: str,
+        *,
+        chime: bool = False,
+        toast: bool = False,
+        now: Optional[datetime] = None,
+    ) -> bool:
+        """Deliver a live-only watchlist earnings reminder (toast and/or chime) without touching
+        _latest stock alert batches, popups, escalation alarms, or Alerts Inbox."""
+        if not chime and not toast:
+            return False
+        t_now = now or self.now_fn()
+        if self.muted or in_quiet_hours(self.cfg, t_now):
+            return False
+        delivered = False
+        if toast and self.cfg.toast:
+            text = f"{title}\n{body}" if body else title
+            self.b.toast(text, stay=False, silent=True)
+            delivered = True
+        if chime and self.cfg.sound:
+            self.b.beep("chime")
+            delivered = True
+        return delivered
+
     def notify(self, note, now: Optional[datetime] = None) -> None:
         if now is None:
             now = self.now_fn()

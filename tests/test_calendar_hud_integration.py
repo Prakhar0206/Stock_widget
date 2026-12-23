@@ -111,7 +111,7 @@ def test_calendar_header_button_calm_vs_urgent_and_tooltip(tmp_path):
         assert view._calendar_items["dot"] is None
         assert "Calendar" in view.tooltips["status_calendar_btn"]
 
-        # Inject urgent watchlist earnings today -> amber tint + dot + updated tooltip
+        # Inject urgent watchlist earnings today -> icon stays calm neutral (no amber tint/dot), tooltip updates!
         ctrl.calendar_service._snapshot = CalendarSnapshot(
             earnings=[
                 EarningsItem(
@@ -128,10 +128,9 @@ def test_calendar_header_button_calm_vs_urgent_and_tooltip(tmp_path):
         ctrl._notify_calendar_listeners()
         root.update()
 
-        assert view._calendar_items["urgent"] is True
-        assert c.itemcget(view._calendar_items["bg"], "fill") == "#452A06"
-        assert c.itemcget(view._calendar_items["lbl"], "fill") == AMBER
-        assert view._calendar_items["dot"] is not None
+        assert c.itemcget(view._calendar_items["bg"], "fill") == BG2
+        assert c.itemcget(view._calendar_items["lbl"], "fill") == MUTED
+        assert view._calendar_items["dot"] is None
         assert "AAPL" in view.tooltips["status_calendar_btn"]
         assert len([i for i in c.find_all() if c.type(i) == "rectangle"]) == 0
 

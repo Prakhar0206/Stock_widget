@@ -1550,8 +1550,7 @@ class WidgetView:
 
     def _render_signature(self, strip, hv, rows, warns, flashing, unacked_n: int, mini_open: bool,
                           tick_flashes: dict[str, str] | None = None,
-                          filter_meta: tuple[bool, int, int] | None = None,
-                          cal_urgent: bool = False) -> tuple:
+                          filter_meta: tuple[bool, int, int] | None = None) -> tuple:
         tfs = tick_flashes if tick_flashes is not None else {}
         return (
             strip.session_icon,
@@ -1583,7 +1582,6 @@ class WidgetView:
             unacked_n,
             mini_open,
             filter_meta,
-            bool(cal_urgent),
             self.transparent,
             self.moving,
         )
@@ -1662,7 +1660,7 @@ class WidgetView:
                 mini_open = self.mini_open
                 sig = self._render_signature(
                     strip, hv, rows, warns, flashing, unacked_n, mini_open,
-                    self._active_tick_flashes(), filter_meta, cal_urgent=cal_info["urgent"],
+                    self._active_tick_flashes(), filter_meta,
                 )
                 clock_str = f"{hv.ist}  |  {hv.ny}"
                 if sig == self._last_render_sig:
@@ -2104,7 +2102,6 @@ class WidgetView:
 
         # 5. Calendar + Filter button + Inbox badge + Mini Tracker switch + Settings gear: reserve room now, draw right-aligned
         cal_info = self._calendar_badge_info(now)
-        cal_urgent = bool(cal_info["urgent"])
         cal_gap = 6
         cal_w = max(24, self.fs.measure("📅") + 10)
         filter_gap = 6
@@ -2278,7 +2275,6 @@ class WidgetView:
         self.layer.fit(total_w + 2 * bw, total_h + 2 * bw)
         self._last_render_sig = self._render_signature(
             strip, hv, rows, warns, flashing, unacked_n, mini_open, active_tfs, filter_meta,
-            cal_urgent=cal_urgent,
         )
         self._clock_str = clock_str
         self._clock_slot_w = f.measure(clock_str)
@@ -2555,7 +2551,7 @@ class WidgetView:
             if items:
                 c.itemconfig(items["lbl"], fill="#FFFFFF")
                 if not self.transparent:
-                    c.itemconfig(items["bg"], fill="#78350F" if items["urgent"] else BTN)
+                    c.itemconfig(items["bg"], fill=BTN)
         except tk.TclError:
             pass
 
@@ -2592,31 +2588,23 @@ class WidgetView:
         c, tag = self.canvas, "status_calendar_btn"
         cx1, cx2 = x2 - w, x2
         cy1, cy2 = cy - pill_hh, cy + pill_hh
-        urgent = bool(cal_info.get("urgent", False))
-        base_fill = "" if self.transparent else ("#452A06" if urgent else BG2)
+        base_fill = "" if self.transparent else BG2
         bg_poly = c.create_polygon(
             rounded_rect_points(cx1, cy1, cx2, cy2, 4), smooth=True,
             fill=base_fill, outline="", width=0,
             tags=(tag, "calendar_btn_bg"),
         )
-        fg = AMBER if urgent else MUTED
+        fg = MUTED
         lbl = c.create_text(
             (cx1 + cx2) // 2, cy, text="📅", fill=fg,
             font=self.fs, anchor="center", tags=(tag, "calendar_btn_label"),
         )
-        dot = None
-        if urgent:
-            dot = c.create_oval(
-                cx2 - 6, cy1 + 1, cx2 - 1, cy1 + 6,
-                fill=AMBER, outline="", tags=(tag, "calendar_btn_dot"),
-            )
         self._calendar_items = {
             "bg": bg_poly,
             "lbl": lbl,
-            "dot": dot,
+            "dot": None,
             "fg": fg,
             "base_fill": base_fill,
-            "urgent": urgent,
         }
         self._bind_tooltip(tag, str(cal_info.get("tooltip") or "2-Week Earnings & IPO Calendar"))
 
