@@ -2,7 +2,7 @@
 
 [![Platform](https://img.shields.io/badge/Platform-Windows%2010%20%7C%2011-0078D6?logo=windows&logoColor=white)](https://microsoft.com/windows)
 [![Python](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)](https://python.org)
-[![Tests](https://img.shields.io/badge/Tests-538%20Passed-brightgreen?logo=pytest&logoColor=white)](https://pytest.org)
+[![Tests](https://img.shields.io/badge/Tests-560%20Passed-brightgreen?logo=pytest&logoColor=white)](https://pytest.org)
 [![License](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Zero Cloud](https://img.shields.io/badge/Privacy-100%25%20Local%20%26%20Redacted-success)](README.md#privacy--security)
 
@@ -248,15 +248,16 @@ stock_alert_widget/
 │   └── mock.py              # Demo/mock provider with scripted price trajectories
 ├── tools/
 │   ├── startup_shortcut.py  # Windows Startup + Ctrl+Alt+S launch shortcut manager & CLI
+│   ├── run_tests_hidden.py  # Windows hidden virtual desktop pytest runner (zero flashes / focus stealing)
 │   └── make_sample_day.py   # Sample fixture generator for replay/soak verification
 └── ui/
-    ├── widget.py            # Ticker-only Canvas HUD, Calendar/Filter buttons, RH tick flash, double-click/right-click popover, 60 FPS reorder
+    ├── widget.py            # Ticker-only Canvas HUD, unified in-widget View Stack, Calendar/Filter buttons, RH tick flash, popovers & 60 FPS reorder
     ├── calendar_panel.py    # Unified 2-Week Earnings & US/India IPO Calendar panel & floating pop-out window
-    ├── settings.py          # Unified 4-tab Settings dialog & First-Run API Key onboarding modal
-    ├── help.py              # Plain-English 3-tab Help & Quick Guide modal (Basics, Clicks & Shortcuts, Sessions & Alerts)
+    ├── settings.py          # Unified 4-tab Settings panel/dialog (with live Appearance preview) & First-Run API Key onboarding panel
+    ├── help.py              # Plain-English 3-tab Help & Quick Guide panel/dialog (Basics, Clicks & Shortcuts, Sessions & Alerts)
     ├── mini_tracker.py      # Compact DPI-safe Mini Tracker HUD, shared StockFilterDialog & right-click popover
-    ├── inbox.py             # Clean unacknowledged Alerts Inbox dialog (Peak vs Now, Chart ↗, Re-arm, live sync)
-    ├── editor.py            # Edit mode StockEditor (Chart ↗), AlertDialog & AddStock (smart search)
+    ├── inbox.py             # Clean unacknowledged Alerts Inbox panel/dialog (Peak vs Now, Chart ↗, Re-arm, live sync)
+    ├── editor.py            # Edit mode StockEditor (Chart ↗), AlertEditorPanel/AlertDialog & AddStockPanel/AddStockDialog (smart search)
     ├── popup.py             # Centered dark-card desktop alert overlay pop-up with Chart ↗ shortcut
     └── common.py            # Dark palette, Day Range metrics & StockRowPopover card, Tk timers & widgets
 ```
@@ -281,10 +282,17 @@ All runtime and persistent user data is kept isolated in `%APPDATA%\StockAlertWi
 
 ## Testing & Quality Assurance
 
-The codebase includes an automated test suite (**538 tests**) covering all business logic, 13 alert operators, proximity warnings, shifted notifications, WebSocket streaming & multi-key pool management, Finnhub timeout classification & automatic Yahoo live backup, Unified 2-Week Earnings & US/India IPO Calendar (feeds, cache, UI panel, pop-out, HUD & popover integration), 4-tab settings/appearance/API-key persistence, 3-tab help guide, privacy hiding, compact HUD & Main Widget display filtering, Mini Tracker layout, popovers, chart links, drag-to-reorder, and Tkinter UI flows under fake Win32 layers.
+The codebase includes an automated test suite (**560 tests**) covering all business logic, 13 alert operators, proximity warnings, shifted notifications, WebSocket streaming & multi-key pool management, Finnhub timeout classification & automatic Yahoo live backup, Unified 2-Week Earnings & US/India IPO Calendar (feeds, cache, UI panel, pop-out, HUD & popover integration), unified in-widget View Stack (6 screens + Calendar + Edit Mode), 4-tab settings/appearance/API-key persistence, 3-tab help guide, privacy hiding, compact HUD & Main Widget display filtering, Mini Tracker layout, popovers, chart links, drag-to-reorder, and Tkinter UI flows under fake Win32 layers.
 
 To run the full suite (install dev dependencies from `requirements-dev.txt` first):
 ```powershell
+# Recommended on Windows (runs on an isolated hidden virtual desktop — zero window flashes or focus stealing):
+python tools/run_tests_hidden.py
+
+# Pass any pytest flags/targets directly:
+python tools/run_tests_hidden.py tests/test_view_stack.py -k focus
+
+# Or run directly on the current desktop:
 python -m pytest -p no:cacheprovider -q
 ```
 

@@ -1,4 +1,4 @@
-"""Unified 4-tab Settings dialog and First-Run Finnhub API Key setup modal."""
+"""Unified 4-tab Settings panel/dialog and First-Run Finnhub API Key setup panel/dialog."""
 from __future__ import annotations
 
 import os
@@ -9,7 +9,7 @@ from typing import Callable, Optional
 from charts import (CHART_PROVIDERS, CHART_PROVIDER_ORDER, DEFAULT_CHART_PROVIDER,
                     open_chart_url)
 from config import combine_api_keys
-from ui.common import (ACCENT, AMBER, BG, BG2, BTN, DIM, FG, FONT, FONT_B, GREEN,
+from ui.common import (ACCENT, AMBER, BG, BG2, BTN, DIM, FG, FONT, GREEN,
                        MUTED, RED, button, entry, label, menu,
                        set_transient_if_mapped)
 from ui.editor import place_near_widget
@@ -31,6 +31,19 @@ _TAB_ORDER = (
     ("feed", "Live Feed & Keys"),
     ("appearance", "Appearance"),
 )
+
+
+def _blend_hex(bg_hex: str, fg_hex: str, alpha: float) -> str:
+    """Linearly blend fg_hex over bg_hex by alpha in [0, 1]."""
+    a = max(0.0, min(1.0, float(alpha)))
+    b = bg_hex.lstrip("#")
+    f = fg_hex.lstrip("#")
+    br, bg_c, bb = int(b[0:2], 16), int(b[2:4], 16), int(b[4:6], 16)
+    fr, fg_c, fb = int(f[0:2], 16), int(f[2:4], 16), int(f[4:6], 16)
+    r = int(round(br * (1.0 - a) + fr * a))
+    g = int(round(bg_c * (1.0 - a) + fg_c * a))
+    bl = int(round(bb * (1.0 - a) + fb * a))
+    return f"#{r:02X}{g:02X}{bl:02X}"
 
 
 def _format_cadence_text(cadence: dict | None, total_keys: int) -> str:
@@ -60,19 +73,22 @@ def _format_cadence_text(cadence: dict | None, total_keys: int) -> str:
     return f"Poll cadence: Fixed ({rh_s}s)"
 
 
-class SettingsDialog(tk.Toplevel):
-    """4-tab Settings modal: General, Alerts & Sound, Live Feed & Keys, and Appearance."""
+class SettingsPanel(tk.Frame):
+    """4-tab Settings panel: General, Alerts & Sound, Live Feed & Keys, and Appearance."""
 
     def __init__(
         self,
         parent,
         ctrl,
         *,
-        place_anchor=None,
         shortcut_ops=None,
         initial_tab: str = "general",
         on_test_alert: Optional[Callable[[], None]] = None,
         key_validator: Optional[Callable[[str], tuple[bool, str]]] = None,
+        on_close: Optional[Callable[[], None]] = None,
+        back_label: str = "← Edit Mode",
+        show_header_back: bool = True,
+        on_size_change: Optional[Callable[[], None]] = None,
     ):
         super().__init__(parent, bg=BG)
         self.ctrl = ctrl
@@ -82,6 +98,9 @@ class SettingsDialog(tk.Toplevel):
         self._ops = shortcut_ops
         self._on_test_alert_cb = on_test_alert
         self._key_validator = key_validator
+        self._on_close = on_close
+        self._show_header_back = bool(show_header_back)
+        self._on_size_change = on_size_change
         self._adding_keys = False
         self._shortcut_busy = False
         self._custom_font_size: Optional[int] = None
@@ -91,20 +110,13 @@ class SettingsDialog(tk.Toplevel):
         self._active_tab = "general"
         self._tab_btns: dict[str, tuple[tk.Button, tk.Frame]] = {}
         self._tab_frames: dict[str, tk.Frame] = {}
-
-        self.title("Settings — Stock Alert Widget")
-        self.configure(bg=BG)
-        self.resizable(False, False)
-        set_transient_if_mapped(self, parent)
-        try:
-            self.attributes("-topmost", True)
-        except tk.TclError:
-            pass
-        self.protocol("WM_DELETE_WINDOW", self._close)
-        self.bind("<Escape>", lambda _e: self._close())
+        self.btn_back: Optional[tk.Button] = None
 
         top = tk.Frame(self, bg=BG)
         top.pack(fill="x", padx=14, pady=(12, 6))
+        if self._show_header_back:
+            self.btn_back = button(top, back_label, self._close, bg=BTN)
+            self.btn_back.pack(side="left", padx=(0, 8))
         label(top, "⚙ Settings", fg=FG, bold=True, bg=BG).pack(side="left")
 
         # ---- 4-Tab Bar ----
@@ -133,11 +145,21 @@ class SettingsDialog(tk.Toplevel):
             bar.pack(fill="x")
             self._tab_btns[key] = (btn, bar)
 
+        # Scrollable tab body so Settings never clips on 720p or 150% DPI screens
         self._tab_body = tk.Frame(self, bg=BG)
         self._tab_body.pack(fill="both", expand=True, padx=14, pady=(0, 8))
+        self._tab_canvas = tk.Canvas(self._tab_body, bg=BG, highlightthickness=0, bd=0)
+        self._tab_sb = tk.Scrollbar(self._tab_body, orient="vertical", command=self._tab_canvas.yview)
+        self._tab_canvas.configure(yscrollcommand=self._tab_sb.set)
+        self._tab_canvas.pack(side="left", fill="both", expand=True)
+        self._tab_inner = tk.Frame(self._tab_canvas, bg=BG)
+        self._tab_win_id = self._tab_canvas.create_window((0, 0), window=self._tab_inner, anchor="nw")
+        self._tab_canvas.bind("<Configure>", self._on_tab_canvas_configure)
+        self.bind("<MouseWheel>", self.on_mousewheel)
+        self.bind("<Destroy>", self._on_destroy, add="+")
 
         for key, _title in _TAB_ORDER:
-            self._tab_frames[key] = tk.Frame(self._tab_body, bg=BG)
+            self._tab_frames[key] = tk.Frame(self._tab_inner, bg=BG)
 
         cb_kw = dict(
             bg=BG2,
@@ -156,10 +178,17 @@ class SettingsDialog(tk.Toplevel):
         self._build_feed_keys_tab(cb_kw)
         self._build_appearance_tab(cb_kw, rb_kw)
 
+        self._tab_inner.update_idletasks()
+        base_w = max((f.winfo_reqwidth() for f in self._tab_frames.values()), default=480)
+        self._tab_base_w = max(480, base_w)
+        self._tab_canvas.config(width=self._tab_base_w)
+        self._tab_canvas.itemconfigure(self._tab_win_id, width=self._tab_base_w)
+
         # ---- Footer ----
         foot = tk.Frame(self, bg=BG)
         foot.pack(fill="x", padx=14, pady=(0, 12))
-        self.btn_close = button(foot, "Close", self._close, bg=BTN)
+        close_txt = "Done" if self._show_header_back else "Close"
+        self.btn_close = button(foot, close_txt, self._close, bg=BTN)
         self.btn_close.pack(side="right")
         self.lbl_status = label(foot, "", fg=GREEN, bg=BG, wraplength=360, justify="left")
         self.lbl_status.pack(side="left", fill="x", expand=True, padx=(0, 8))
@@ -169,46 +198,103 @@ class SettingsDialog(tk.Toplevel):
         self._sync_earnings_controls()
         self._sync_quiet_controls()
         self._sync_chart_controls()
+        self._update_appearance_preview()
         self.refresh_keys_list()
         self.select_tab(initial_tab)
         self.update_idletasks()
-        place_near_widget(self, place_anchor or parent)
+        self.sync_scroll_viewport()
         self._ready = True
+
+    # ---- Scrolling & Tab switching -----------------------------------------------------------
+    def _on_destroy(self, e) -> None:
+        if e.widget is self:
+            self._cancel_keys_refresh()
+
+    def _on_tab_canvas_configure(self, e) -> None:
+        if hasattr(self, "_tab_canvas") and hasattr(self, "_tab_win_id"):
+            cw = max(1, int(e.width))
+            self._tab_canvas.itemconfigure(self._tab_win_id, width=cw)
+
+    @staticmethod
+    def _is_descendant(widget: Optional[tk.Misc], ancestor: Optional[tk.Misc]) -> bool:
+        if widget is None or ancestor is None:
+            return False
+        cur = widget
+        while cur is not None:
+            if cur is ancestor:
+                return True
+            cur = getattr(cur, "master", None)
+        return False
+
+    def on_mousewheel(self, e) -> str:
+        delta = int(getattr(e, "delta", 0) or 0)
+        if not delta:
+            return "break"
+        steps = int(-delta / 120) or (-1 if delta > 0 else 1)
         try:
-            self.focus_force()
+            # Don't swallow wheel events when cursor is inside _keys_canvas while its scrollbar is mapped
+            if hasattr(self, "_keys_canvas") and hasattr(self, "_keys_sb") and self._keys_sb.winfo_manager():
+                hit = None
+                xr = getattr(e, "x_root", None)
+                yr = getattr(e, "y_root", None)
+                if xr is not None and yr is not None:
+                    try:
+                        hit = self.winfo_containing(int(xr), int(yr))
+                    except Exception:
+                        hit = None
+                if self._is_descendant(hit, self._keys_canvas) or self._is_descendant(
+                    getattr(e, "widget", None), self._keys_canvas
+                ):
+                    self._keys_canvas.yview_scroll(steps, "units")
+                    return "break"
+            if hasattr(self, "_tab_canvas") and self._tab_sb.winfo_manager():
+                self._tab_canvas.yview_scroll(steps, "units")
+        except tk.TclError:
+            pass
+        return "break"
+
+    def _on_mousewheel(self, e) -> str:
+        return self.on_mousewheel(e)
+
+    def sync_scroll_viewport(self, max_body_h: Optional[int] = None) -> None:
+        if not hasattr(self, "_tab_canvas") or not self._tab_canvas.winfo_exists():
+            return
+        try:
+            self._tab_inner.update_idletasks()
+            active = self._tab_frames.get(self._active_tab)
+            req_w = max(getattr(self, "_tab_base_w", 480), self._tab_inner.winfo_reqwidth())
+            req_h = max(1, (active.winfo_reqheight() if active is not None else self._tab_inner.winfo_reqheight()))
+            if max_body_h is None:
+                top = self.winfo_toplevel()
+                l, t, r, b = 0, 0, self.winfo_screenwidth(), self.winfo_screenheight()
+                if work_area_for_point is not None:
+                    try:
+                        x = int(top.winfo_x())
+                        y = int(top.winfo_y())
+                        wl, wt, wr, wb = work_area_for_point(x + req_w // 2, y + 200)
+                        if wr > wl and wb > wt:
+                            l, t, r, b = wl, wt, wr, wb
+                    except Exception:
+                        pass
+                max_body_h = max(220, (b - t) - 180)
+            vis_h = min(req_h, max(160, int(max_body_h)))
+            self._tab_canvas.config(width=req_w, height=vis_h, scrollregion=(0, 0, req_w, req_h))
+            self._tab_canvas.itemconfigure(self._tab_win_id, width=req_w)
+            if req_h > vis_h:
+                if not self._tab_sb.winfo_manager():
+                    self._tab_sb.pack(side="right", fill="y")
+            else:
+                if self._tab_sb.winfo_manager():
+                    self._tab_sb.pack_forget()
+                self._tab_canvas.yview_moveto(0)
         except tk.TclError:
             pass
 
-    # ---- Tab switching & positioning ---------------------------------------------------------
-    def _clamp_to_work_area(self) -> None:
-        if not self.winfo_exists():
-            return
-        try:
-            w, h = self.winfo_reqwidth(), self.winfo_reqheight()
-            x, y = int(self.winfo_x()), int(self.winfo_y())
-            sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
-            rx = int(self.winfo_rootx())
-            ry = int(self.winfo_rooty())
-            border_w = max(0, rx - x) if rx > x else 8
-            title_h = max(0, ry - y) if ry > y else 32
-        except Exception:
-            return
-        tot_w = w + 2 * border_w
-        tot_h = h + title_h + border_w
-        l, t, r, b = 0, 0, sw, sh
-        if work_area_for_point is not None:
+    def _notify_size_change(self) -> None:
+        if getattr(self, "_ready", False) and callable(self._on_size_change):
             try:
-                wl, wt, wr, wb = work_area_for_point(x + tot_w // 2, y + tot_h // 2)
-                if wr > wl and wb > wt:
-                    l, t, r, b = wl, wt, wr, wb
+                self._on_size_change()
             except Exception:
-                pass
-        cx = max(l, min(x, r - tot_w))
-        cy = max(t, min(y, b - tot_h))
-        if (cx, cy) != (x, y):
-            try:
-                self.geometry(f"+{cx}+{cy}")
-            except tk.TclError:
                 pass
 
     def select_tab(self, tab_key: str) -> None:
@@ -229,9 +315,8 @@ class SettingsDialog(tk.Toplevel):
             self._schedule_keys_refresh()
         else:
             self._cancel_keys_refresh()
-        if getattr(self, "_ready", False):
-            self.update_idletasks()
-            self._clamp_to_work_area()
+        self.sync_scroll_viewport()
+        self._notify_size_change()
 
     def _cancel_keys_refresh(self) -> None:
         if getattr(self, "_keys_poll_job", None) is not None:
@@ -805,6 +890,49 @@ class SettingsDialog(tk.Toplevel):
         self.rb_size_11.pack(side="left", padx=(0, 10))
         self.rb_size_13.pack(side="left")
 
+        # Live Style Preview card (public sample ticker only)
+        self.preview_card = tk.Frame(tab, bg=BG2, highlightthickness=1, highlightbackground="#383838")
+        self.preview_card.pack(fill="x", pady=(0, 8))
+        phdr = tk.Frame(self.preview_card, bg=BG2)
+        phdr.pack(fill="x", padx=12, pady=(7, 4))
+        label(phdr, "Live Style Preview", fg=FG, bold=True, bg=BG2).pack(side="left")
+        self.lbl_preview_meta = tk.Label(
+            phdr, text="", fg=MUTED, bg=BG2, font=("Segoe UI", 8), anchor="e"
+        )
+        self.lbl_preview_meta.pack(side="right")
+
+        backdrop = tk.Frame(self.preview_card, bg="#0F172A", padx=10, pady=8)
+        backdrop.pack(fill="x", padx=12, pady=(0, 8))
+        self.preview_swatch = tk.Frame(
+            backdrop,
+            bg="#1C1C1E",
+            highlightthickness=1,
+            highlightbackground="#3A3A42",
+            padx=10,
+            pady=6,
+        )
+        self.preview_swatch.pack(fill="x")
+        self.preview_sym = tk.Label(self.preview_swatch, text="NVDA", fg=FG, bg="#1C1C1E", font=("Segoe UI", 11, "bold"))
+        self.preview_sym.pack(side="left")
+        self.preview_cat = tk.Label(
+            self.preview_swatch,
+            text="WATCH",
+            fg="#93C5FD",
+            bg="#1E3A5F",
+            font=("Segoe UI", 8, "bold"),
+            padx=6,
+            pady=1,
+        )
+        self.preview_cat.pack(side="right")
+        self.preview_chg = tk.Label(
+            self.preview_swatch, text="▲ +2.75%", fg=GREEN, bg="#1C1C1E", font=("Segoe UI", 11)
+        )
+        self.preview_chg.pack(side="right", padx=(0, 12))
+        self.preview_price = tk.Label(
+            self.preview_swatch, text="134.50", fg=FG, bg="#1C1C1E", font=("Segoe UI", 11)
+        )
+        self.preview_price.pack(side="right", padx=(0, 12))
+
         sec_b = tk.Frame(tab, bg=BG2, highlightthickness=1, highlightbackground="#383838")
         sec_b.pack(fill="x", pady=(0, 2))
         label(sec_b, "Price Display", fg=FG, bold=True, bg=BG2).pack(
@@ -821,6 +949,51 @@ class SettingsDialog(tk.Toplevel):
             **cb_kw,
         )
         self.cb_tick_flash.pack(fill="x", padx=10, pady=(0, 8))
+
+    def _current_font_size(self) -> int:
+        raw_sz = int(self.v_font_size.get())
+        if raw_sz in (9, 11, 13):
+            return raw_sz
+        if self._custom_font_size is not None:
+            return self._custom_font_size
+        return 11
+
+    def _update_appearance_preview(self) -> None:
+        if not hasattr(self, "preview_swatch"):
+            return
+        try:
+            if not self.preview_swatch.winfo_exists():
+                return
+            pct = max(50, min(100, int(self.v_opacity.get())))
+            alpha = pct / 100.0
+            mode = self.v_bg_mode.get()
+            is_trans = mode == "transparent"
+            mode_lbl = "Transparent" if is_trans else "Dark Panel"
+            self.lbl_preview_meta.config(text=f"{mode_lbl} · {pct}%")
+
+            backdrop_bg = "#0F172A"
+            if is_trans:
+                row_bg = backdrop_bg
+                border_col = _blend_hex(backdrop_bg, "#64748B", alpha * 0.7)
+            else:
+                row_bg = _blend_hex(backdrop_bg, "#1C1C1E", alpha)
+                border_col = _blend_hex(backdrop_bg, "#3F3F46", alpha)
+
+            fg_col = _blend_hex(row_bg, FG, 0.35 + 0.65 * alpha)
+            green_col = _blend_hex(row_bg, GREEN, 0.35 + 0.65 * alpha)
+            cat_bg = _blend_hex(row_bg, "#1E3A5F", 0.25 + 0.75 * alpha)
+            cat_fg = _blend_hex(cat_bg, "#93C5FD", 0.4 + 0.6 * alpha)
+
+            sz = max(8, min(14, self._current_font_size()))
+            cat_sz = max(7, sz - 2)
+
+            self.preview_swatch.config(bg=row_bg, highlightbackground=border_col)
+            self.preview_sym.config(bg=row_bg, fg=fg_col, font=("Segoe UI", sz, "bold"))
+            self.preview_price.config(bg=row_bg, fg=fg_col, font=("Segoe UI", sz))
+            self.preview_chg.config(bg=row_bg, fg=green_col, font=("Segoe UI", sz))
+            self.preview_cat.config(bg=cat_bg, fg=cat_fg, font=("Segoe UI", cat_sz, "bold"))
+        except tk.TclError:
+            pass
 
     # ---- Sync & Callbacks --------------------------------------------------------------------
     def _sync_session_controls(self) -> None:
@@ -1108,6 +1281,7 @@ class SettingsDialog(tk.Toplevel):
         pct = max(50, min(100, int(float(val if val is not None else self.v_opacity.get()))))
         self._opacity_dirty = True
         self.lbl_opacity_val.config(text=f"{pct}%")
+        self._update_appearance_preview()
         fn = getattr(self.ctrl, "on_look_changed", None)
         if callable(fn):
             try:
@@ -1117,7 +1291,11 @@ class SettingsDialog(tk.Toplevel):
 
     def _on_appearance_commit(self, _event=None) -> None:
         pct = max(50, min(100, int(self.v_opacity.get())))
-        self.lbl_opacity_val.config(text=f"{pct}%")
+        try:
+            if self.lbl_opacity_val.winfo_exists():
+                self.lbl_opacity_val.config(text=f"{pct}%")
+        except tk.TclError:
+            pass
         raw_sz = int(self.v_font_size.get())
         if raw_sz in (9, 11, 13):
             self._custom_font_size = None
@@ -1135,7 +1313,12 @@ class SettingsDialog(tk.Toplevel):
                     "size": commit_sz,
                 })
                 self._opacity_dirty = False
-                self.lbl_status.config(text="Saved", fg=GREEN)
+                self._update_appearance_preview()
+                try:
+                    if self.lbl_status.winfo_exists():
+                        self.lbl_status.config(text="Saved", fg=GREEN)
+                except tk.TclError:
+                    pass
             except Exception as exc:
                 look = dict(getattr(self.ctrl.cfg, "look", None) or {})
                 try:
@@ -1143,7 +1326,11 @@ class SettingsDialog(tk.Toplevel):
                 except (TypeError, ValueError):
                     old_pct = 92
                 self.v_opacity.set(old_pct)
-                self.lbl_opacity_val.config(text=f"{old_pct}%")
+                try:
+                    if self.lbl_opacity_val.winfo_exists():
+                        self.lbl_opacity_val.config(text=f"{old_pct}%")
+                except tk.TclError:
+                    pass
                 old_bg = str(look.get("background_mode", "panel"))
                 if old_bg in ("panel", "transparent"):
                     self.v_bg_mode.set(old_bg)
@@ -1158,13 +1345,21 @@ class SettingsDialog(tk.Toplevel):
                 except (TypeError, ValueError):
                     pass
                 self._opacity_dirty = False
+                self._update_appearance_preview()
                 fn = getattr(self.ctrl, "on_look_changed", None)
                 if callable(fn):
                     try:
                         fn(look)
                     except Exception:
                         pass
-                self.lbl_status.config(text=str(exc) or "Could not save appearance.", fg=RED)
+                try:
+                    if self.lbl_status.winfo_exists():
+                        self.lbl_status.config(text=str(exc) or "Could not save appearance.", fg=RED)
+                except tk.TclError:
+                    pass
+        else:
+            self._opacity_dirty = False
+            self._update_appearance_preview()
 
     def refresh_keys_list(self) -> None:
         if not hasattr(self, "keys_list_frame") or not self.keys_list_frame.winfo_exists():
@@ -1210,9 +1405,8 @@ class SettingsDialog(tk.Toplevel):
                 self.keys_list_frame, text=msg, bg=BG2, fg=MUTED, font=("Segoe UI", 9), anchor="w"
             ).pack(fill="x", pady=2)
             self._sync_keys_scrollregion()
-            if getattr(self, "_ready", False):
-                self.update_idletasks()
-                self._clamp_to_work_area()
+            self.sync_scroll_viewport()
+            self._notify_size_change()
             return
 
         for item in items:
@@ -1241,9 +1435,8 @@ class SettingsDialog(tk.Toplevel):
                 button(row, "Remove", lambda idx=cidx: self._on_remove_key(idx), bg="#7F1D1D").pack(side="right")
 
         self._sync_keys_scrollregion()
-        if getattr(self, "_ready", False):
-            self.update_idletasks()
-            self._clamp_to_work_area()
+        self.sync_scroll_viewport()
+        self._notify_size_change()
 
     def _on_test_add_keys(self, _event=None) -> None:
         if self._adding_keys or bool(getattr(self.ctrl, "is_demo", False)):
@@ -1401,16 +1594,22 @@ class SettingsDialog(tk.Toplevel):
         except Exception as exc:
             self.lbl_status.config(text=str(exc) or "Invalid custom URL.", fg=RED)
 
-    def _close(self) -> None:
+    def cleanup(self) -> None:
         self._cancel_keys_refresh()
         if getattr(self, "_opacity_dirty", False):
             self._on_appearance_commit()
+
+    def _close(self) -> None:
+        self.cleanup()
+        if callable(self._on_close):
+            self._on_close()
+            return
         if self.winfo_exists():
             self.destroy()
 
 
-class FirstRunKeyDialog(tk.Toplevel):
-    """Plug-and-play setup popup shown when live mode launches with zero Finnhub API keys."""
+class SettingsDialog(tk.Toplevel):
+    """Thin Toplevel wrapper around SettingsPanel preserving the original modal API."""
 
     def __init__(
         self,
@@ -1418,15 +1617,17 @@ class FirstRunKeyDialog(tk.Toplevel):
         ctrl,
         *,
         place_anchor=None,
-        validator: Optional[Callable[[str], tuple[bool, str]]] = None,
+        shortcut_ops=None,
+        initial_tab: str = "general",
+        on_test_alert: Optional[Callable[[], None]] = None,
+        key_validator: Optional[Callable[[str], tuple[bool, str]]] = None,
     ):
         super().__init__(parent, bg=BG)
-        self.ctrl = ctrl
-        self._validator = validator
-        self._busy = False
+        self._closing = False
+        self._ready = False
 
-        self.title("Welcome — Setup Finnhub API Key")
-        self.configure(bg=BG, highlightthickness=1, highlightbackground="#444444")
+        self.title("Settings — Stock Alert Widget")
+        self.configure(bg=BG)
         self.resizable(False, False)
         set_transient_if_mapped(self, parent)
         try:
@@ -1435,6 +1636,158 @@ class FirstRunKeyDialog(tk.Toplevel):
             pass
         self.protocol("WM_DELETE_WINDOW", self._close)
         self.bind("<Escape>", lambda _e: self._close())
+
+        self.panel = SettingsPanel(
+            self,
+            ctrl,
+            shortcut_ops=shortcut_ops,
+            initial_tab=initial_tab,
+            on_test_alert=on_test_alert,
+            key_validator=key_validator,
+            on_close=self._close,
+            show_header_back=False,
+            on_size_change=self._on_panel_size_change,
+        )
+        self.panel.pack(fill="both", expand=True)
+        self.bind("<MouseWheel>", self.panel.on_mousewheel)
+        self.bind("<Destroy>", self._on_destroy, add="+")
+
+        self.update_idletasks()
+        place_near_widget(self, place_anchor or parent)
+        self.update_idletasks()
+        self.panel.sync_scroll_viewport()
+        self.update_idletasks()
+        self._clamp_to_work_area()
+        self._ready = True
+        try:
+            self.focus_force()
+        except tk.TclError:
+            pass
+
+    def _on_destroy(self, e) -> None:
+        if e.widget is self:
+            panel = self.__dict__.get("panel")
+            if panel is not None:
+                panel._cancel_keys_refresh()
+
+    def _on_panel_size_change(self) -> None:
+        if getattr(self, "_ready", False):
+            self.update_idletasks()
+            self._clamp_to_work_area()
+
+    def _clamp_to_work_area(self) -> None:
+        if not self.winfo_exists():
+            return
+        try:
+            w, h = self.winfo_reqwidth(), self.winfo_reqheight()
+            x, y = int(self.winfo_x()), int(self.winfo_y())
+            sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
+            rx = int(self.winfo_rootx())
+            ry = int(self.winfo_rooty())
+            border_w = max(0, rx - x) if rx > x else 8
+            title_h = max(0, ry - y) if ry > y else 32
+        except Exception:
+            return
+        tot_w = w + 2 * border_w
+        tot_h = h + title_h + border_w
+        l, t, r, b = 0, 0, sw, sh
+        if work_area_for_point is not None:
+            try:
+                wl, wt, wr, wb = work_area_for_point(x + tot_w // 2, y + tot_h // 2)
+                if wr > wl and wb > wt:
+                    l, t, r, b = wl, wt, wr, wb
+            except Exception:
+                pass
+        cx = max(l, min(x, r - tot_w))
+        cy = max(t, min(y, b - tot_h))
+        if (cx, cy) != (x, y):
+            try:
+                self.geometry(f"+{cx}+{cy}")
+            except tk.TclError:
+                pass
+
+    def __getattr__(self, name: str):
+        panel = self.__dict__.get("panel")
+        if panel is not None:
+            return getattr(panel, name)
+        raise AttributeError(f"{type(self).__name__!r} object has no attribute {name!r}")
+
+    @property
+    def _active_tab(self):
+        return self.panel._active_tab
+
+    @property
+    def _tab_btns(self):
+        return self.panel._tab_btns
+
+    @property
+    def _tab_frames(self):
+        return self.panel._tab_frames
+
+    @property
+    def _opacity_dirty(self):
+        return self.panel._opacity_dirty
+
+    @_opacity_dirty.setter
+    def _opacity_dirty(self, value: bool) -> None:
+        self.panel._opacity_dirty = bool(value)
+
+    @property
+    def _adding_keys(self):
+        return self.panel._adding_keys
+
+    @property
+    def _shortcut_busy(self):
+        return self.panel._shortcut_busy
+
+    def select_tab(self, tab_key: str) -> None:
+        self.panel.select_tab(tab_key)
+
+    def sync_scroll_viewport(self, max_body_h: Optional[int] = None) -> None:
+        self.panel.sync_scroll_viewport(max_body_h=max_body_h)
+
+    def on_mousewheel(self, e) -> str:
+        return self.panel.on_mousewheel(e)
+
+    def refresh_keys_list(self) -> None:
+        self.panel.refresh_keys_list()
+
+    def _on_opacity_slide(self, val=None) -> None:
+        self.panel._on_opacity_slide(val)
+
+    def _on_appearance_commit(self, _event=None) -> None:
+        self.panel._on_appearance_commit(_event)
+
+    def cleanup(self) -> None:
+        panel = self.__dict__.get("panel")
+        if panel is not None:
+            panel.cleanup()
+
+    def _close(self) -> None:
+        if self._closing:
+            return
+        self._closing = True
+        self.cleanup()
+        if self.winfo_exists():
+            self.destroy()
+
+
+class FirstRunKeyPanel(tk.Frame):
+    """Plug-and-play setup panel shown when live mode launches with zero Finnhub API keys."""
+
+    def __init__(
+        self,
+        parent,
+        ctrl,
+        *,
+        validator: Optional[Callable[[str], tuple[bool, str]]] = None,
+        on_close: Optional[Callable[[], None]] = None,
+    ):
+        super().__init__(parent, bg=BG)
+        self.ctrl = ctrl
+        self._validator = validator
+        self._on_close = on_close
+        self._busy = False
 
         body = tk.Frame(self, bg=BG, padx=16, pady=14)
         body.pack(fill="both", expand=True)
@@ -1483,7 +1836,6 @@ class FirstRunKeyDialog(tk.Toplevel):
         self.btn_save = button(foot, "Test & Save", self._on_save, bg=ACCENT)
         self.btn_save.pack(side="right")
 
-        place_near_widget(self, place_anchor or parent)
         try:
             self.ent_keys.focus_set()
         except tk.TclError:
@@ -1566,6 +1918,98 @@ class FirstRunKeyDialog(tk.Toplevel):
             except Exception as exc:
                 done(None, exc)
 
+    def cleanup(self) -> None:
+        return None
+
     def _close(self) -> None:
+        self.cleanup()
+        if callable(self._on_close):
+            self._on_close()
+            return
+        if self.winfo_exists():
+            self.destroy()
+
+
+class FirstRunKeyDialog(tk.Toplevel):
+    """Thin Toplevel wrapper around FirstRunKeyPanel preserving the original modal API."""
+
+    def __init__(
+        self,
+        parent,
+        ctrl,
+        *,
+        place_anchor=None,
+        validator: Optional[Callable[[str], tuple[bool, str]]] = None,
+    ):
+        super().__init__(parent, bg=BG)
+        self._closing = False
+        self.title("Welcome — Setup Finnhub API Key")
+        self.configure(bg=BG, highlightthickness=1, highlightbackground="#444444")
+        self.resizable(False, False)
+        set_transient_if_mapped(self, parent)
+        try:
+            self.attributes("-topmost", True)
+        except tk.TclError:
+            pass
+        self.protocol("WM_DELETE_WINDOW", self._close)
+        self.bind("<Escape>", lambda _e: self._close())
+
+        self.panel = FirstRunKeyPanel(
+            self,
+            ctrl,
+            validator=validator,
+            on_close=self._close,
+        )
+        self.panel.pack(fill="both", expand=True)
+
+        place_near_widget(self, place_anchor or parent)
+        try:
+            self.panel.ent_keys.focus_set()
+        except tk.TclError:
+            pass
+
+    def __getattr__(self, name: str):
+        panel = self.__dict__.get("panel")
+        if panel is not None:
+            return getattr(panel, name)
+        raise AttributeError(f"{type(self).__name__!r} object has no attribute {name!r}")
+
+    @property
+    def v_keys(self):
+        return self.panel.v_keys
+
+    @property
+    def ent_keys(self):
+        return self.panel.ent_keys
+
+    @property
+    def lbl_status(self):
+        return self.panel.lbl_status
+
+    @property
+    def btn_skip(self):
+        return self.panel.btn_skip
+
+    @property
+    def btn_save(self):
+        return self.panel.btn_save
+
+    @property
+    def _busy(self):
+        return self.panel._busy
+
+    def _on_save(self, _event=None) -> None:
+        self.panel._on_save(_event)
+
+    def cleanup(self) -> None:
+        panel = self.__dict__.get("panel")
+        if panel is not None:
+            panel.cleanup()
+
+    def _close(self) -> None:
+        if self._closing:
+            return
+        self._closing = True
+        self.cleanup()
         if self.winfo_exists():
             self.destroy()

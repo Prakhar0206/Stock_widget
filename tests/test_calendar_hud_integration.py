@@ -19,7 +19,7 @@ from store import Store
 from test_config_store import EXAMPLE, write
 from ui.calendar_panel import CalendarPanel, CalendarPopoutWindow
 from ui.common import AMBER, BG2, MUTED, TkTimers
-from ui.editor import AddStockDialog
+from ui.editor import AddStockDialog, AddStockPanel
 from ui.widget import WidgetView
 
 # 2026-10-14 15:00 UTC == 11:00 ET (REGULAR)
@@ -264,14 +264,14 @@ def test_open_add_stock_prefilled_and_popover_next_earnings_hud_and_mini(tmp_pat
         view.mini._on_row_right_click(type("E", (), {"x_root": 180, "y_root": 220})(), "TTWO")
         assert view.mini._row_popover._lbl_earnings.winfo_manager() == ""
 
-        # 3. open_add_stock_prefilled opens AddStockDialog pre-filled with ticker
+        # 3. open_add_stock_prefilled opens AddStockPanel in-widget pre-filled with ticker
         view.open_add_stock_prefilled("msft")
         root.update_idletasks()
         assert view.editing is True
         dlg = view.panel._add_dlg
-        assert isinstance(dlg, AddStockDialog) and dlg.winfo_exists()
+        assert isinstance(dlg, AddStockPanel) and dlg.winfo_exists()
         assert dlg.v_sym.get() == "MSFT"
-        dlg.destroy()
+        dlg._close()
 
         # Backwards-compatible constructor without initial_query
         dlg2 = AddStockDialog(root, ctrl, lambda _s: None)
@@ -320,11 +320,11 @@ def test_in_place_calendar_skips_quote_tick_rebuild_and_prefill_uses_local_name(
         view.open_add_stock_prefilled("META")
         root.update_idletasks()
         dlg = view.panel._add_dlg
-        assert isinstance(dlg, AddStockDialog) and dlg.winfo_exists()
+        assert isinstance(dlg, AddStockPanel) and dlg.winfo_exists()
         assert dlg.v_sym.get() == "META"
         assert "Meta" in dlg.v_nick.get()
         assert dlg._auto_nick_sym == "META"
-        dlg.destroy()
+        dlg._close()
 
         view.cleanup()
     finally:

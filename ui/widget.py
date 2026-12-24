@@ -12,11 +12,12 @@ from typing import Callable, Optional
 from ui.calendar_panel import CalendarPanel, CalendarPopoutWindow
 from ui.common import (ACCENT, AMBER, BG, BG2, BTN, DIM, FG, GREEN, GREY,
                        MUTED, RED, TRANSPARENT_KEY, StockRowPopover, button, label)
-from ui.editor import AddStockDialog, AlertDialog, ChoiceDialog, StockEditor
-from ui.help import HelpDialog
-from ui.inbox import AlertInboxDialog
+from ui.editor import (AddStockDialog, AddStockPanel, AlertDialog, AlertEditorPanel,
+                       ChoiceDialog, StockEditor)
+from ui.help import HelpDialog, HelpPanel
+from ui.inbox import AlertInboxDialog, AlertInboxPanel
 from ui.mini_tracker import MiniTrackerWindow, StockFilterDialog, rounded_rect_points
-from ui.settings import FirstRunKeyDialog, SettingsDialog
+from ui.settings import FirstRunKeyDialog, FirstRunKeyPanel, SettingsDialog, SettingsPanel
 from market_clock import utcnow
 
 try:
@@ -208,16 +209,32 @@ class EditPanel(tk.Frame):
             except tk.TclError:
                 pass
             self._wheel_bind_id = None
-        for attr in ("_add_dlg", "_settings_dlg", "_help_dlg", "_restart_tip_win", "_hide_tip_win"):
+        for attr in ("_add_dlg", "_settings_dlg", "_help_dlg"):
+            dlg = getattr(self, attr, None)
+            if dlg is not None:
+                setattr(self, attr, None)
+                popped = False
+                if hasattr(self.view, "_pop_view_by_frame"):
+                    try:
+                        popped = self.view._pop_view_by_frame(dlg, hide_after=True)
+                    except Exception:
+                        popped = False
+                if not popped:
+                    try:
+                        if dlg.winfo_exists():
+                            close_fn = getattr(dlg, "_close", None)
+                            if callable(close_fn):
+                                close_fn()
+                            else:
+                                dlg.destroy()
+                    except tk.TclError:
+                        pass
+        for attr in ("_restart_tip_win", "_hide_tip_win"):
             dlg = getattr(self, attr, None)
             if dlg is not None:
                 try:
                     if dlg.winfo_exists():
-                        close_fn = getattr(dlg, "_close", None)
-                        if callable(close_fn):
-                            close_fn()
-                        else:
-                            dlg.destroy()
+                        dlg.destroy()
                 except tk.TclError:
                     pass
                 setattr(self, attr, None)
@@ -291,6 +308,9 @@ class EditPanel(tk.Frame):
 
     def _wheel(self, e):
         try:
+            top = self.view._top_view()
+            if top is not None and top["frame"] is not self:
+                return
             if not e.delta or e.widget.winfo_toplevel() is not self.view.root:
                 return                             # pop-up dialogs handle their own scrolling
             self.view._touch()
@@ -715,8 +735,49 @@ class EditPanel(tk.Frame):
             self.schedule_resize,
             self._removed,
             on_alerts_changed=self.refresh,
+            on_open_alert=self._open_alert_panel,
         )
         self.editor.pack(fill="x", pady=(1, 4))
+
+    def _open_alert_panel(self, symbol, alert, done, draft):
+        ed = self.editor
+
+        def _fit(p):
+            self.view._fit_panel(p, min_w=460, min_h=240, max_w_ratio=0.92, max_h_ratio=0.88)
+
+        def _on_size():
+            top = self.view._top_view()
+            if top is not None and top["frame"] is panel:
+                _fit(panel)
+
+        panel = AlertEditorPanel(
+            self.view.root,
+            self.ctrl,
+            symbol,
+            alert,
+            done,
+            stock_override=draft,
+            on_close=lambda: self.view._pop_view("alert_editor"),
+            back_label="← Edit Mode",
+            show_header_back=True,
+            on_size_change=_on_size,
+        )
+
+        def _cleanup():
+            panel.cleanup()
+            if ed is not None and getattr(ed, "_alert_dlg", None) is panel:
+                ed._alert_dlg = None
+
+        self.view._push_view(
+            "alert_editor",
+            panel,
+            fit_fn=lambda: _fit(panel),
+            cleanup_fn=_cleanup,
+            escape_fn=panel.handle_escape,
+            wheel_fn=panel.on_mousewheel,
+        )
+        self.view._touch()
+        return panel
 
     def _close(self):
         if self.editor is not None:
@@ -729,23 +790,89 @@ class EditPanel(tk.Frame):
         self.view._refresh_calendar_popout(force=True)
 
     # ---- header actions --------------------------------------------------------------------------
+    def _open_add_panel(self, initial_query: str = "", *, replace_existing: bool = False):
+        if self._add_dlg is not None:
+            try:
+                if self._add_dlg.winfo_exists():
+                    if replace_existing:
+                        self.view._pop_view_by_frame(self._add_dlg, hide_after=True)
+                    else:
+                        self._add_dlg.lift()
+                        self._add_dlg.focus_force()
+                        return self._add_dlg
+                else:
+                    self._add_dlg = None
+            except tk.TclError:
+                self._add_dlg = None
+
+        holder: list[AddStockPanel] = []
+
+        def _fit(p):
+            self.view._fit_panel(p, min_w=460, min_h=200, max_w_ratio=0.92, max_h_ratio=0.88)
+
+        def _on_size():
+            if not holder:
+                return
+            top = self.view._top_view()
+            if top is not None and top["frame"] is holder[0]:
+                _fit(holder[0])
+
+        panel = AddStockPanel(
+            self.view.root,
+            self.ctrl,
+            self._added,
+            initial_query=initial_query,
+            on_close=lambda: self.view._pop_view("add_stock"),
+            back_label="← Edit Mode",
+            show_header_back=True,
+            on_size_change=_on_size,
+        )
+        holder.append(panel)
+        if getattr(panel, "_closed", False) or not panel.winfo_exists():
+            try:
+                if panel.winfo_exists():
+                    panel.destroy()
+            except tk.TclError:
+                pass
+            self._add_dlg = None
+            return None
+
+        self._add_dlg = panel
+
+        def _cleanup():
+            panel.cleanup()
+            if self._add_dlg is panel:
+                self._add_dlg = None
+
+        self.view._push_view(
+            "add_stock",
+            panel,
+            fit_fn=lambda: _fit(panel),
+            cleanup_fn=_cleanup,
+            escape_fn=panel.handle_escape,
+            auto_focus=False,
+        )
+        self.view._touch()
+        return panel
+
     def _add(self):
         if not self.view._confirm_discard_unsaved():
             self.view._touch()
             return
-        if self._add_dlg is not None and self._add_dlg.winfo_exists():
-            self._add_dlg.lift()
-            self._add_dlg.focus_force()
-            return
-        dlg = AddStockDialog(self.view.root, self.ctrl, self._added)
-        if dlg.winfo_exists():
-            self._add_dlg = dlg
+        self._open_add_panel()
 
     def _added(self, symbol):
+        dlg = self._add_dlg
         self._add_dlg = None
+        if dlg is not None:
+            self.view._pop_view_by_frame(dlg, resume=False)
+        self.view._drain_above_edit(resume=False)
         self.open_symbol = symbol                  # open it so alerts can be added (blueprint 9.6 step 4)
-        self.rebuild()
-        self._scroll_to_symbol(symbol)
+        if self.winfo_exists():
+            self.pack(fill="both", expand=True)
+            self.rebuild()
+            self._scroll_to_symbol(symbol)
+            self._resize()
         self.view._refresh_calendar_popout(force=True)
 
     def _scroll_to_symbol(self, symbol: str) -> None:
@@ -768,25 +895,60 @@ class EditPanel(tk.Frame):
         self.refresh()
 
     def _open_settings(self, initial_tab: str = "general"):
+        self.view._touch()
         if self._settings_dlg is not None:
             try:
                 if self._settings_dlg.winfo_exists():
                     if hasattr(self._settings_dlg, "select_tab"):
                         self._settings_dlg.select_tab(initial_tab)
-                    self._settings_dlg.lift()
-                    self._settings_dlg.focus_force()
-                    return
+                    top = self.view._top_view()
+                    if top is not None and top["frame"] is self._settings_dlg:
+                        self._settings_dlg.lift()
+                        self._settings_dlg.focus_force()
+                        return
+                    self.view._pop_view_by_frame(self._settings_dlg, hide_after=True)
+                else:
+                    self._settings_dlg = None
             except tk.TclError:
-                pass
-        dlg = SettingsDialog(
+                self._settings_dlg = None
+
+        holder: list[SettingsPanel] = []
+
+        def _fit(p):
+            self.view._fit_panel(p, min_w=520, min_h=300, max_w_ratio=0.92, max_h_ratio=0.88, cap_h=720)
+
+        def _on_size():
+            if not holder:
+                return
+            top = self.view._top_view()
+            if top is not None and top["frame"] is holder[0]:
+                _fit(holder[0])
+
+        panel = SettingsPanel(
             self.view.root,
             self.ctrl,
-            place_anchor=self.view.root,
             initial_tab=initial_tab,
             on_test_alert=self._test_alert,
+            on_close=lambda: self.view._pop_view("settings"),
+            back_label="← Edit Mode",
+            show_header_back=True,
+            on_size_change=_on_size,
         )
-        if dlg.winfo_exists():
-            self._settings_dlg = dlg
+        holder.append(panel)
+        self._settings_dlg = panel
+
+        def _cleanup():
+            panel.cleanup()
+            if self._settings_dlg is panel:
+                self._settings_dlg = None
+
+        self.view._push_view(
+            "settings",
+            panel,
+            fit_fn=lambda: _fit(panel),
+            cleanup_fn=_cleanup,
+            wheel_fn=panel.on_mousewheel,
+        )
 
     def _open_help(self, initial_tab: str = "basics"):
         self.view._touch()
@@ -795,29 +957,60 @@ class EditPanel(tk.Frame):
                 if self._help_dlg.winfo_exists():
                     if hasattr(self._help_dlg, "select_tab"):
                         self._help_dlg.select_tab(initial_tab)
-                    self._help_dlg.lift()
-                    self._help_dlg.focus_force()
-                    return
+                    top = self.view._top_view()
+                    if top is not None and top["frame"] is self._help_dlg:
+                        self._help_dlg.lift()
+                        self._help_dlg.focus_force()
+                        return
+                    self.view._pop_view_by_frame(self._help_dlg, hide_after=True)
+                else:
+                    self._help_dlg = None
             except tk.TclError:
-                pass
-        dlg = HelpDialog(
+                self._help_dlg = None
+
+        holder: list[HelpPanel] = []
+
+        def _fit(p):
+            self.view._fit_panel(p, min_w=560, min_h=300, max_w_ratio=0.92, max_h_ratio=0.88, cap_h=640)
+
+        def _on_size():
+            if not holder:
+                return
+            top = self.view._top_view()
+            if top is not None and top["frame"] is holder[0]:
+                _fit(holder[0])
+
+        panel = HelpPanel(
             self.view.root,
             self.ctrl,
-            place_anchor=self.view.root,
             initial_tab=initial_tab,
             on_open_settings=self._open_settings_from_help,
+            on_close=lambda: self.view._pop_view("help"),
+            back_label="← Edit Mode",
+            show_header_back=True,
+            on_size_change=_on_size,
         )
-        if dlg.winfo_exists():
-            self._help_dlg = dlg
+        holder.append(panel)
+        self._help_dlg = panel
+
+        def _cleanup():
+            panel.cleanup()
+            if self._help_dlg is panel:
+                self._help_dlg = None
+
+        self.view._push_view(
+            "help",
+            panel,
+            fit_fn=lambda: _fit(panel),
+            cleanup_fn=_cleanup,
+            wheel_fn=panel.on_mousewheel,
+        )
 
     def _open_settings_from_help(self) -> None:
         if self._help_dlg is not None:
-            try:
-                if self._help_dlg.winfo_exists():
-                    self._help_dlg.destroy()
-            except tk.TclError:
-                pass
+            dlg = self._help_dlg
             self._help_dlg = None
+            self.view._pop_view_by_frame(dlg, resume=False)
         self._open_settings()
 
     def _test_alert(self):
@@ -884,6 +1077,9 @@ class EditPanel(tk.Frame):
         self._resize_job = None
         if not self.winfo_exists():
             return
+        top = self.view._top_view()
+        if top is not None and top["frame"] is not self:
+            return
         self.update_idletasks()
         try:                                       # height of the monitor the widget is actually on
             max_h = int(self.view.layer.work_area_size()[1] * 0.85)
@@ -934,6 +1130,8 @@ class WidgetView:
             )
         self.canvas.pack()
         self.panel = None
+        self._view_stack: list[dict] = []
+        self._view_wheel_bind_id = root.bind("<MouseWheel>", self._on_root_wheel, add="+")
         self._flash: dict = {}
         self._flash_jobs: set[str] = set()
         self._last_activity = time.monotonic()
@@ -972,10 +1170,10 @@ class WidgetView:
         self._tip_win: tk.Toplevel | None = None
         self._tip_lbl: tk.Label | None = None
         self.mini: MiniTrackerWindow | None = None
-        self.inbox_dlg: AlertInboxDialog | None = None
+        self.inbox_dlg: AlertInboxPanel | AlertInboxDialog | None = None
         self.calendar_panel: Optional[CalendarPanel] = None
         self.calendar_popout: Optional[CalendarPopoutWindow] = None
-        self._onboarding_dlg: FirstRunKeyDialog | None = None
+        self._onboarding_dlg: FirstRunKeyPanel | FirstRunKeyDialog | None = None
         self._pending_onboarding: bool = False
         self.hidden: bool = False
         self.moving: bool = False
@@ -1101,7 +1299,7 @@ class WidgetView:
             except tk.TclError:
                 self.calendar_popout = None
                 self._calendar_popout_wl_sig = None
-        if not self.editing and not self.in_calendar and (not self.hidden or self.peeking):
+        if not self.editing and not self.in_calendar and not self._view_stack and (not self.hidden or self.peeking):
             self.refresh(force=False)
 
     def _on_quote_changed(self) -> None:
@@ -1165,6 +1363,13 @@ class WidgetView:
         self._close_main_filter()
         if getattr(self, "_row_popover", None) is not None:
             self._row_popover.destroy()
+        if getattr(self, "_view_wheel_bind_id", None):
+            try:
+                self.root.unbind("<MouseWheel>", self._view_wheel_bind_id)
+            except tk.TclError:
+                pass
+            self._view_wheel_bind_id = None
+        self._pop_all_views(hide_after=True)
         if getattr(self, "_onboarding_dlg", None) is not None:
             try:
                 if self._onboarding_dlg.winfo_exists():
@@ -1250,14 +1455,303 @@ class WidgetView:
                     except Exception:
                         pass
 
+    # ---- view stack -------------------------------------------------------------------------------
+    def _prune_dead_views(self) -> None:
+        alive: list[dict] = []
+        for entry in self._view_stack:
+            fr = entry.get("frame")
+            try:
+                if fr is not None and fr.winfo_exists():
+                    alive.append(entry)
+                    continue
+            except tk.TclError:
+                pass
+            cleanup_fn = entry.get("cleanup_fn")
+            if callable(cleanup_fn):
+                try:
+                    cleanup_fn()
+                except Exception:
+                    pass
+        self._view_stack = alive
+
+    def _top_view(self) -> Optional[dict]:
+        self._prune_dead_views()
+        return self._view_stack[-1] if self._view_stack else None
+
+    def _has_view(self, kind: str) -> bool:
+        self._prune_dead_views()
+        return any(v["kind"] == kind for v in self._view_stack)
+
+    def _find_view(self, kind: str) -> Optional[dict]:
+        self._prune_dead_views()
+        for v in reversed(self._view_stack):
+            if v["kind"] == kind:
+                return v
+        return None
+
+    def _restore_canvas(self, *, hide_after: bool = False) -> None:
+        if not self._root_exists():
+            return
+        self.root.configure(bg=self.bg)
+        self.canvas.pack()
+        if not hide_after:
+            self.layer.set_interactive(False)
+            self.render()
+
+    def _fit_panel(
+        self,
+        frame: tk.Widget,
+        *,
+        min_w: int = 440,
+        min_h: int = 160,
+        max_w_ratio: float = 0.92,
+        max_h_ratio: float = 0.88,
+        pad_w: int = 8,
+        pad_h: int = 8,
+        cap_h: int | None = None,
+    ) -> None:
+        if not self._root_exists() or frame is None:
+            return
+        try:
+            if not frame.winfo_exists():
+                return
+            top = self._top_view()
+            if top is not None and top["frame"] is not frame:
+                return
+            wl, wt, wr, wb = self._widget_work_area()
+            max_w = max(360, int((wr - wl) * max_w_ratio))
+            max_h = max(240, int((wb - wt) * max_h_ratio))
+            if cap_h is not None:
+                max_h = min(max_h, int(cap_h))
+            sync_fn = getattr(frame, "sync_scroll_viewport", None)
+            if callable(sync_fn):
+                sync_fn(max(120, max_h - 140))
+            self.root.update_idletasks()
+            pref_fn = getattr(frame, "preferred_size", None)
+            if callable(pref_fn):
+                try:
+                    req_w, req_h = pref_fn()
+                except Exception:
+                    req_w = int(frame.winfo_reqwidth() or min_w)
+                    req_h = int(frame.winfo_reqheight() or min_h)
+            else:
+                req_w = int(frame.winfo_reqwidth() or min_w)
+                req_h = int(frame.winfo_reqheight() or min_h)
+            if callable(sync_fn) and req_h + pad_h > max_h:
+                chrome = max(140, 140 + (req_h + pad_h - max_h))
+                sync_fn(max(100, max_h - chrome))
+                self.root.update_idletasks()
+                req_w = int(frame.winfo_reqwidth() or min_w)
+                req_h = int(frame.winfo_reqheight() or min_h)
+            w = min(max_w, max(min(min_w, max_w), int(req_w) + pad_w))
+            h = min(max_h, max(min(min_h, max_h), int(req_h) + pad_h))
+            self.layer.fit(w, h)
+        except tk.TclError:
+            pass
+
+    def _push_view(
+        self,
+        kind: str,
+        frame: tk.Widget,
+        *,
+        fit_fn: Callable | None = None,
+        cleanup_fn: Callable | None = None,
+        escape_fn: Optional[Callable[[], bool]] = None,
+        wheel_fn: Optional[Callable] = None,
+        on_resume_fn: Optional[Callable] = None,
+        auto_focus: bool = True,
+    ) -> dict:
+        self._prune_dead_views()
+        if not self._view_stack:
+            self.hide_tooltip()
+            self._hide_row_popover()
+            self._close_main_filter()
+            self.layer.set_interactive(True)
+            self.canvas.pack_forget()
+            self.root.configure(bg=BG)
+        else:
+            prev = self._view_stack[-1]
+            try:
+                prev["frame"].pack_forget()
+            except tk.TclError:
+                pass
+        entry = {
+            "kind": kind,
+            "frame": frame,
+            "fit_fn": fit_fn,
+            "cleanup_fn": cleanup_fn,
+            "escape_fn": escape_fn,
+            "wheel_fn": wheel_fn,
+            "on_resume_fn": on_resume_fn,
+        }
+        self._view_stack.append(entry)
+        frame.pack(fill="both", expand=True)
+        if callable(fit_fn):
+            fit_fn()
+        if auto_focus:
+            try:
+                cur_focus = self.root.focus_get()
+                in_frame = False
+                w = cur_focus
+                while w is not None:
+                    if w is frame:
+                        in_frame = True
+                        break
+                    w = getattr(w, "master", None)
+                if not in_frame:
+                    frame.focus_set()
+            except tk.TclError:
+                pass
+        return entry
+
+    def _finish_pop(self, entry: dict, *, was_top: bool, hide_after: bool, resume: bool) -> None:
+        cleanup_fn = entry.get("cleanup_fn")
+        if callable(cleanup_fn):
+            try:
+                cleanup_fn()
+            except Exception:
+                pass
+        fr = entry.get("frame")
+        if fr is not None:
+            try:
+                if fr.winfo_exists():
+                    fr.destroy()
+            except tk.TclError:
+                pass
+        if not resume:
+            return
+        self._prune_dead_views()
+        if not was_top and self._view_stack:
+            return
+        if self._view_stack:
+            nxt = self._view_stack[-1]
+            try:
+                if nxt["frame"].winfo_exists():
+                    nxt["frame"].pack(fill="both", expand=True)
+                    if callable(nxt.get("on_resume_fn")):
+                        nxt["on_resume_fn"]()
+                    if callable(nxt.get("fit_fn")):
+                        nxt["fit_fn"]()
+            except tk.TclError:
+                pass
+        elif not hide_after and not self.moving:
+            self._restore_canvas(hide_after=False)
+        elif hide_after and not self.moving and self._root_exists():
+            self.root.configure(bg=self.bg)
+            self.canvas.pack()
+
+    def _pop_view(self, kind: str | None = None, *, hide_after: bool = False, resume: bool = True) -> Optional[dict]:
+        if not self._view_stack:
+            return None
+        idx = None
+        if kind is None:
+            idx = len(self._view_stack) - 1
+        else:
+            for i in range(len(self._view_stack) - 1, -1, -1):
+                if self._view_stack[i]["kind"] == kind:
+                    idx = i
+                    break
+        if idx is None:
+            return None
+        was_top = (idx == len(self._view_stack) - 1)
+        entry = self._view_stack.pop(idx)
+        self._finish_pop(entry, was_top=was_top, hide_after=hide_after, resume=resume)
+        return entry
+
+    def _pop_view_by_frame(self, frame: tk.Widget, *, hide_after: bool = False, resume: bool = True) -> bool:
+        for i in range(len(self._view_stack) - 1, -1, -1):
+            if self._view_stack[i]["frame"] is frame:
+                was_top = (i == len(self._view_stack) - 1)
+                entry = self._view_stack.pop(i)
+                self._finish_pop(entry, was_top=was_top, hide_after=hide_after, resume=resume)
+                return True
+        return False
+
+    def _close_floating_edit_dialogs(self) -> None:
+        for w in list(self.root.winfo_children()):
+            if isinstance(w, _EDIT_DIALOG_TYPES):
+                try:
+                    close_fn = getattr(w, "_close", None)
+                    if callable(close_fn):
+                        close_fn()
+                    else:
+                        w.destroy()
+                except tk.TclError:
+                    pass
+
+    def _drain_above_edit(self, *, resume: bool = True) -> bool:
+        """Pop any views stacked above 'edit' (top-to-bottom), optionally resuming EditPanel."""
+        self._prune_dead_views()
+        edit_idx = None
+        for i in range(len(self._view_stack) - 1, -1, -1):
+            if self._view_stack[i]["kind"] == "edit":
+                edit_idx = i
+                break
+        if edit_idx is None:
+            return False
+        if len(self._view_stack) - 1 > edit_idx:
+            while len(self._view_stack) - 1 > edit_idx:
+                entry = self._view_stack.pop()
+                self._finish_pop(entry, was_top=True, hide_after=True, resume=False)
+        if resume and self._view_stack:
+            nxt = self._view_stack[-1]
+            try:
+                if nxt["frame"].winfo_exists():
+                    nxt["frame"].pack(fill="both", expand=True)
+                    if callable(nxt.get("on_resume_fn")):
+                        nxt["on_resume_fn"]()
+                    if callable(nxt.get("fit_fn")):
+                        nxt["fit_fn"]()
+            except tk.TclError:
+                pass
+        return True
+
+    def _pop_all_views(self, *, hide_after: bool = False) -> None:
+        self._close_floating_edit_dialogs()
+        while self._view_stack:
+            entry = self._view_stack.pop()
+            self._finish_pop(entry, was_top=True, hide_after=True, resume=False)
+        if self._idle_job is not None and not self.moving:
+            try:
+                self.root.after_cancel(self._idle_job)
+            except tk.TclError:
+                pass
+            self._idle_job = None
+        if not hide_after and not self.moving:
+            self._restore_canvas(hide_after=False)
+        elif hide_after and not self.moving and self._root_exists():
+            self.root.configure(bg=self.bg)
+            self.canvas.pack()
+
+    def _on_root_wheel(self, e) -> None:
+        top = self._top_view()
+        if top is None or top["kind"] == "edit":
+            return
+        try:
+            if e.widget.winfo_toplevel() is not self.root:
+                return
+        except (tk.TclError, AttributeError, KeyError):
+            return
+        self._touch()
+        wfn = top.get("wheel_fn")
+        if callable(wfn):
+            wfn(e)
+
+    def _edit_escape(self) -> bool:
+        if self.panel is not None and getattr(self.panel, "_reordering", False):
+            self.panel.cancel_reorder_drag()
+            return True
+        self.exit_edit()
+        return True
+
     # ---- normal view -------------------------------------------------------------------------------
     @property
     def editing(self) -> bool:
-        return self.panel is not None
+        return self.panel is not None and self._has_view("edit")
 
     @property
     def in_calendar(self) -> bool:
-        return self.calendar_panel is not None
+        return self.calendar_panel is not None and self._has_view("calendar")
 
     @property
     def calendar_popout_open(self) -> bool:
@@ -1374,7 +1868,7 @@ class WidgetView:
         self._active_tick_flashes()
         if self._tick_flash:
             self._schedule_tick_flash_clear()
-        if not self.editing and not self.moving and (not self.hidden or self.peeking):
+        if not self.editing and not self.moving and not self._view_stack and (not self.hidden or self.peeking):
             self.refresh(force=True)
 
     def _update_tick_flashes(self, rows, active_sess: str) -> None:
@@ -1645,6 +2139,8 @@ class WidgetView:
             except tk.TclError:
                 self.calendar_panel = None
                 self._calendar_panel_sig = None
+        elif self._view_stack:
+            pass
         else:
             if not force:
                 now = self.now_fn()
@@ -1955,7 +2451,7 @@ class WidgetView:
 
     def render(self) -> tuple:
         """Draw the corner status strip and stock rows, then fit the window. Returns (width, height)."""
-        if self.editing or self.in_calendar or (self.hidden and not self.peeking):
+        if self._view_stack or self.editing or self.in_calendar or (self.hidden and not self.peeking):
             return (0, 0)
         now = self.now_fn()
         c, lk, f, fb = self.canvas, self.look, self.f, self.fb
@@ -2338,27 +2834,69 @@ class WidgetView:
     def open_alert_inbox(self) -> None:
         if self.hidden:
             self.set_hidden(False)
+        if self.moving:
+            self.exit_move_mode()
         self.hide_tooltip()
         self._hide_row_popover()
         if self.inbox_dlg is not None:
             try:
                 if self.inbox_dlg.winfo_exists():
                     self.inbox_dlg.refresh()
-                    self.inbox_dlg.lift()
-                    self.inbox_dlg.focus_force()
-                    return
+                    top = self._top_view()
+                    if top is not None and top["frame"] is self.inbox_dlg:
+                        self.inbox_dlg.lift()
+                        self.inbox_dlg.focus_force()
+                        return
+                    self._pop_view_by_frame(self.inbox_dlg, resume=False)
+                else:
+                    self.inbox_dlg = None
             except tk.TclError:
-                pass
-            self.inbox_dlg = None
-        anchor = self.mini if (self.mini_open and self.mini.winfo_viewable()) else self.root
-        self.inbox_dlg = AlertInboxDialog(
+                self.inbox_dlg = None
+        if not self.editing and self.in_calendar:
+            self.exit_calendar()
+        if self._has_view("onboarding"):
+            self._pop_view("onboarding", resume=False)
+        _BACK_LABELS = {
+            "edit": "← Edit Mode",
+            "settings": "← Settings",
+            "help": "← Help",
+            "add_stock": "← Add Stock",
+            "alert_editor": "← Alert Editor",
+            "calendar": "← Calendar",
+        }
+        top_now = self._top_view()
+        back_label = _BACK_LABELS.get(top_now["kind"], "← Stocks") if top_now is not None else "← Stocks"
+        holder: list[AlertInboxPanel] = []
+        panel = AlertInboxPanel(
             self.root,
             self.ctrl,
             on_edit_rule=self.open_alert_editor,
             on_change=self.refresh,
-            place_anchor=anchor,
             on_open_chart=self.open_chart,
+            on_close=lambda: self._pop_view("inbox"),
+            back_label=back_label,
+            show_header_back=True,
         )
+        holder.append(panel)
+        self.inbox_dlg = panel
+
+        def _cleanup():
+            panel.cleanup()
+            if self.inbox_dlg is panel:
+                self.inbox_dlg = None
+
+        self._push_view(
+            "inbox",
+            panel,
+            fit_fn=lambda: self._fit_panel(panel, min_w=540, min_h=200, max_w_ratio=0.92, max_h_ratio=0.88, cap_h=560),
+            cleanup_fn=_cleanup,
+            wheel_fn=panel.on_mousewheel,
+        )
+        try:
+            panel.focus_force()
+        except tk.TclError:
+            pass
+        self._touch()
 
     def open_chart(self, symbol: str) -> str | None:
         fn = getattr(self.ctrl, "open_chart", None)
@@ -2454,7 +2992,7 @@ class WidgetView:
             self.root.attributes("-transparentcolor", TRANSPARENT_KEY if self.transparent else "")
         except tk.TclError:
             pass
-        if self.editing or self.in_calendar:
+        if bool(self._view_stack):
             self.root.configure(bg=BG)
         elif self.moving:
             move_bg = BG if self.transparent else self.bg
@@ -2496,7 +3034,7 @@ class WidgetView:
                 except tk.TclError:
                     pass
         self._last_render_sig = None
-        if not self.editing and not self.in_calendar and (not self.hidden or self.peeking):
+        if not self._view_stack and not self.editing and not self.in_calendar and (not self.hidden or self.peeking):
             self.render()
 
     def open_api_key_onboarding(self) -> None:
@@ -2509,25 +3047,88 @@ class WidgetView:
         if self._onboarding_dlg is not None:
             try:
                 if self._onboarding_dlg.winfo_exists():
-                    self._onboarding_dlg.lift()
-                    self._onboarding_dlg.focus_force()
-                    return
+                    top = self._top_view()
+                    if top is not None and top["frame"] is self._onboarding_dlg:
+                        self._onboarding_dlg.lift()
+                        self._onboarding_dlg.focus_force()
+                        return
+                    self._pop_view_by_frame(self._onboarding_dlg, resume=False)
+                else:
+                    self._onboarding_dlg = None
             except tk.TclError:
-                pass
-            self._onboarding_dlg = None
-        dlg = FirstRunKeyDialog(self.root, self.ctrl, place_anchor=self.root)
-        if dlg.winfo_exists():
-            self._onboarding_dlg = dlg
+                self._onboarding_dlg = None
+        panel = FirstRunKeyPanel(
+            self.root,
+            self.ctrl,
+            on_close=lambda: self._pop_view("onboarding"),
+        )
+        self._onboarding_dlg = panel
+
+        def _cleanup():
+            panel.cleanup()
+            if self._onboarding_dlg is panel:
+                self._onboarding_dlg = None
+
+        self._push_view(
+            "onboarding",
+            panel,
+            fit_fn=lambda: self._fit_panel(panel, min_w=420, min_h=180, max_w_ratio=0.92, max_h_ratio=0.88, cap_h=560),
+            cleanup_fn=_cleanup,
+            auto_focus=False,
+        )
 
     def open_alert_editor(self, symbol: str, alert_id: str = "") -> None:
+        if self.editing and self.panel is not None and self.panel.open_symbol and self.panel.open_symbol != symbol:
+            if not self._confirm_discard_unsaved():
+                self._touch()
+                return
         if self.inbox_dlg is not None:
+            dlg = self.inbox_dlg
+            self.inbox_dlg = None
+            if not self._pop_view_by_frame(dlg, resume=False):
+                try:
+                    if dlg.winfo_exists():
+                        dlg.destroy()
+                except tk.TclError:
+                    pass
+        # Fast path: reuse an already-stacked AlertEditorPanel for the exact same (symbol, alert_id)
+        if (
+            alert_id
+            and self.editing
+            and self.panel is not None
+            and self.panel.open_symbol == symbol
+            and self.panel.editor is not None
+            and self.panel.editor.winfo_exists()
+            and getattr(self.panel.editor, "_alert_dlg", None) is not None
+        ):
+            cur_ad = self.panel.editor._alert_dlg
             try:
-                if self.inbox_dlg.winfo_exists():
-                    self.inbox_dlg.destroy()
+                if cur_ad.winfo_exists() and cur_ad.existing is not None and cur_ad.existing.id == alert_id:
+                    ad_idx = next(
+                        (i for i in range(len(self._view_stack) - 1, -1, -1) if self._view_stack[i]["frame"] is cur_ad),
+                        None,
+                    )
+                    if ad_idx is not None:
+                        while len(self._view_stack) - 1 > ad_idx:
+                            entry = self._view_stack.pop()
+                            self._finish_pop(entry, was_top=True, hide_after=True, resume=False)
+                        cur_ad.pack(fill="both", expand=True)
+                        fit_fn = self._view_stack[ad_idx].get("fit_fn")
+                        if callable(fit_fn):
+                            fit_fn()
+                        try:
+                            cur_ad.lift()
+                            cur_ad.focus_force()
+                        except tk.TclError:
+                            pass
+                        self._touch()
+                        return
             except tk.TclError:
                 pass
-            self.inbox_dlg = None
+        if self.editing:
+            self._drain_above_edit(resume=False)
         self.open_stock_editor(symbol)
+        opened_alert = False
         if (
             alert_id
             and self.panel is not None
@@ -2539,6 +3140,13 @@ class WidgetView:
             alert = next((a for a in stock.alerts if a.id == alert_id), None) if stock else None
             if alert is not None:
                 self.panel.editor._open_alert(alert)
+                opened_alert = self._top_view() is not None and self._top_view()["kind"] == "alert_editor"
+        if not opened_alert and self.editing and self.panel is not None and self.panel.winfo_exists():
+            top = self._top_view()
+            if top is not None and top["frame"] is self.panel:
+                self.panel.pack(fill="both", expand=True)
+                self.panel.refresh()
+                self.panel._resize()
 
     def _on_calendar_enter(self, e) -> None:
         if self.moving:
@@ -2913,22 +3521,16 @@ class WidgetView:
         (self.exit_edit if self.editing else self.enter_edit)()
 
     def _fit_calendar_panel(self) -> None:
-        if self.calendar_panel is None or not self._root_exists():
+        if self.calendar_panel is None:
             return
-        try:
-            if not self.calendar_panel.winfo_exists():
-                return
-            self.root.update_idletasks()
-            wl, wt, wr, wb = self._widget_work_area()
-            max_w = max(560, int((wr - wl) * 0.92))
-            max_h = max(360, int((wb - wt) * 0.88))
-            req_w = int(self.calendar_panel.winfo_reqwidth() or 720)
-            req_h = int(self.calendar_panel.winfo_reqheight() or 580)
-            w = min(max_w, max(700, req_w + 8))
-            h = min(max_h, max(560, min(680, req_h + 8)))
-            self.layer.fit(w, h)
-        except tk.TclError:
-            pass
+        self._fit_panel(
+            self.calendar_panel,
+            min_w=700,
+            min_h=560,
+            max_w_ratio=0.92,
+            max_h_ratio=0.88,
+            cap_h=680,
+        )
 
     def toggle_calendar(self) -> None:
         if self.in_calendar:
@@ -2953,35 +3555,37 @@ class WidgetView:
             return
         if self.in_calendar:
             return
-        self.hide_tooltip()
-        self._hide_row_popover()
-        self._close_main_filter()
-        self.layer.set_interactive(True)
-        self.canvas.pack_forget()
-        self.root.configure(bg=BG)
-        try:
-            self.calendar_panel = CalendarPanel(
-                self.root,
-                self.ctrl,
-                on_back=self.exit_calendar,
-                on_popout=self.popout_calendar,
-                on_open_chart=self.open_chart,
-                on_edit_stock=self.open_stock_editor,
-                on_add_stock=self.open_add_stock_prefilled,
-                now_fn=self.now_fn,
-            )
-        except Exception:
-            self.calendar_panel = None
-            for w in list(self.root.winfo_children()):
-                if isinstance(w, CalendarPanel):
-                    w.destroy()
-            self.root.configure(bg=self.bg)
-            self.canvas.pack()
-            self.layer.set_interactive(False)
-            raise
-        self.calendar_panel.pack(fill="both", expand=True)
+        if self._has_view("onboarding"):
+            self._pop_view("onboarding", resume=False)
+        if self._has_view("inbox"):
+            self._pop_view("inbox", resume=False)
+        panel = CalendarPanel(
+            self.root,
+            self.ctrl,
+            on_back=self.exit_calendar,
+            on_popout=self.popout_calendar,
+            on_open_chart=self.open_chart,
+            on_edit_stock=self.open_stock_editor,
+            on_add_stock=self.open_add_stock_prefilled,
+            now_fn=self.now_fn,
+        )
+        self.calendar_panel = panel
         self._calendar_panel_sig = self._calendar_sync_sig()
-        self._fit_calendar_panel()
+
+        def _cleanup():
+            if callable(getattr(panel, "cleanup", None)):
+                panel.cleanup()
+            if self.calendar_panel is panel:
+                self.calendar_panel = None
+                self._calendar_panel_sig = None
+
+        self._push_view(
+            "calendar",
+            panel,
+            fit_fn=lambda: self._fit_panel(panel, min_w=700, min_h=560, max_w_ratio=0.92, max_h_ratio=0.88, cap_h=680),
+            cleanup_fn=_cleanup,
+            wheel_fn=getattr(panel, "on_mousewheel", None),
+        )
         ref_fn = getattr(self.ctrl, "refresh_calendar", None)
         if callable(ref_fn):
             try:
@@ -2993,21 +3597,10 @@ class WidgetView:
         if not self.in_calendar:
             return
         panel = self.calendar_panel
-        self.calendar_panel = None
-        self._calendar_panel_sig = None
         if panel is not None:
-            try:
-                if callable(getattr(panel, "cleanup", None)):
-                    panel.cleanup()
-                if panel.winfo_exists():
-                    panel.destroy()
-            except tk.TclError:
-                pass
-        self.root.configure(bg=self.bg)
-        self.canvas.pack()
-        if not hide_after:
-            self.layer.set_interactive(False)
-            self.render()
+            self._pop_view_by_frame(panel, hide_after=hide_after)
+        else:
+            self._pop_view("calendar", hide_after=hide_after)
 
     def _on_calendar_popout_closed(self) -> None:
         self.calendar_popout = None
@@ -3058,17 +3651,9 @@ class WidgetView:
         if not self._confirm_discard_unsaved():
             self._touch()
             return
-        if self.panel._add_dlg is not None:
-            try:
-                if self.panel._add_dlg.winfo_exists():
-                    self.panel._add_dlg.destroy()
-            except tk.TclError:
-                pass
-            self.panel._add_dlg = None
-        dlg = AddStockDialog(self.root, self.ctrl, self.panel._added, initial_query=sym)
-        if dlg.winfo_exists():
-            self.panel._add_dlg = dlg
-        self._touch()
+        self._drain_above_edit(resume=False)
+        if self.panel._open_add_panel(initial_query=sym, replace_existing=True) is None:
+            self._drain_above_edit(resume=True)
 
     def enter_edit(self):
         if self.moving:
@@ -3079,24 +3664,34 @@ class WidgetView:
             return
         if self.hidden:
             self.set_hidden(False)
-        self.hide_tooltip()
-        self._hide_row_popover()
-        self._close_main_filter()
-        self.layer.set_interactive(True)
-        self.canvas.pack_forget()
-        self.root.configure(bg=BG)
-        try:
-            self.panel = EditPanel(self)
-        except Exception:                          # don't leave a blank, stuck window behind
-            self.panel = None
-            for w in list(self.root.winfo_children()):
-                if isinstance(w, EditPanel):
-                    w.destroy()
-            self.root.configure(bg=self.bg)
-            self.canvas.pack()
-            self.layer.set_interactive(False)
-            raise
-        self.panel.pack(fill="both", expand=True)
+        if self._has_view("onboarding"):
+            self._pop_view("onboarding", resume=False)
+        panel = EditPanel(self)
+        self.panel = panel
+
+        def _cleanup():
+            if self.panel is panel:
+                self.panel = None
+            if self._idle_job is not None and not self.moving:
+                try:
+                    self.root.after_cancel(self._idle_job)
+                except tk.TclError:
+                    pass
+                self._idle_job = None
+
+        def _resume():
+            if panel.winfo_exists():
+                panel.refresh()
+                panel._resize()
+
+        self._push_view(
+            "edit",
+            panel,
+            fit_fn=panel._resize,
+            cleanup_fn=_cleanup,
+            escape_fn=self._edit_escape,
+            on_resume_fn=_resume,
+        )
         self._touch()
         self._schedule_idle()
 
@@ -3122,22 +3717,33 @@ class WidgetView:
             return
         self.request_quit()
 
-    def _destroy_edit_panel(self) -> None:
-        for w in list(self.root.winfo_children()):
-            if isinstance(w, _EDIT_DIALOG_TYPES):
-                try:
-                    close_fn = getattr(w, "_close", None)
-                    if callable(close_fn):
-                        close_fn()
-                    else:
-                        w.destroy()
-                except tk.TclError:
-                    pass
-        if self.panel is not None:
-            self.panel.destroy()
+    def _destroy_edit_panel(self, *, hide_after: bool = False) -> None:
+        self._close_floating_edit_dialogs()
+        # Drain any subviews pushed above "edit" (top-to-bottom), then pop "edit" itself.
+        # Views pushed below "edit" (e.g. an independently opened Alerts Inbox) survive!
+        edit_idx = None
+        for i in range(len(self._view_stack) - 1, -1, -1):
+            if self._view_stack[i]["kind"] == "edit":
+                edit_idx = i
+                break
+        if edit_idx is not None:
+            while len(self._view_stack) - 1 > edit_idx:
+                entry = self._view_stack.pop()
+                self._finish_pop(entry, was_top=True, hide_after=True, resume=False)
+            edit_entry = self._view_stack.pop(edit_idx)
+            self._finish_pop(edit_entry, was_top=True, hide_after=hide_after, resume=not hide_after)
+        elif self.panel is not None:
+            p = self.panel
             self.panel = None
+            try:
+                p.destroy()
+            except tk.TclError:
+                pass
         if self._idle_job is not None:
-            self.root.after_cancel(self._idle_job)
+            try:
+                self.root.after_cancel(self._idle_job)
+            except tk.TclError:
+                pass
             self._idle_job = None
 
     def exit_edit(self, *, hide_after: bool = False, force: bool = False) -> bool:
@@ -3146,12 +3752,10 @@ class WidgetView:
         if not force and not self._confirm_discard_unsaved():
             self._touch()
             return False
-        self._destroy_edit_panel()
-        self.root.configure(bg=self.bg)
-        self.canvas.pack()
-        if not hide_after:
-            self.layer.set_interactive(False)          # back on the desktop layer
-            self.render()
+        self._destroy_edit_panel(hide_after=hide_after)
+        if hide_after and not self._view_stack and not self.moving and self._root_exists():
+            self.root.configure(bg=self.bg)
+            self.canvas.pack()
         return True
 
     def enter_move_mode(self) -> bool:
@@ -3168,9 +3772,9 @@ class WidgetView:
         self.hide_tooltip()
         self._hide_row_popover()
         self._close_main_filter()
-        was_editing = self.editing
-        if was_editing:
-            self._destroy_edit_panel()
+        had_stack = bool(self._view_stack)
+        if had_stack:
+            self._pop_all_views(hide_after=True)
         else:
             self.layer.set_interactive(True)
         self.moving = True
@@ -3443,14 +4047,17 @@ class WidgetView:
                 self._position_move_bar(sx, sy)
             self.exit_move_mode()
             return
-        if self.in_calendar and top is self.root:
-            self.exit_calendar()
+        if self._view_stack and top is self.root:
+            cur = self._top_view()
+            if cur is not None:
+                esc_fn = cur.get("escape_fn")
+                if callable(esc_fn) and esc_fn():
+                    return
+                if cur["kind"] == "edit":
+                    self.exit_edit()
+                else:
+                    self._pop_view(cur["kind"])
             return
-        if self.editing and top is self.root:
-            if self.panel is not None and getattr(self.panel, "_reordering", False):
-                self.panel.cancel_reorder_drag()
-                return
-            self.exit_edit()                        # Esc leaves immediately (or prompts if unsaved)
 
     def _return_key(self, event):
         if self._cleaned_up or not self._root_exists() or not self.moving:
@@ -3463,6 +4070,14 @@ class WidgetView:
             self.exit_move_mode()
 
     def _has_open_edit_dialog(self) -> bool:
+        self._prune_dead_views()
+        edit_idx = None
+        for i, entry in enumerate(self._view_stack):
+            if entry["kind"] == "edit":
+                edit_idx = i
+                break
+        if edit_idx is not None and edit_idx < len(self._view_stack) - 1:
+            return True
         containers = [self.root]
         if self.panel is not None:
             containers.append(self.panel)
@@ -3523,6 +4138,9 @@ class WidgetView:
             self._hide_row_popover()
             self._close_main_filter()
             self.hidden = True
+            # Intentional: Alt+Shift+H Privacy Hide uses force=True so the boss-key hides
+            # instantly without blocking on an unsaved-changes modal.
+            self._pop_all_views(hide_after=True)
             if self.inbox_dlg is not None:
                 try:
                     if self.inbox_dlg.winfo_exists():
@@ -3537,12 +4155,6 @@ class WidgetView:
                 except tk.TclError:
                     pass
                 self._onboarding_dlg = None
-            if self.in_calendar:
-                self.exit_calendar(hide_after=True)
-            if self.editing:
-                # Intentional: Alt+Shift+H Privacy Hide uses force=True so the boss-key hides
-                # instantly without blocking on an unsaved-changes modal.
-                self.exit_edit(hide_after=True, force=True)
             if self.moving:
                 self.exit_move_mode(hide_after=True)
             if self.mini_open:
@@ -3579,6 +4191,8 @@ class WidgetView:
     def open_stock_editor(self, symbol: str) -> None:
         if not self.editing:
             self.enter_edit()
+        else:
+            self._drain_above_edit(resume=True)
         if self.panel is not None and symbol in self.panel._rows:
             if self.panel.open_symbol != symbol:
                 self.panel.toggle(symbol)

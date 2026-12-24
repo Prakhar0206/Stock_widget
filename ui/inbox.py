@@ -1,4 +1,4 @@
-"""Unacknowledged Alerts Inbox UI (Item 6.1): clean dark-card dialog for missed live & offline alerts."""
+"""Unacknowledged Alerts Inbox UI (Item 6.1): clean dark-card panel and dialog wrapper."""
 from __future__ import annotations
 
 import tkinter as tk
@@ -65,8 +65,8 @@ def _format_price_line(rec: dict) -> str:
     return " · ".join(parts)
 
 
-class AlertInboxDialog(tk.Toplevel):
-    """Compact, scrollable dark-themed Inbox showing unacknowledged live & offline alerts."""
+class AlertInboxPanel(tk.Frame):
+    """Compact, scrollable dark-themed Inbox panel showing unacknowledged live & offline alerts."""
 
     def __init__(
         self,
@@ -74,35 +74,41 @@ class AlertInboxDialog(tk.Toplevel):
         ctrl,
         on_edit_rule: Optional[Callable[[str, str], None]] = None,
         on_change: Optional[Callable[[], None]] = None,
-        place_anchor=None,
         on_open_chart: Optional[Callable[[str], None]] = None,
+        on_close: Optional[Callable[[], None]] = None,
+        *,
+        back_label: str = "← Stocks",
+        show_header_back: bool = True,
     ):
         super().__init__(parent, bg=BG)
         self.ctrl = ctrl
         self._on_edit_rule = on_edit_rule
         self._on_change = on_change
         self._on_open_chart = on_open_chart or getattr(ctrl, "open_chart", None)
+        self._on_close = on_close
+        self._show_header_back = bool(show_header_back)
         self.cards: list[dict] = []
         self._price_refresh_job: Optional[str] = None
-
-        self.title("Alerts Inbox — Unacknowledged")
-        self.configure(bg=BG)
-        set_transient_if_mapped(self, parent)
-        try:
-            self.attributes("-topmost", True)
-        except tk.TclError:
-            pass
-        self.protocol("WM_DELETE_WINDOW", self._close)
-        self.bind("<Escape>", lambda _e: self._close())
+        self._refresh_target: Optional[Callable[[], None]] = None
+        self.btn_back: Optional[tk.Button] = None
 
         top = tk.Frame(self, bg=BG)
         top.pack(fill="x", padx=12, pady=(12, 8))
-        label(top, "🔔 Alerts Inbox", fg=FG, bold=True, bg=BG).pack(side="left")
-        self.lbl_summary = label(top, "", fg=MUTED, bg=BG)
-        self.lbl_summary.pack(side="left", padx=(10, 0))
-        button(top, "Close", self._close, bg=BTN).pack(side="right")
-        self.btn_ack_all = button(top, "✓ Acknowledge All", self._ack_all, bg="#166534")
-        self.btn_ack_all.pack(side="right", padx=(0, 8))
+        if self._show_header_back:
+            self.btn_back = button(top, back_label, self._close, bg=BTN)
+            self.btn_back.pack(side="left", padx=(0, 8))
+            label(top, "🔔 Alerts Inbox", fg=FG, bold=True, bg=BG).pack(side="left")
+            self.lbl_summary = label(top, "", fg=MUTED, bg=BG)
+            self.lbl_summary.pack(side="left", padx=(10, 0))
+            self.btn_ack_all = button(top, "✓ Acknowledge All", self._ack_all, bg="#166534")
+            self.btn_ack_all.pack(side="right")
+        else:
+            label(top, "🔔 Alerts Inbox", fg=FG, bold=True, bg=BG).pack(side="left")
+            self.lbl_summary = label(top, "", fg=MUTED, bg=BG)
+            self.lbl_summary.pack(side="left", padx=(10, 0))
+            button(top, "Close", self._close, bg=BTN).pack(side="right")
+            self.btn_ack_all = button(top, "✓ Acknowledge All", self._ack_all, bg="#166534")
+            self.btn_ack_all.pack(side="right", padx=(0, 8))
 
         self.wrap = tk.Frame(self, bg=BG)
         self.wrap.pack(fill="both", expand=True, padx=12, pady=(0, 12))
@@ -116,13 +122,23 @@ class AlertInboxDialog(tk.Toplevel):
         self.inner.bind("<Configure>", lambda _e: self._sync_scrollregion())
         self.canvas.bind("<Configure>", self._on_canvas_configure)
         self.bind("<MouseWheel>", self._on_wheel)
+        self.bind("<Destroy>", self._on_destroy, add="+")
 
         self.refresh()
-        place_near_widget(self, place_anchor or parent)
+
+    def _on_destroy(self, e) -> None:
+        if e.widget is self:
+            self.cleanup()
+
+    def preferred_size(self) -> tuple[int, int]:
+        """Return preferred (width, height) for embedding inside WidgetView."""
         try:
-            self.focus_force()
+            self.inner.update_idletasks()
+            req_h = int(self.inner.winfo_reqheight())
         except tk.TclError:
-            pass
+            req_h = 260
+        body_h = min(max(req_h, 140), 420)
+        return (564, body_h + 72)
 
     def _on_canvas_configure(self, e) -> None:
         self.canvas.itemconfigure(self._win_id, width=max(320, e.width))
@@ -167,26 +183,39 @@ class AlertInboxDialog(tk.Toplevel):
         except tk.TclError:
             pass
 
-    def _on_wheel(self, e) -> None:
-        if not e.delta:
-            return
+    def _on_wheel(self, e) -> str:
+        if not getattr(e, "delta", 0):
+            return "break"
         try:
+            if not self.winfo_exists():
+                return "break"
             if self.inner.winfo_reqheight() <= max(1, self.canvas.winfo_height()):
-                return
+                return "break"
             steps = int(-e.delta / 120) or (-1 if e.delta > 0 else 1)
             self.canvas.yview_scroll(steps, "units")
         except tk.TclError:
             pass
+        return "break"
 
-    def _close(self) -> None:
+    def on_mousewheel(self, e) -> str:
+        return self._on_wheel(e)
+
+    def cleanup(self) -> None:
         if getattr(self, "_price_refresh_job", None) is not None:
             try:
                 self.after_cancel(self._price_refresh_job)
             except tk.TclError:
                 pass
             self._price_refresh_job = None
+
+    def _close(self) -> None:
+        self.cleanup()
+        if callable(self._on_close):
+            self._on_close()
+            return
         try:
-            self.destroy()
+            if self.winfo_exists():
+                self.destroy()
         except tk.TclError:
             pass
 
@@ -209,14 +238,20 @@ class AlertInboxDialog(tk.Toplevel):
             except Exception:
                 pass
 
+    def _do_refresh(self) -> None:
+        if callable(self._refresh_target):
+            self._refresh_target()
+        else:
+            self.refresh()
+
     def _ack_one(self, event_id: str) -> None:
         if self.ctrl.acknowledge_alert(event_id):
-            self.refresh()
+            self._do_refresh()
             self._notify_parent()
 
     def _ack_all(self) -> None:
         if self.ctrl.acknowledge_all_alerts("all"):
-            self.refresh()
+            self._do_refresh()
             self._notify_parent()
 
     def _rearm(self, symbol: str, alert_id: str) -> None:
@@ -226,7 +261,7 @@ class AlertInboxDialog(tk.Toplevel):
             if self.winfo_exists():
                 self.lbl_summary.config(text=str(exc) or "Could not re-arm alert.", fg=RED)
             return
-        self.refresh()
+        self._do_refresh()
         self._notify_parent()
 
     def _edit_rule(self, symbol: str, alert_id: str) -> None:
@@ -245,7 +280,7 @@ class AlertInboxDialog(tk.Toplevel):
         cur_ids = [c.get("event_id") for c in self.cards]
         new_ids = [r.get("event_id") for r in records]
         if cur_ids != new_ids:
-            self.refresh()
+            self._do_refresh()
             return
         by_id = {r.get("event_id"): r for r in records if r.get("event_id")}
         for card_info in self.cards:
@@ -259,7 +294,7 @@ class AlertInboxDialog(tk.Toplevel):
                 or bool(rec.get("can_rearm")) != bool(old_rec.get("can_rearm"))
                 or bool(rec.get("rule_exists")) != bool(old_rec.get("rule_exists"))
             ):
-                self.refresh()
+                self._do_refresh()
                 return
             card_info["rec"] = rec
             lbl = card_info.get("price_lbl")
@@ -413,3 +448,135 @@ class AlertInboxDialog(tk.Toplevel):
             "buttons": btns,
             "rec": rec,
         })
+
+
+class AlertInboxDialog(tk.Toplevel):
+    """Thin Toplevel wrapper around AlertInboxPanel for backwards compatibility."""
+
+    def __init__(
+        self,
+        parent,
+        ctrl,
+        on_edit_rule: Optional[Callable[[str, str], None]] = None,
+        on_change: Optional[Callable[[], None]] = None,
+        place_anchor=None,
+        on_open_chart: Optional[Callable[[str], None]] = None,
+    ):
+        super().__init__(parent, bg=BG)
+        self._closing = False
+        self.title("Alerts Inbox — Unacknowledged")
+        self.configure(bg=BG)
+        set_transient_if_mapped(self, parent)
+        try:
+            self.attributes("-topmost", True)
+        except tk.TclError:
+            pass
+        self.protocol("WM_DELETE_WINDOW", self._close)
+        self.bind("<Escape>", lambda _e: self._close())
+
+        self.panel = AlertInboxPanel(
+            self,
+            ctrl,
+            on_edit_rule=on_edit_rule,
+            on_change=on_change,
+            on_open_chart=on_open_chart,
+            on_close=self._close,
+            show_header_back=False,
+        )
+        self.panel._refresh_target = lambda: self.refresh()
+        self.panel.pack(fill="both", expand=True)
+        self.bind("<MouseWheel>", self.panel._on_wheel)
+        self.bind("<Destroy>", self._on_destroy, add="+")
+
+        place_near_widget(self, place_anchor or parent)
+        try:
+            self.focus_force()
+        except tk.TclError:
+            pass
+
+    def _on_destroy(self, e) -> None:
+        if e.widget is self:
+            panel = self.__dict__.get("panel")
+            if panel is not None:
+                panel.cleanup()
+
+    def __getattr__(self, name: str):
+        panel = self.__dict__.get("panel")
+        if panel is not None:
+            return getattr(panel, name)
+        raise AttributeError(f"{type(self).__name__!r} object has no attribute {name!r}")
+
+    @property
+    def cards(self):
+        return self.panel.cards
+
+    @property
+    def lbl_summary(self):
+        return self.panel.lbl_summary
+
+    @property
+    def btn_ack_all(self):
+        return self.panel.btn_ack_all
+
+    @property
+    def canvas(self):
+        return self.panel.canvas
+
+    @property
+    def sb(self):
+        return self.panel.sb
+
+    @property
+    def inner(self):
+        return self.panel.inner
+
+    @property
+    def _price_refresh_job(self):
+        return self.panel._price_refresh_job
+
+    def refresh(self) -> None:
+        self.panel.refresh()
+
+    def refresh_prices(self) -> None:
+        self.panel.refresh_prices()
+
+    def schedule_refresh_prices(self) -> None:
+        self.panel.schedule_refresh_prices()
+
+    def _ack_one(self, event_id: str) -> None:
+        self.panel._ack_one(event_id)
+
+    def _ack_all(self) -> None:
+        self.panel._ack_all()
+
+    def _rearm(self, symbol: str, alert_id: str) -> None:
+        self.panel._rearm(symbol, alert_id)
+
+    def _edit_rule(self, symbol: str, alert_id: str) -> None:
+        self.panel._edit_rule(symbol, alert_id)
+
+    def _open_chart(self, symbol: str) -> None:
+        self.panel._open_chart(symbol)
+
+    def _on_wheel(self, e) -> str:
+        return self.panel._on_wheel(e)
+
+    def on_mousewheel(self, e) -> str:
+        return self.panel.on_mousewheel(e)
+
+    def cleanup(self) -> None:
+        panel = self.__dict__.get("panel")
+        if panel is not None:
+            panel._refresh_target = None
+            panel.cleanup()
+
+    def _close(self) -> None:
+        if self._closing:
+            return
+        self._closing = True
+        self.cleanup()
+        try:
+            if self.winfo_exists():
+                self.destroy()
+        except tk.TclError:
+            pass

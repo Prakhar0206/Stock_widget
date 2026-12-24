@@ -20,8 +20,8 @@ from providers.mock import MockProvider
 from store import Store
 from test_config_store import EXAMPLE, write
 from ui.common import TkTimers
-from ui.help import HelpDialog
-from ui.settings import SettingsDialog
+from ui.help import HelpDialog, HelpPanel
+from ui.settings import SettingsDialog, SettingsPanel
 from ui.widget import WidgetView
 
 T0 = datetime(2026, 10, 14, 15, 0, tzinfo=timezone.utc)
@@ -70,23 +70,30 @@ def _collect_texts(widget) -> list[str]:
     return out
 
 
-def _assert_no_clipped_labels(dlg: HelpDialog, root: tk.Tk) -> None:
-    dlg.deiconify()
+def _assert_no_clipped_labels(dlg: HelpDialog | HelpPanel, root: tk.Tk) -> None:
+    if isinstance(dlg, tk.Toplevel):
+        dlg.deiconify()
+    else:
+        root.deiconify()
     root.update()
-    for tab_key in ("basics", "controls", "sessions"):
-        dlg.select_tab(tab_key)
-        root.update_idletasks()
-        assert dlg.winfo_reqheight() <= 600
-        frame = dlg._tab_frames[tab_key]
-        for card in frame.winfo_children():
-            for child in card.winfo_children():
-                if isinstance(child, tk.Frame):
-                    for cell in child.winfo_children():
-                        if isinstance(cell, tk.Label):
-                            assert cell.winfo_width() >= cell.winfo_reqwidth(), (
-                                f"Clipped label on {tab_key}: {cell.cget('text')!r} "
-                                f"width={cell.winfo_width()} < reqwidth={cell.winfo_reqwidth()}"
-                            )
+    try:
+        for tab_key in ("basics", "controls", "sessions"):
+            dlg.select_tab(tab_key)
+            root.update_idletasks()
+            assert dlg.winfo_reqheight() <= 600
+            frame = dlg._tab_frames[tab_key]
+            for card in frame.winfo_children():
+                for child in card.winfo_children():
+                    if isinstance(child, tk.Frame):
+                        for cell in child.winfo_children():
+                            if isinstance(cell, tk.Label):
+                                assert cell.winfo_width() >= cell.winfo_reqwidth(), (
+                                    f"Clipped label on {tab_key}: {cell.cget('text')!r} "
+                                    f"width={cell.winfo_width()} < reqwidth={cell.winfo_reqwidth()}"
+                                )
+    finally:
+        if not isinstance(dlg, tk.Toplevel):
+            root.withdraw()
 
 
 def test_edit_panel_help_button_opens_3_tab_guide_and_reuses_window(tmp_path):
@@ -103,7 +110,7 @@ def test_edit_panel_help_button_opens_3_tab_guide_and_reuses_window(tmp_path):
         view.panel.btn_help.invoke()
         root.update_idletasks()
         dlg = view.panel._help_dlg
-        assert isinstance(dlg, HelpDialog) and dlg.winfo_exists()
+        assert isinstance(dlg, HelpPanel) and dlg.winfo_exists()
         assert dlg._active_tab == "basics"
         assert dlg._tab_frames["basics"].winfo_manager() == "pack"
         assert dlg._tab_frames["controls"].winfo_manager() == ""
@@ -159,8 +166,10 @@ def test_help_dialog_pauses_idle_exit_closes_on_escape_and_exits_with_edit_mode(
         dlg2 = view.panel._help_dlg
         assert dlg2 is not None and dlg2.winfo_exists()
 
-        # Simulate Escape key handler on HelpDialog
-        dlg2.event_generate("<Escape>")
+        # Simulate Escape key handler on View Stack with HelpPanel on top
+        ev = tk.Event()
+        ev.widget = dlg2
+        view._escape(ev)
         root.update_idletasks()
         assert not dlg2.winfo_exists()
 
@@ -227,7 +236,7 @@ def test_help_dialog_footer_actions_and_content_coverage(tmp_path):
         help_dlg.btn_open_settings.invoke()
         root.update_idletasks()
         assert not help_dlg.winfo_exists()
-        assert isinstance(view.panel._settings_dlg, SettingsDialog)
+        assert isinstance(view.panel._settings_dlg, SettingsPanel)
         assert view.panel._settings_dlg.winfo_exists()
     finally:
         root.destroy()

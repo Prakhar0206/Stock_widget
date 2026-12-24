@@ -41,7 +41,7 @@ from providers.base import NetworkFailure, ProviderError, RateLimited
 from scheduler import Scheduler
 from store import Store, atomic_write_text
 from ui.common import TkTimers
-from ui.editor import AddStockDialog, AlertDialog, ChoiceDialog, StockEditor
+from ui.editor import AddStockDialog, AddStockPanel, AlertDialog, ChoiceDialog, StockEditor
 from ui.mini_tracker import MiniTrackerSettingsDialog, MiniTrackerWindow
 from ui.widget import IDLE_EDIT_S, WidgetView
 from watchlist import parse_alert, parse_stock, parse_watchlist
@@ -354,7 +354,7 @@ def test_h5_single_open_dialog_guards_and_cleanup(tmp_path, tk_root):
         assert dlg1 is not None and dlg1.winfo_exists()
         panel._add()
         assert panel._add_dlg is dlg1
-        assert len([w for w in tk_root.winfo_children() if isinstance(w, AddStockDialog)]) == 1
+        assert len([w for w in tk_root.winfo_children() if isinstance(w, AddStockPanel)]) == 1
 
         # StockEditor._open_alert single dialog guard + destroy cleanup
         panel.toggle("AAPL")

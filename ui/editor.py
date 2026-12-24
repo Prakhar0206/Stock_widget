@@ -247,31 +247,42 @@ class ChoiceDialog(tk.Toplevel):
             self._cb(choice)
 
 
-class AlertDialog(tk.Toplevel):
-    """TradingView-inspired Create/Edit alert dialog with Price/%, 13 operators, Trigger,
-    Expiration, Session Scope, < Edit message, and < Notifications (Priority + Custom)."""
+class AlertEditorPanel(tk.Frame):
+    """Reusable in-widget Create/Edit alert form with header, stock context strip,
+    scrollable body, sub-views (Edit message, Notifications), and immediate-save callback."""
 
     def __init__(
         self,
-        master,
+        parent,
         ctrl,
         symbol: str,
         alert: Optional[Alert],
         on_done: Callable[[str, Alert, Optional[str]], None],
         stock_override: Optional[StockConfig] = None,
+        *,
+        on_close: Optional[Callable[[], None]] = None,
+        back_label: str = "← Edit Mode",
+        show_header_back: bool = True,
+        on_size_change: Optional[Callable[[], None]] = None,
     ):
-        super().__init__(master, bg=BG)
+        super().__init__(parent, bg=BG)
         self.ctrl = ctrl
         self.existing = alert
         self.on_done = on_done
         self._stock_override = stock_override
+        self._on_close = on_close
+        self._show_header_back = bool(show_header_back)
+        self._on_size_change = on_size_change
+        self._closed = False
+        self._ready = False
+        self._max_body_h: Optional[int] = None
+        self._scroll_needed = False
+        self._syncing_scroll = False
+        self._last_req_size: tuple[int, int] = (0, 0)
+        self._sym_trace_id: Optional[str] = None
+        self._choice_dlg: Optional[ChoiceDialog] = None
         self._show_more = bool(alert and alert.operator not in PRIMARY_OPERATORS)
         self._msg_dirty = bool(alert and alert.message.strip())
-
-        self.title(("Edit alert" if alert else "Create alert") + f" · {symbol}")
-        set_transient_if_mapped(self, master)
-        self.attributes("-topmost", True)
-        self.configure(bg=BG, highlightthickness=1, highlightbackground="#444444")
 
         symbols = ctrl.symbols() or [symbol]
         if symbol not in symbols:
@@ -346,8 +357,44 @@ class AlertDialog(tk.Toplevel):
         self.v_notif_dur = tk.StringVar(value=_DUR_LABELS.get(spec.sound_seconds, "5 seconds"))
         self.v_notif_repeat = tk.BooleanVar(value=spec.repeat_until_ack)
 
-        self._container = tk.Frame(self, bg=BG)
-        self._container.pack(fill="both", expand=True, padx=16, pady=12)
+        self.btn_back: Optional[tk.Button] = None
+        self._lbl_header_title: Optional[tk.Label] = None
+        self.lbl_stock_context: Optional[tk.Label] = None
+        if self._show_header_back:
+            hdr = tk.Frame(self, bg=BG)
+            hdr.pack(fill="x", padx=12, pady=(10, 6))
+            self.btn_back = button(hdr, back_label, self._close, bg=BTN)
+            self.btn_back.pack(side="left")
+            self._lbl_header_title = label(hdr, "", bold=True)
+            self._lbl_header_title.pack(side="left", padx=(10, 0))
+
+            ctx_wrap = tk.Frame(self, bg=BG2, highlightthickness=1, highlightbackground="#3F3F46")
+            ctx_wrap.pack(fill="x", padx=12, pady=(0, 6))
+            self.lbl_stock_context = label(ctx_wrap, "", bg=BG2, fg=MUTED)
+            self.lbl_stock_context.config(font=("Segoe UI", 9))
+            self.lbl_stock_context.pack(fill="x", padx=8, pady=4)
+
+        self._body_wrap = tk.Frame(self, bg=BG)
+        self._body_wrap.pack(fill="both", expand=True)
+        self._canvas = tk.Canvas(self._body_wrap, bg=BG, highlightthickness=0, bd=0)
+        self._scrollbar = tk.Scrollbar(
+            self._body_wrap,
+            orient="vertical",
+            command=self._canvas.yview,
+            bg=BG2,
+            troughcolor=BG,
+            activebackground="#555555",
+            width=10,
+            relief="flat",
+            bd=0,
+        )
+        self._canvas.configure(yscrollcommand=self._scrollbar.set)
+        self._canvas.pack(side="left", fill="both", expand=True)
+        self._container = tk.Frame(self._canvas, bg=BG)
+        self._container_win = self._canvas.create_window((0, 0), window=self._container, anchor="nw")
+        self._container.bind("<Configure>", self._on_container_configure)
+        self._canvas.bind("<Configure>", self._on_canvas_configure)
+        self._canvas.bind("<MouseWheel>", self.on_mousewheel)
 
         self.f_main = tk.Frame(self._container, bg=BG)
         self.f_msg = tk.Frame(self._container, bg=BG)
@@ -357,20 +404,163 @@ class AlertDialog(tk.Toplevel):
         self._build_msg_subview()
         self._build_notif_subview()
 
+        self._sym_trace_id = self.v_symbol.trace_add("write", lambda *_a: self._update_header_context())
+        self._update_header_context()
         self._show_view(self.f_main)
         self._sync_default_message()
         self._refresh_layout()
+        self.sync_scroll_viewport()
+        self._ready = True
         self.bind("<Escape>", self._on_escape)
-        place_near_widget(self, master)
+        self.bind("<Destroy>", self._on_destroy)
 
-    def _on_escape(self, _e=None) -> str:
+    def _on_destroy(self, ev) -> None:
+        if ev.widget is self:
+            self.cleanup()
+
+    def _close_choice_dlg(self) -> None:
+        dlg = getattr(self, "_choice_dlg", None)
+        self._choice_dlg = None
+        if dlg is not None:
+            try:
+                if dlg.winfo_exists():
+                    dlg.destroy()
+            except tk.TclError:
+                pass
+
+    def cleanup(self) -> None:
+        self._closed = True
+        self._close_choice_dlg()
+        trace_id = getattr(self, "_sym_trace_id", None)
+        if trace_id is not None:
+            self._sym_trace_id = None
+            try:
+                self.v_symbol.trace_remove("write", trace_id)
+            except Exception:
+                pass
+
+    def _close(self) -> None:
+        if self._closed:
+            return
+        self.cleanup()
+        if callable(self._on_close):
+            self._on_close()
+        elif self.winfo_exists():
+            self.destroy()
+
+    def handle_escape(self) -> bool:
         if self.f_msg.winfo_manager():
             self._cancel_msg_subview()
-        elif self.f_notif.winfo_manager():
+            return True
+        if self.f_notif.winfo_manager():
             self._cancel_notif_subview()
-        else:
-            self.destroy()
+            return True
+        self._close()
+        return True
+
+    def _on_escape(self, _e=None) -> str:
+        self.handle_escape()
         return "break"
+
+    def _header_title_text(self) -> str:
+        sym = self._cur_symbol()
+        return f"{'Edit alert' if self.existing is not None else 'Create alert'} · {sym}"
+
+    def _stock_context_text(self) -> str:
+        sym = self._cur_symbol()
+        tick = self._cur_tick()
+        live_txt = f"${q2(tick.price):.2f}" if (tick is not None and tick.price > 0) else "—"
+        parts = [sym, f"Live {live_txt}"]
+        trade = self._cur_stock().trade
+        if trade is not None:
+            if trade.buy_price is not None:
+                parts.append(f"Buy ${q2(trade.buy_price):.2f}")
+            if trade.sell_price is not None:
+                parts.append(f"Sell ${q2(trade.sell_price):.2f}")
+        return " · ".join(parts)
+
+    def _update_header_context(self) -> None:
+        if self._closed:
+            return
+        try:
+            if self._lbl_header_title is not None and self._lbl_header_title.winfo_exists():
+                self._lbl_header_title.config(text=self._header_title_text())
+            if self.lbl_stock_context is not None and self.lbl_stock_context.winfo_exists():
+                self.lbl_stock_context.config(text=self._stock_context_text())
+        except tk.TclError:
+            pass
+
+    def _on_canvas_configure(self, ev) -> None:
+        try:
+            if self._container.winfo_exists():
+                req_w = int(self._container.winfo_reqwidth())
+                self._canvas.itemconfigure(self._container_win, width=max(int(ev.width), req_w))
+        except tk.TclError:
+            pass
+
+    def _on_container_configure(self, _ev=None) -> None:
+        if self._closed or self._syncing_scroll or not self._ready:
+            return
+        try:
+            req = (int(self._container.winfo_reqwidth()), int(self._container.winfo_reqheight()))
+        except tk.TclError:
+            return
+        if req != self._last_req_size:
+            self.sync_scroll_viewport()
+
+    def sync_scroll_viewport(self, max_body_h: Optional[int] = None) -> None:
+        if max_body_h is not None:
+            self._max_body_h = max(80, int(max_body_h))
+        if self._closed or self._syncing_scroll or not self.winfo_exists():
+            return
+        self._syncing_scroll = True
+        try:
+            if not self._canvas.winfo_exists() or not self._container.winfo_exists():
+                return
+            self._container.update_idletasks()
+            req_w = max(1, int(self._container.winfo_reqwidth()))
+            req_h = max(1, int(self._container.winfo_reqheight()))
+            self._last_req_size = (req_w, req_h)
+            self._canvas.configure(scrollregion=(0, 0, req_w, req_h))
+            if self._max_body_h is not None and req_h > self._max_body_h:
+                target_h = self._max_body_h
+                if not self._scroll_needed:
+                    self._scroll_needed = True
+                    self._scrollbar.pack(side="right", fill="y")
+            else:
+                target_h = req_h
+                if self._scroll_needed:
+                    self._scroll_needed = False
+                    self._scrollbar.pack_forget()
+                self._canvas.yview_moveto(0.0)
+            self._canvas.configure(width=req_w, height=target_h)
+        except tk.TclError:
+            pass
+        finally:
+            self._syncing_scroll = False
+
+    def on_mousewheel(self, e) -> str:
+        if self._closed or not self.winfo_exists() or not self._scroll_needed:
+            return "break"
+        delta = getattr(e, "delta", 0)
+        if delta:
+            step = -1 if delta > 0 else 1
+        else:
+            num = getattr(e, "num", 0)
+            step = -1 if num == 4 else (1 if num == 5 else 0)
+        if step:
+            try:
+                self._canvas.yview_scroll(step * 2, "units")
+            except tk.TclError:
+                pass
+        return "break"
+
+    def _notify_size_change(self) -> None:
+        if self._closed:
+            return
+        self.sync_scroll_viewport()
+        if self._ready and callable(self._on_size_change):
+            self._on_size_change()
 
     # ---- context helpers -------------------------------------------------------------------
     def _cur_symbol(self) -> str:
@@ -438,8 +628,14 @@ class AlertDialog(tk.Toplevel):
     def _show_view(self, target: tk.Frame) -> None:
         for fr in (self.f_main, self.f_msg, self.f_notif):
             fr.pack_forget()
-        target.pack(fill="both", expand=True)
+        top_pad = 6 if self._show_header_back else 12
+        target.pack(fill="both", expand=True, padx=16, pady=(top_pad, 12))
+        try:
+            self._canvas.yview_moveto(0.0)
+        except tk.TclError:
+            pass
         self.update_idletasks()
+        self._notify_size_change()
 
     # ---- main view -------------------------------------------------------------------------
     def _build_main(self, symbols: list[str], is_edit: bool) -> None:
@@ -588,7 +784,7 @@ class AlertDialog(tk.Toplevel):
         foot = tk.Frame(f, bg=BG)
         foot.pack(fill="x", pady=(6, 0))
         button(foot, "Save" if is_edit else "Create", self._save, bg=ACCENT).pack(side="right", padx=(6, 0))
-        button(foot, "Cancel", self.destroy).pack(side="right")
+        button(foot, "Cancel", self._close).pack(side="right")
 
     # ---- sub-views -------------------------------------------------------------------------
     def _build_msg_subview(self) -> None:
@@ -683,8 +879,6 @@ class AlertDialog(tk.Toplevel):
 
     def _on_symbol_changed(self, *_):
         if self.existing is None:
-            sym = self._cur_symbol()
-            self.title(f"Create alert · {sym}")
             tick = self._cur_tick()
             if self._cmode_key() == "price" and tick and tick.price > 0:
                 pstr = f"{q2(tick.price):.2f}"
@@ -692,6 +886,7 @@ class AlertDialog(tk.Toplevel):
                 self.v_lower.set(pstr)
                 self.v_upper.set(pstr)
             self.v_label.set(DEFAULT_LABEL_BY_CATEGORY.get(self._cur_stock().category, "WATCH"))
+        self._update_header_context()
         self._sync_default_message()
         self._refresh_layout()
 
@@ -997,6 +1192,7 @@ class AlertDialog(tk.Toplevel):
         self.lbl_notif_sum.config(text=" · ".join(bits))
 
         self._update_preview()
+        self._notify_size_change()
 
     def _preview_default_message(self) -> str:
         sym = self._cur_symbol()
@@ -1160,15 +1356,20 @@ class AlertDialog(tk.Toplevel):
             else pc
         )
         if alert.enabled and live is not None and self.ctrl.engine.would_fire_now(stock, alert, live, eff_pc):
-            ChoiceDialog(
-                self,
+            self._close_choice_dlg()
+            self._choice_dlg = ChoiceDialog(
+                self.winfo_toplevel(),
                 f"Current price is ${q2(live):.2f} and this alert is already met. What should happen?",
                 lambda c: self._on_choice(sym, alert, c),
             )
         else:
             self._finish(sym, alert, None)
 
+    def _on_save(self) -> None:
+        self._save()
+
     def _on_choice(self, sym: str, alert: Alert, choice: Optional[str]) -> None:
+        self._choice_dlg = None
         if choice not in ("fire_now", "wait_cross"):
             return
         self._finish(sym, alert, choice)
@@ -1185,7 +1386,128 @@ class AlertDialog(tk.Toplevel):
         if res is False:
             return
         if self.winfo_exists():
-            self.destroy()
+            self._close()
+
+
+_ALERT_PANEL_MUTABLE = frozenset({
+    "existing", "on_done", "v_msg_text", "_show_more", "_msg_dirty",
+    "_last_cmode", "_last_op", "_last_prio_choice", "_msg_snapshot", "_notif_snapshot",
+})
+
+
+class AlertDialog(tk.Toplevel):
+    """Thin backwards-compatible Toplevel wrapper around AlertEditorPanel."""
+
+    def __init__(
+        self,
+        master,
+        ctrl,
+        symbol: str,
+        alert: Optional[Alert],
+        on_done: Callable[[str, Alert, Optional[str]], None],
+        stock_override: Optional[StockConfig] = None,
+    ):
+        super().__init__(master, bg=BG)
+        self._closed = False
+        self._sym_trace_id: Optional[str] = None
+        self.title(("Edit alert" if alert else "Create alert") + f" · {symbol}")
+        set_transient_if_mapped(self, master)
+        self.attributes("-topmost", True)
+        self.configure(bg=BG, highlightthickness=1, highlightbackground="#444444")
+        self._panel = AlertEditorPanel(
+            self,
+            ctrl,
+            symbol,
+            alert,
+            on_done,
+            stock_override=stock_override,
+            on_close=self._close,
+            show_header_back=False,
+            on_size_change=self._sync_max_height,
+        )
+        self._panel.pack(fill="both", expand=True)
+        if alert is None:
+            self._sym_trace_id = self._panel.v_symbol.trace_add("write", self._sync_title)
+        self._sync_max_height()
+        self.protocol("WM_DELETE_WINDOW", self._close)
+        self.bind("<Escape>", self._panel._on_escape)
+        self.bind("<MouseWheel>", self._panel.on_mousewheel)
+        place_near_widget(self, master)
+
+    def _sync_title(self, *_a) -> None:
+        if self._closed or not self.winfo_exists():
+            return
+        try:
+            self.title(f"Create alert · {self._panel._cur_symbol()}")
+        except tk.TclError:
+            pass
+
+    def _sync_max_height(self) -> None:
+        if self._closed or not self.winfo_exists():
+            return
+        try:
+            wt, wb = 0, int(self.winfo_screenheight())
+            if work_area_for_point is not None:
+                try:
+                    wx, wy = int(self.winfo_rootx()), int(self.winfo_rooty())
+                    _wl, t, _wr, b = work_area_for_point(wx, wy)
+                    if b > t:
+                        wt, wb = int(t), int(b)
+                except Exception:
+                    pass
+            max_h = max(220, (wb - wt) - 80)
+            self._panel.sync_scroll_viewport(max_body_h=max_h)
+        except tk.TclError:
+            pass
+
+    def _close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        self._clear_trace()
+        panel = self.__dict__.get("_panel")
+        if panel is not None:
+            panel.cleanup()
+        if self.winfo_exists():
+            try:
+                self.destroy()
+            except tk.TclError:
+                pass
+
+    def _clear_trace(self) -> None:
+        trace_id = self.__dict__.get("_sym_trace_id")
+        if trace_id is not None:
+            self._sym_trace_id = None
+            panel = self.__dict__.get("_panel")
+            if panel is not None:
+                try:
+                    panel.v_symbol.trace_remove("write", trace_id)
+                except Exception:
+                    pass
+
+    def destroy(self) -> None:
+        self._closed = True
+        self._clear_trace()
+        panel = self.__dict__.get("_panel")
+        if panel is not None:
+            panel.cleanup()
+        super().destroy()
+
+    def __getattr__(self, name: str):
+        if name == "_panel":
+            raise AttributeError(name)
+        panel = self.__dict__.get("_panel")
+        if panel is not None:
+            return getattr(panel, name)
+        raise AttributeError(f"{type(self).__name__!r} object has no attribute {name!r}")
+
+    def __setattr__(self, name: str, value) -> None:
+        if name in _ALERT_PANEL_MUTABLE:
+            panel = self.__dict__.get("_panel")
+            if panel is not None:
+                setattr(panel, name, value)
+                return
+        super().__setattr__(name, value)
 
 
 class StockEditor(tk.Frame):
@@ -1200,13 +1522,18 @@ class StockEditor(tk.Frame):
         on_resize: Callable,
         on_removed: Callable,
         on_alerts_changed: Optional[Callable[[], None]] = None,
+        on_open_alert: Optional[Callable[
+            [str, Optional[Alert], Callable[[str, Alert, Optional[str]], object], Optional[StockConfig]],
+            object,
+        ]] = None,
     ):
         super().__init__(parent, bg=BG, highlightthickness=1, highlightbackground="#444444")
         self.ctrl, self.symbol, self.now_fn = ctrl, symbol, now_fn
         self.on_resize, self.on_removed = on_resize, on_removed
         self.on_alerts_changed = on_alerts_changed
+        self._on_open_alert = on_open_alert
         self.cfg = ctrl.cfg
-        self._alert_dlg: Optional[AlertDialog] = None
+        self._alert_dlg = None
         self._saved_job: Optional[str] = None
         self._load(ctrl.stock(symbol))
 
@@ -1224,12 +1551,18 @@ class StockEditor(tk.Frame):
             self.err.config(text="", fg=RED)
 
     def _close_alert_dlg(self):
-        if self._alert_dlg is not None and self._alert_dlg.winfo_exists():
+        dlg = self._alert_dlg
+        self._alert_dlg = None
+        if dlg is not None:
             try:
-                self._alert_dlg.destroy()
+                if dlg.winfo_exists():
+                    closer = getattr(dlg, "_close", None)
+                    if callable(closer):
+                        closer()
+                    else:
+                        dlg.destroy()
             except tk.TclError:
                 pass
-        self._alert_dlg = None
 
     def destroy(self):
         self._cancel_saved_timer()
@@ -1455,8 +1788,11 @@ class StockEditor(tk.Frame):
             open_id = self._alert_dlg.existing.id if self._alert_dlg.existing is not None else None
             req_id = alert.id if alert is not None else None
             if open_id == req_id:
-                self._alert_dlg.lift()
-                self._alert_dlg.focus_force()
+                try:
+                    self._alert_dlg.lift()
+                    self._alert_dlg.focus_force()
+                except tk.TclError:
+                    pass
                 return
             self._close_alert_dlg()
 
@@ -1488,9 +1824,12 @@ class StockEditor(tk.Frame):
                 self._after_alert_mutation()
                 self._update_live()
 
-        self._alert_dlg = AlertDialog(
-            self.winfo_toplevel(), self.ctrl, self.symbol, alert, done, stock_override=draft
-        )
+        if callable(self._on_open_alert):
+            self._alert_dlg = self._on_open_alert(self.symbol, alert, done, draft)
+        else:
+            self._alert_dlg = AlertDialog(
+                self.winfo_toplevel(), self.ctrl, self.symbol, alert, done, stock_override=draft
+            )
 
     def _toggle_alert(self, alert_id: str, enabled: bool):
         try:
@@ -1605,12 +1944,27 @@ def _truncate_text(text: str, max_chars: int = 26) -> str:
     return s[: max_chars - 1].rstrip() + "…"
 
 
-class AddStockDialog(tk.Toplevel):
-    """+ Add stock: ticker or company name search (instant local + live Yahoo), category, and optional trade figures."""
+class AddStockPanel(tk.Frame):
+    """Reusable in-widget + Add stock form: ticker or company name search (instant local + live Yahoo),
+    category, and optional trade figures."""
 
-    def __init__(self, master, ctrl, on_added: Callable[[str], None], initial_query: str = ""):
-        super().__init__(master, bg=BG)
+    def __init__(
+        self,
+        parent,
+        ctrl,
+        on_added: Callable[[str], None],
+        initial_query: str = "",
+        *,
+        on_close: Optional[Callable[[], None]] = None,
+        back_label: str = "← Edit Mode",
+        show_header_back: bool = True,
+        on_size_change: Optional[Callable[[], None]] = None,
+    ):
+        super().__init__(parent, bg=BG)
         self.ctrl, self.on_added = ctrl, on_added
+        self._on_close = on_close
+        self._show_header_back = bool(show_header_back)
+        self._on_size_change = on_size_change
         self._checked: Optional[str] = None
         self._auto_nick: str = ""
         self._auto_nick_sym: str = ""
@@ -1626,23 +1980,36 @@ class AddStockDialog(tk.Toplevel):
         self._search_after_id = None
         self._search_seq: int = 0
         self._suppress_search: bool = False
+        self.btn_back: Optional[tk.Button] = None
         n, cap = len(ctrl.symbols()), ctrl.cfg.max_symbols
         if n >= cap:
             nkeys = int(getattr(getattr(ctrl, "provider", None), "key_count", 1) or 1)
-            messagebox.showerror("Watchlist full", watchlist_full_message(n, cap, nkeys), parent=master)
+            parent_top = parent
+            try:
+                parent_top = parent.winfo_toplevel()
+            except tk.TclError:
+                pass
+            messagebox.showerror("Watchlist full", watchlist_full_message(n, cap, nkeys), parent=parent_top)
             self._closed = True
-            self.destroy()
+            if callable(self._on_close):
+                self._on_close()
+            elif self.winfo_exists():
+                self.destroy()
             return
-        self.title("Add stock")
-        set_transient_if_mapped(self, master)
-        self.attributes("-topmost", True)
         self.v_sym, self.v_nick = tk.StringVar(), tk.StringVar()
         self.v_cat = tk.StringVar(value="WATCH")
         self.v_buy, self.v_shares = tk.StringVar(), tk.StringVar()
         self.v_sell, self.v_fees = tk.StringVar(), tk.StringVar()
 
+        if self._show_header_back:
+            hdr = tk.Frame(self, bg=BG)
+            hdr.pack(fill="x", padx=12, pady=(10, 6))
+            self.btn_back = button(hdr, back_label, self._close, bg=BTN)
+            self.btn_back.pack(side="left")
+            label(hdr, "+ Add stock", bold=True).pack(side="left", padx=(10, 0))
+
         g = tk.Frame(self, bg=BG)
-        g.pack(padx=16, pady=12)
+        g.pack(padx=16, pady=(6 if self._show_header_back else 12, 12))
         label(g, "Ticker or Name").grid(row=0, column=0, sticky="w", pady=2)
         e = entry(g, self.v_sym, 22)
         self.ent_sym = e
@@ -1675,11 +2042,9 @@ class AddStockDialog(tk.Toplevel):
         self.btn_add = button(bar, "Add", self._add, bg=ACCENT)
         self.btn_add.pack(side="left", padx=4)
         self.btn_add.config(state="disabled")
-        button(bar, "Cancel", self.destroy).pack(side="left", padx=4)
+        button(bar, "Cancel", self._close).pack(side="left", padx=4)
         self.bind("<Escape>", self._on_escape)
         self.bind("<Destroy>", self._on_destroy)
-        if not self._closed:
-            place_near_widget(self, master)
         e.focus_set()
         q_init = str(initial_query or "").strip().upper()
         if q_init and not self._closed:
@@ -1698,6 +2063,23 @@ class AddStockDialog(tk.Toplevel):
                 self._suppress_search = False
             self.after(50, self._check_if_alive)
 
+    def cleanup(self) -> None:
+        self._closed = True
+        self._cancel_search_timer()
+
+    def _close(self) -> None:
+        if self._closed:
+            return
+        self.cleanup()
+        if callable(self._on_close):
+            self._on_close()
+        elif self.winfo_exists():
+            self.destroy()
+
+    def _notify_size_change(self) -> None:
+        if not self._closed and callable(self._on_size_change):
+            self._on_size_change()
+
     def _check_if_alive(self) -> None:
         if not self._closed and self.winfo_exists():
             self._check()
@@ -1712,14 +2094,17 @@ class AddStockDialog(tk.Toplevel):
 
     def _on_destroy(self, ev):
         if ev.widget is self:
-            self._closed = True
-            self._cancel_search_timer()
+            self.cleanup()
 
-    def _on_escape(self, _ev=None):
+    def handle_escape(self) -> bool:
         if self._sugg_visible:
             self._hide_suggestions()
-            return "break"
-        self.destroy()
+            return True
+        self._close()
+        return True
+
+    def _on_escape(self, _ev=None):
+        self.handle_escape()
         return "break"
 
     def _on_sym_key_release(self, ev=None):
@@ -1821,6 +2206,7 @@ class AddStockDialog(tk.Toplevel):
         self._render_suggestions(list(items), preserve_symbol=prev_sym)
 
     def _hide_suggestions(self) -> None:
+        was_visible = self._sugg_visible
         self._suggestions = []
         self._sugg_rows = []
         self._sugg_idx = -1
@@ -1830,6 +2216,8 @@ class AddStockDialog(tk.Toplevel):
                 self._sugg_frame.grid_remove()
         except tk.TclError:
             pass
+        if was_visible:
+            self._notify_size_change()
 
     def _set_sugg_highlight(self, idx: int) -> None:
         self._sugg_idx = idx
@@ -1914,35 +2302,7 @@ class AddStockDialog(tk.Toplevel):
             self._set_sugg_highlight(highlight_idx)
         else:
             self._sugg_idx = -1
-        self._clamp_vertically()
-
-    def _clamp_vertically(self) -> None:
-        if self._closed or not self.winfo_exists():
-            return
-        try:
-            self.update_idletasks()
-            req_h = int(self.winfo_reqheight())
-            wx, wy = int(self.winfo_x()), int(self.winfo_y())
-            border_w = title_h = 0
-            if not bool(self.overrideredirect()):
-                rx, ry = int(self.winfo_rootx()), int(self.winfo_rooty())
-                border_w = (rx - wx) if rx > wx else (8 if os.name == "nt" else 4)
-                title_h = (ry - wy) if ry > wy else (32 if os.name == "nt" else 28)
-            tot_h = req_h + title_h + border_w
-            wt, wb = 0, int(self.winfo_screenheight())
-            if work_area_for_point is not None:
-                try:
-                    _wl, t, _wr, b = work_area_for_point(wx, wy)
-                    if b > t:
-                        wt, wb = int(t), int(b)
-                except Exception:
-                    pass
-            if wy + tot_h > wb:
-                new_y = max(wt, wb - tot_h)
-                if new_y != wy:
-                    self.geometry(f"+{wx}+{new_y}")
-        except tk.TclError:
-            pass
+        self._notify_size_change()
 
     def _select_suggestion_click(self, item: SymbolSuggestion):
         self._select_suggestion(item)
@@ -2158,6 +2518,107 @@ class AddStockDialog(tk.Toplevel):
         except ArithmeticError:
             self.err.config(text="Check the numbers you entered.")
             return
-        self._closed = True
-        self.destroy()
+        self._close()
         self.on_added(sym)
+
+
+_ADD_PANEL_MUTABLE = frozenset({
+    "on_added", "_checked", "_auto_nick", "_auto_nick_sym", "_checking",
+    "_checking_sym", "_check_seq", "_resolving_name", "_suggestions",
+    "_sugg_rows", "_sugg_idx", "_sugg_visible", "_search_after_id",
+    "_search_seq", "_suppress_search",
+})
+
+
+class AddStockDialog(tk.Toplevel):
+    """Thin backwards-compatible Toplevel wrapper around AddStockPanel."""
+
+    def __init__(self, master, ctrl, on_added: Callable[[str], None], initial_query: str = ""):
+        super().__init__(master, bg=BG)
+        self._closed = False
+        self._panel = AddStockPanel(
+            self,
+            ctrl,
+            on_added,
+            initial_query=initial_query,
+            on_close=self._close,
+            show_header_back=False,
+            on_size_change=self._clamp_vertically,
+        )
+        if self._closed or self._panel._closed or not self.winfo_exists():
+            return
+        self.title("Add stock")
+        set_transient_if_mapped(self, master)
+        self.attributes("-topmost", True)
+        self._panel.pack(fill="both", expand=True)
+        self.protocol("WM_DELETE_WINDOW", self._close)
+        self.bind("<Escape>", self._panel._on_escape)
+        place_near_widget(self, master)
+        try:
+            self._panel.ent_sym.focus_set()
+        except tk.TclError:
+            pass
+
+    def _clamp_vertically(self) -> None:
+        if self._closed or not self.winfo_exists():
+            return
+        try:
+            self.update_idletasks()
+            req_h = int(self.winfo_reqheight())
+            wx, wy = int(self.winfo_x()), int(self.winfo_y())
+            border_w = title_h = 0
+            if not bool(self.overrideredirect()):
+                rx, ry = int(self.winfo_rootx()), int(self.winfo_rooty())
+                border_w = (rx - wx) if rx > wx else (8 if os.name == "nt" else 4)
+                title_h = (ry - wy) if ry > wy else (32 if os.name == "nt" else 28)
+            tot_h = req_h + title_h + border_w
+            wt, wb = 0, int(self.winfo_screenheight())
+            if work_area_for_point is not None:
+                try:
+                    _wl, t, _wr, b = work_area_for_point(wx, wy)
+                    if b > t:
+                        wt, wb = int(t), int(b)
+                except Exception:
+                    pass
+            if wy + tot_h > wb:
+                new_y = max(wt, wb - tot_h)
+                if new_y != wy:
+                    self.geometry(f"+{wx}+{new_y}")
+        except tk.TclError:
+            pass
+
+    def _close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        panel = self.__dict__.get("_panel")
+        if panel is not None:
+            panel.cleanup()
+        if self.winfo_exists():
+            try:
+                self.destroy()
+            except tk.TclError:
+                pass
+
+    def destroy(self) -> None:
+        self._closed = True
+        panel = self.__dict__.get("_panel")
+        if panel is not None:
+            panel.cleanup()
+        super().destroy()
+
+    def __getattr__(self, name: str):
+        if name == "_panel":
+            raise AttributeError(name)
+        panel = self.__dict__.get("_panel")
+        if panel is not None:
+            return getattr(panel, name)
+        raise AttributeError(f"{type(self).__name__!r} object has no attribute {name!r}")
+
+    def __setattr__(self, name: str, value) -> None:
+        if name in _ADD_PANEL_MUTABLE:
+            panel = self.__dict__.get("_panel")
+            if panel is not None:
+                setattr(panel, name, value)
+                return
+        super().__setattr__(name, value)

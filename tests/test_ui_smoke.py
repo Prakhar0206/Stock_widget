@@ -20,7 +20,7 @@ from store import Store
 from test_config_store import EXAMPLE, write
 from conftest import tick
 from ui.common import TkTimers
-from ui.editor import AddStockDialog, AlertDialog, ChoiceDialog, StockEditor
+from ui.editor import AddStockDialog, AlertDialog, AlertEditorPanel, ChoiceDialog, StockEditor
 from ui.widget import EditPanel, WidgetView
 
 T0 = datetime(2026, 10, 14, 15, 0, tzinfo=timezone.utc)
@@ -172,7 +172,7 @@ def test_alert_dialog_create_persists_immediately_even_when_closing_edit_mode(ap
     ed = open_editor(view, "AAPL")
     ed._open_alert(None)
     d = ed._alert_dlg
-    assert isinstance(d, AlertDialog) and d.winfo_exists()
+    assert isinstance(d, AlertEditorPanel) and d.winfo_exists()
     d.v_op.set("Greater Than")
     d._on_op_changed()
     d.v_val.set("220.00")
@@ -691,7 +691,7 @@ def test_m17_editor_int_bounds_show_less_subview_restore_and_open_alert_editor(a
     assert view.editing and view.panel.open_symbol == "AAPL"
     assert view.panel.editor is not None
     adlg = view.panel.editor._alert_dlg
-    assert isinstance(adlg, AlertDialog) and adlg.winfo_exists()
+    assert isinstance(adlg, AlertEditorPanel) and adlg.winfo_exists()
     assert adlg.existing is not None and adlg.existing.id == "m17-a1"
     view.exit_edit(force=True)
 
@@ -882,12 +882,14 @@ def test_l12_startup_mini_guard_cleanup_timers_and_place_near_zero(app):
 
     # 2. cleanup() cancels panel._resize_job, _clock_job, and flash timers
     view.enter_edit()
-    view.panel.schedule_resize()
-    assert view.panel._resize_job is not None
+    panel_ref = view.panel
+    panel_ref.schedule_resize()
+    assert panel_ref._resize_job is not None
     view.flash("AAPL", 500)
     assert len(view._flash_jobs) >= 1
     view.cleanup()
-    assert view.panel._resize_job is None
+    assert view.panel is None
+    assert panel_ref._resize_job is None
     assert len(view._flash_jobs) == 0
 
     # 3. place_near_widget does not treat (0, 0) anchor as unplaced
@@ -918,14 +920,15 @@ def test_l14_inbox_focus_scroll_preserve_and_dynamic_wraplength(app, monkeypatch
     t1 = T0 + timedelta(seconds=5)
     ctrl.on_ticks([tick("220.00", "AAPL", t1, 200)], t1)
 
-    from ui.inbox import AlertInboxDialog
+    from ui.inbox import AlertInboxPanel
     focus_calls = []
-    orig_focus = AlertInboxDialog.focus_force
-    monkeypatch.setattr(AlertInboxDialog, "focus_force", lambda self: (focus_calls.append(1), orig_focus(self))[1])
+    orig_focus = AlertInboxPanel.focus_force
+    monkeypatch.setattr(AlertInboxPanel, "focus_force", lambda self: (focus_calls.append(1), orig_focus(self))[1])
 
     view.open_alert_inbox()
     root.update()
     dlg = view.inbox_dlg
+    assert isinstance(dlg, AlertInboxPanel)
     assert len(focus_calls) >= 1
 
     # Scroll down, then ack a single card -> scroll position stays > 0
@@ -938,11 +941,11 @@ def test_l14_inbox_focus_scroll_preserve_and_dynamic_wraplength(app, monkeypatch
     assert dlg.canvas.yview()[0] > 0.0
 
     # Dynamic wraplength tracks canvas width changes
-    dlg.geometry("420x320")
-    dlg.update()
+    root.geometry("420x320")
+    root.update()
     wraps = [int(float(c["cond_lbl"].cget("wraplength"))) for c in dlg.cards]
     assert all(w < 420 for w in wraps)
-    dlg.destroy()
+    dlg._close()
 
 
 def test_l16_editor_no_unused_imports_and_widget_no_zone_tag():
@@ -967,7 +970,7 @@ def test_l16_editor_no_unused_imports_and_widget_no_zone_tag():
 
 def test_edit_panel_settings_dialog_toggles_shortcuts_and_session_alerts(app, monkeypatch):
     from tools import startup_shortcut
-    from ui.settings import SettingsDialog
+    from ui.settings import SettingsPanel
 
     root, ctrl, view, layer, st, quits = app
 
@@ -984,7 +987,7 @@ def test_edit_panel_settings_dialog_toggles_shortcuts_and_session_alerts(app, mo
     view.panel.btn_settings.invoke()
     root.update()
     dlg = view.panel._settings_dlg
-    assert isinstance(dlg, SettingsDialog) and dlg.winfo_exists()
+    assert isinstance(dlg, SettingsPanel) and dlg.winfo_exists()
 
     # Initial states: shortcuts synced from ops; session alerts disabled by default with sub-controls disabled
     assert dlg.v_startup.get() is True

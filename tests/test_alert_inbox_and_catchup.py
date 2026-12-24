@@ -430,7 +430,7 @@ def test_main_relaunch_self_builds_detached_popen_cmd(monkeypatch):
 def test_ui_inbox_dialog_widget_badge_and_mini_tracker(tmp_path):
     from test_ui_smoke import FakeLayer
     from ui.common import TkTimers
-    from ui.inbox import AlertInboxDialog
+    from ui.inbox import AlertInboxPanel
     from ui.widget import WidgetView
 
     root = None
@@ -498,11 +498,11 @@ def test_ui_inbox_dialog_widget_badge_and_mini_tracker(tmp_path):
         assert view.mini is not None
         assert view.mini.inbox_btn.cget("text") == "🔔 1"
 
-        # Open simplified AlertInboxDialog (topmost, no filter bar) + 1-click Re-arm + scroll lock
+        # Open simplified AlertInboxPanel (in-widget, no filter bar) + 1-click Re-arm + scroll lock
         view.open_alert_inbox()
         root.update()
         dlg = view.inbox_dlg
-        assert isinstance(dlg, AlertInboxDialog) and dlg.winfo_exists()
+        assert isinstance(dlg, AlertInboxPanel) and dlg.winfo_exists()
         assert not hasattr(dlg, "_filter_btns")
         assert len(dlg.cards) == 1
         assert dlg.yview if hasattr(dlg, "yview") else dlg.canvas.yview() == (0.0, 1.0)
