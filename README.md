@@ -1,8 +1,8 @@
 # Stock Alert Widget
 
 [![Platform](https://img.shields.io/badge/Platform-Windows%2010%20%7C%2011-0078D6?logo=windows&logoColor=white)](https://microsoft.com/windows)
-[![Python](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)](https://python.org)
-[![Tests](https://img.shields.io/badge/Tests-560%20Passed-brightgreen?logo=pytest&logoColor=white)](https://pytest.org)
+[![Python](https://img.shields.io/badge/Python-3.12%2B-3776AB?logo=python&logoColor=white)](https://python.org)
+[![Tests](https://img.shields.io/badge/Tests-637%20Passed-brightgreen?logo=pytest&logoColor=white)](https://pytest.org)
 [![License](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Zero Cloud](https://img.shields.io/badge/Privacy-100%25%20Local%20%26%20Redacted-success)](README.md#privacy--security)
 
@@ -58,10 +58,10 @@ An ultra-responsive, privacy-focused desktop Heads-Up Display (HUD) and alert en
 * **Async Background Offline Catch-Up**: On startup and laptop wake (`on_wake`), asynchronously fetches missed 1-minute Yahoo Finance OHLC candles across `PH`, `RH`, and `AH` (up to 6 calendar days since `last_active_at`) on a background worker thread so the UI never freezes.
 * **Single Summary Notification**: Offline catch-up lights up the `🔔 N` badge and fires one single summary pop-up/toast/chime (`offline_summary`). Dismissing that summary pop-up (`Alt + A` / **Acknowledge**) never clears individual unread offline cards in the inbox, and failed wake fetches automatically retry once live quotes reconnect.
 * **Offline Peak vs Live Price & 1-Click Re-Arm**: Deduplicates repeated hits during an offline gap to one card per rule showing first trigger time/price, extreme **Peak** (when moved past trigger), and live **Now** price comparison. Any `Once only` alert hit while offline transitions to `DONE` and offers a 1-click **`↻ Re-arm`** button alongside **`Chart ↗`** right on the inbox card.
-* **Clean Single-Bar UI & Quick Controls**: Top bar with unacknowledged counter, **`✓ Acknowledge All`**, and **`Close`** (auto-hides scrollbar when short), plus **`↻` Restart** and **`Alerts (N)`** buttons in Edit Mode, Main Widget **`🔔 N`** header badge, Mini Tracker **`🔔 N`** header button, and stock row right-click popover (`Alerts Inbox`).
+* **Clean Single-Bar UI & Quick Controls**: Top bar with unacknowledged counter, **`✓ Acknowledge All`**, and **`Close`** (auto-hides scrollbar when short), plus **`↻` Restart** and **`Alerts (N)`** buttons in Edit Mode, Main Widget **`🔔 N`** bottom-dock badge, Mini Tracker **`🔔 N`** header button, and stock row right-click popover (`Alerts Inbox`).
 
 ### 📅 Unified 2-Week Earnings & US/India IPO Calendar
-* Click the **`📅`** button in the Main HUD header (left of Filter) to swap the desktop widget in-place into a compact **2-week Mon–Sun (7-day) calendar grid** inside a single unified scrollable view (keeps a calm neutral header icon with a live hover tooltip for upcoming watchlist earnings and India IPOs).
+* Click the **Calendar** button in the Command Bento pinned bottom utility dock to swap the desktop widget in-place into a compact **2-week Mon–Sun (7-day) calendar grid** inside a single unified scrollable view (keeps a calm neutral dock icon with a live hover tooltip for upcoming watchlist earnings and India IPOs).
 * **Watchlist Earnings Reminders**: Sends a Windows toast + gentle chime **1 day before** and **on earnings day** for stocks in your watchlist (deduped in `state.json`, respects Mute & Quiet Hours, toggleable in **Settings → Alerts & Sound**).
 * Combines Finnhub earnings & US IPO filings with free India Mainboard & SME IPO feeds on an isolated background session (respects TTLs and cooldowns, zero network calls in Demo/mock mode).
 * Filter by **`All | Earnings | IPOs`**, **`★ Watchlist | Major | All Mkt`**, **`All | US | IN`**, **`Mainboard | SME`**, or switch to the **`All 2w List`** view; step date ranges with **`◀` / `▶`**, jump to **`Today`**, refresh with **`↻`**, pop out into a floating window with **`⤢`**, or return to live stocks with **`← Stocks`** / **`Esc`**.
@@ -69,15 +69,15 @@ An ultra-responsive, privacy-focused desktop Heads-Up Display (HUD) and alert en
 * **Right-Click Next Earnings**: Right-clicking a stock in either the Main Widget or Mini Tracker displays its upcoming **`Next Earnings`** line inside `StockRowPopover` when available.
 
 ### 🪟 Floating Mini Tracker HUD (Always-on-Top)
-* **Translucent Compact Panel**: DPI-safe, auto-sized floating companion matching the main widget palette (`#202020`/`#2D2D2D` dark cards with `#444444` outlines and live-synced opacity from Appearance settings), freely draggable anywhere with saved monitor-clamped coordinates and global **`Alt + Shift + T`** toggle.
+* **Translucent Compact Panel**: DPI-safe, auto-sized floating companion matching the Command Bento palette (`#0D0F12` canvas, `#14171E`/`#111319` surfaces, `#232730` hairlines, and `#5E6AD2` accent, with live-synced opacity from Appearance settings), freely draggable anywhere with saved monitor-clamped coordinates and global **`Alt + Shift + T`** toggle.
 * **In-Place Updates & Overflow Indicators**: Shows `Symbol`, latest `Price` (with optional 700ms Regular-Hours-only green/red **Live Tick Flash**), directional arrow, and `% Change` with aligned fixed-width columns, flicker-free in-place updates, and clickable `▲` / `▼` overflow indicators on long watchlists.
 * **Dynamic Alert Pill & Header Controls**: Dedicated `🔔`, `⚙`, and `✕` header buttons; center header turns into a colored alert pill (`🔔` / `🚨`) displaying the live alert count, a hover tooltip with the latest alert details, and 1-click acknowledgment.
 * **Right-Click Row Popover & Double-Click to Edit**: Right-clicking any stock row opens the dark **`StockRowPopover`** with Company Name, visual **Day Range bar** (`L`/`H` + `%` position), **Open Chart (`↗`)**, **Edit**, **Alerts Inbox**, **Filter...**, and **Close Mini Tracker** (no intrusive hover popups on stock rows). Double-clicking any row opens Edit Mode directly expanded to that stock.
 * **Category & Unlimited Ticker Checklist**: Filter on the fly via the `⚙` icon or popover **`Filter...`** with category pills (`ALL`, `SELL`, `HOLD`, `BUY`, `WATCH`) and an unlimited scrollable ticker checklist (empty selection shows all stocks).
-* **Header Mini Switch & Settings Gear (`⚙`)**: Toggle the Mini Tracker directly from **`Alt + Shift + T`** or the `Mini` pill switch on the far right of the main widget header, or click the adjacent `⚙` icon to open Edit Mode (or run `python tools\startup_shortcut.py create` for Windows Startup).
+* **Bottom-Dock Mini Switch & Settings Gear (`⚙`)**: Toggle the Mini Tracker directly from **`Alt + Shift + T`** or the `Mini` pill switch on the far right of the pinned bottom utility dock, or click the adjacent `⚙` icon to open Edit Mode (or run `python tools\startup_shortcut.py create` for Windows Startup).
 
 ### 🕒 Compact Ticker-Only HUD, Stock Display Filter & Extended Hours (`PH` / `RH` / `AH`)
-* **Main Widget Display Filter (`Filter` button & `Filter...` Popover)**: Click the header funnel icon beside `🔔` (or **`Filter...`** in any row's right-click popover) to choose exactly which stocks appear on the Main HUD using category pills (`ALL`, `SELL`, `HOLD`, `BUY`, `WATCH`) and an independent scrollable ticker checklist stored separately in `state.json` (`main_filter`). Displays a crisp `shown/total` badge when active while hidden stocks continue polling/streaming, staying visible in Edit Mode, and firing all alerts normally.
+* **Main Widget Display Filter (`Filter` button & `Filter...` Popover)**: Click the **Filter** button in the Command Bento pinned bottom utility dock (or **`Filter...`** in any row's right-click popover) to choose exactly which stocks appear on the Main HUD using category pills (`ALL`, `SELL`, `HOLD`, `BUY`, `WATCH`) and an independent scrollable ticker checklist stored separately in `state.json` (`main_filter`). Displays a crisp `shown/total` badge when active while hidden stocks continue polling/streaming, staying visible in Edit Mode, and firing all alerts normally.
 * **Ticker-Only HUD, Smart Search & Automatic Company Names**: Main HUD rows stay sleek and ticker-only (`Symbol`, `PH`, `RH`, `AH`, `Change`, `Category`, `Warning`, `Alerts`). **`+ Add stock`** supports searching by **ticker or company name** (e.g., `O` → `O`, `ORCL`, `OXY`; `"Take Two"` → `TTWO`) via an instant local A–Z index plus debounced zero-key Yahoo Finance autocomplete (with isolated Finnhub `/search` fallback and `↑`/`↓`/`Enter` keyboard nav). Company names are automatically captured in `+ Add stock` (and extracted for free from Yahoo Finance chart metadata `shortName`/`longName`), saved in `state.json`, and displayed/editable in Edit Mode (`StockEditor`) and the right-click **`StockRowPopover`**.
 * **Separate Session Columns & RH-Only Tick Flash**: Both Main HUD and Edit Mode display dedicated Pre-Market (`PH`), Regular Hours (`RH`), and After-Hours (`AH`) columns alongside the latest directional change (`▲`/`▼` `%`). Active session numbers highlight while closed markets switch to a calm, uniform silver/muted off-hours palette, and the brief 700ms green/red live tick flash triggers strictly during Regular Hours (`RH`).
 * **Right-Click Row Popover & Double-Click on Main HUD**: Right-clicking any Main HUD stock row opens `StockRowPopover` (Company Name + live Day Range bar or Pre-Market **`PH Range`** + **`Open Chart (SYMBOL) ↗`** + **`Edit SYMBOL...`** + **`Filter...`**); double-clicking any row opens Edit Mode expanded to that stock.
@@ -208,7 +208,7 @@ The `run_stock_alert_widget.bat` script provides a full suite of management comm
 | `run_stock_alert_widget.bat demo [speed\|args]` | Starts in demo mode (`--mock`) with scripted price swings across a safe isolated folder (optional numeric speed multiplier sets `MOCK_SPEED`, e.g., `demo 5`). |
 | `run_stock_alert_widget.bat debug [args]` | Starts in foreground console mode to display live logs and tracebacks. |
 | `run_stock_alert_widget.bat console [args]` | Alias for `debug` (foreground console mode). |
-| `run_stock_alert_widget.bat test [pytest-args]` | Runs the automated `pytest` suite (defaults to `-q`; installs `requirements-dev.txt` if needed). |
+| `run_stock_alert_widget.bat test [pytest-args]` | Runs the automated `pytest` suite on an isolated hidden Windows desktop via `tools/run_tests_hidden.py` (defaults to `-q`; installs `requirements-dev.txt` if needed). |
 | `run_stock_alert_widget.bat startup status` | Checks if the Windows Startup shortcut is configured. |
 | `run_stock_alert_widget.bat startup create` | Configures the widget to automatically launch on Windows login. |
 | `run_stock_alert_widget.bat startup remove` | Removes the Windows Startup shortcut. |
@@ -247,10 +247,13 @@ stock_alert_widget/
 │   ├── finnhub_ws.py        # Finnhub Regular Hours ~1s WebSocket stream with SIP filtering & 1s coalescing
 │   └── mock.py              # Demo/mock provider with scripted price trajectories
 ├── tools/
+│   ├── build_icons.py       # Pre-renders 4×-supersampled monochrome Lucide PNG icon masks into ui/icons/
 │   ├── startup_shortcut.py  # Windows Startup + Ctrl+Alt+S launch shortcut manager & CLI
 │   ├── run_tests_hidden.py  # Windows hidden virtual desktop pytest runner (zero flashes / focus stealing)
 │   └── make_sample_day.py   # Sample fixture generator for replay/soak verification
 └── ui/
+    ├── icons/               # Pre-rendered monochrome Lucide PNG alpha masks (34 icons × 12/14/16 px = 102 PNGs)
+    ├── icons.py             # Pure-stdlib multi-root-safe icon tinting & per-Tk-root PhotoImage cache
     ├── widget.py            # Ticker-only Canvas HUD, unified in-widget View Stack, Calendar/Filter buttons, RH tick flash, popovers & 60 FPS reorder
     ├── calendar_panel.py    # Unified 2-Week Earnings & US/India IPO Calendar panel & floating pop-out window
     ├── settings.py          # Unified 4-tab Settings panel/dialog (with live Appearance preview) & First-Run API Key onboarding panel
@@ -282,7 +285,7 @@ All runtime and persistent user data is kept isolated in `%APPDATA%\StockAlertWi
 
 ## Testing & Quality Assurance
 
-The codebase includes an automated test suite (**560 tests**) covering all business logic, 13 alert operators, proximity warnings, shifted notifications, WebSocket streaming & multi-key pool management, Finnhub timeout classification & automatic Yahoo live backup, Unified 2-Week Earnings & US/India IPO Calendar (feeds, cache, UI panel, pop-out, HUD & popover integration), unified in-widget View Stack (6 screens + Calendar + Edit Mode), 4-tab settings/appearance/API-key persistence, 3-tab help guide, privacy hiding, compact HUD & Main Widget display filtering, Mini Tracker layout, popovers, chart links, drag-to-reorder, and Tkinter UI flows under fake Win32 layers.
+The codebase includes an automated test suite (**637 tests**) covering all business logic, 13 alert operators, proximity warnings, shifted notifications, WebSocket streaming & multi-key pool management, Finnhub timeout classification & automatic Yahoo live backup, Unified 2-Week Earnings & US/India IPO Calendar (feeds, cache, UI panel, pop-out, HUD & popover integration), Command Bento design tokens & Lucide icon system, unified in-widget View Stack (8 screens at 680 × 580 with AST zero-emoji checks), 4-tab settings/appearance/API-key persistence, 3-tab help guide, privacy hiding, compact HUD & Main Widget display filtering, Mini Tracker layout, popovers, chart links, drag-to-reorder, and Tkinter UI flows under fake Win32 layers.
 
 To run the full suite (install dev dependencies from `requirements-dev.txt` first):
 ```powershell

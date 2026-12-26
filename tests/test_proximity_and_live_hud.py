@@ -17,7 +17,7 @@ from notifier import Notifier, NullBackends
 from providers.mock import MockProvider
 from store import Store
 from test_config_store import EXAMPLE, write
-from ui.common import TkTimers, format_day_range_info
+from ui.common import FG, TkTimers, format_day_range_info
 from ui.settings import SettingsDialog
 from ui.widget import TICK_FLASH_DOWN, TICK_FLASH_UP, WidgetView
 
@@ -247,7 +247,7 @@ def test_live_tick_flash_main_hud_and_mini_tracker(tmp_path):
 
         def _item_fill(txt):
             for iid in view.canvas.find_all():
-                if view.canvas.type(iid) == "text" and view.canvas.itemcget(iid, "text") == txt:
+                if view.canvas.type(iid) == "text" and view.canvas.itemcget(iid, "text").lstrip("$") == txt:
                     return view.canvas.itemcget(iid, "fill")
             return None
 
@@ -278,8 +278,8 @@ def test_live_tick_flash_main_hud_and_mini_tracker(tmp_path):
 
         assert _item_fill("208.10") != TICK_FLASH_UP
         assert _item_fill("201.20") != TICK_FLASH_DOWN
-        assert view.mini._row_widgets[0]["price_lbl"].cget("fg") == "#EEEEEE"
-        assert view.mini._row_widgets[1]["price_lbl"].cget("fg") == "#EEEEEE"
+        assert view.mini._row_widgets[0]["price_lbl"].cget("fg") == FG
+        assert view.mini._row_widgets[1]["price_lbl"].cget("fg") == FG
 
         # Disabling tick flash prevents flashes on subsequent ticks
         ctrl.set_tick_flash_enabled(False)
@@ -369,21 +369,14 @@ def test_day_range_hover_only_hud_mini_and_card_polys_invariant(tmp_path):
         view.render()
         root.update()
 
-        # Verify card_polys invariant remains strictly 3 (1 header + 2 rows; no inline HUD range polygons!)
-        card_polys = [
-            i for i in view.canvas.find_all()
-            if view.canvas.type(i) == "polygon"
-            and not any(
-                view.canvas.gettags(i) and tag in str(view.canvas.gettags(i))
-                for tag in ("mini_toggle", "inbox_badge", "settings_gear", "main_filter", "calendar_btn")
-            )
-        ]
-        assert len(card_polys) == 3
+        # Verify Bento cards + dock (2 cards + 1 dock; no extra card chrome)
+        assert len(view.canvas.find_withtag("bento_card")) == 2
+        assert len(view.canvas.find_withtag("bento_dock")) == 1
 
-        # Right-click over AAPL row -> shows Popover Day Range card with 75% (207.50 in [200, 210])
-        ry1, ry2, sym = view._row_hitboxes[0]
+        # Right-click over AAPL card -> shows Popover Day Range card with 75% (207.50 in [200, 210])
+        rx1, ry1, rx2, ry2, sym = view._row_hitboxes[0]
         assert sym == "AAPL"
-        view._on_canvas_right_click(type("E", (), {"y": (ry1 + ry2) / 2, "x_root": 100, "y_root": 100})())
+        view._on_canvas_right_click(type("E", (), {"x": (rx1 + rx2) / 2, "y": (ry1 + ry2) / 2, "x_root": 100, "y_root": 100})())
         pop = view._row_popover
         assert pop.is_open
         assert pop._lbl_title.cget("text") == "AAPL · Apple"
@@ -640,18 +633,18 @@ def test_premarket_popover_shows_ph_range_labels_and_resets_for_regular(tmp_path
         root.update()
 
         # Main HUD right-click during PRE shows "PH · 50%" with Company Name
-        ry1, ry2, sym = view._row_hitboxes[0]
+        rx1, ry1, rx2, ry2, sym = view._row_hitboxes[0]
         assert sym == "AAPL"
-        view._on_canvas_right_click(type("E", (), {"y": (ry1 + ry2) / 2, "x_root": 100, "y_root": 100})())
+        view._on_canvas_right_click(type("E", (), {"x": (rx1 + rx2) / 2, "y": (ry1 + ry2) / 2, "x_root": 100, "y_root": 100})())
         pop = view._row_popover
         assert pop._lbl_title.cget("text") == "AAPL · Apple"
         assert pop._lbl_pct.cget("text") == "PH · 50%"
         assert pop._lbl_low.cget("text") == "L $201.00"
         assert pop._lbl_high.cget("text") == "H $205.00"
 
-        # Mini Tracker right-click for TTWO without PH bounds shows "No PH range"
+        # Mini Tracker right-click for TTWO without PH bounds shows "No PH" badge pill
         view.mini._on_row_right_click(type("E", (), {"x_root": 120, "y_root": 120})(), "TTWO")
-        assert view.mini._row_popover._lbl_pct.cget("text") == "No PH range"
+        assert view.mini._row_popover._lbl_pct.cget("text") == "No PH"
 
         # Popover without company name shows "AAPL · PH Range"
         standalone = StockRowPopover(root)

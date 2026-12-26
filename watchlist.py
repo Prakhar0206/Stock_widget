@@ -433,7 +433,7 @@ def dump_watchlist(wl: Watchlist) -> dict:
             if a.trigger == "every_time":
                 x["cooldown_min"] = int(a.cooldown_min)
             x["expiration"] = a.expiration
-            if a.expires_at:
+            if a.expiration != "open_ended" and a.expires_at:
                 x["expires_at"] = a.expires_at
             x["session_scope"] = a.session_scope
             if a.name:

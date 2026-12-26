@@ -1,4 +1,4 @@
-"""3-tab Help & Quick Guide panel and thin modal wrapper for Stock Alert Widget."""
+"""3-tab Help & Quick Guide Command Bento panel and thin modal wrapper for Stock Alert Widget."""
 from __future__ import annotations
 
 import os
@@ -6,9 +6,38 @@ import subprocess
 import tkinter as tk
 from typing import Callable, Optional
 
-from ui.common import (ACCENT, AMBER, BG, BG2, BTN, DIM, FG, GREEN, MUTED, RED,
-                       button, label, set_transient_if_mapped)
+from ui.common import (
+    ACCENT_FG,
+    AMBER,
+    BORDER,
+    BORDER_CTRL,
+    BORDER_INSET,
+    DIM,
+    FG,
+    FG_SECONDARY,
+    FONT_B,
+    FONT_SM_B,
+    FONT_XS,
+    FONT_XS_B,
+    GREEN,
+    MUTED,
+    RED,
+    SURFACE_CARD,
+    SURFACE_CTRL,
+    SURFACE_DOCK,
+    SURFACE_HOVER,
+    SURFACE_INSET,
+    SURFACE_SHELL,
+    badge_label,
+    divider,
+    label,
+    mono_font,
+    pill_button,
+    set_transient_if_mapped,
+    ui_font,
+)
 from ui.editor import place_near_widget
+from ui.icons import get_icon
 
 try:
     from desktop_layer import work_area_for_point
@@ -21,16 +50,17 @@ _TAB_ORDER = (
     ("sessions", "Sessions & Alerts"),
 )
 
-_CARD_BORDER = "#383838"
-_KEYCAP_BG = "#18181B"
-_KEYCAP_BORDER = "#4B5563"
-_SMALL_FONT = ("Segoe UI", 9)
-_SMALL_BOLD = ("Segoe UI", 9, "bold")
-_KEYCAP_FONT = ("Segoe UI", 9, "bold")
+_SMALL_FONT = ui_font(9)
+_SMALL_BOLD = ui_font(9, bold=True)
+
+
+def _strip_back_arrow(text: str) -> str:
+    cleaned = str(text or "").lstrip("←").strip()
+    return cleaned or "Back"
 
 
 class HelpPanel(tk.Frame):
-    """3-tab plain-English Quick Guide panel: Basics, Clicks & Shortcuts, Sessions & Alerts."""
+    """3-tab plain-English Command Bento Quick Guide panel: Basics, Clicks & Shortcuts, Sessions & Alerts."""
 
     def __init__(
         self,
@@ -45,7 +75,7 @@ class HelpPanel(tk.Frame):
         show_header_back: bool = True,
         on_size_change: Optional[Callable[[], None]] = None,
     ):
-        super().__init__(parent, bg=BG)
+        super().__init__(parent, bg=SURFACE_SHELL)
         self.ctrl = ctrl
         self._on_open_settings = on_open_settings
         self._open_folder_fn = open_folder_fn
@@ -54,92 +84,147 @@ class HelpPanel(tk.Frame):
         self._on_size_change = on_size_change
         self._ready = False
         self._active_tab = "basics"
-        self._tab_btns: dict[str, tuple[tk.Button, tk.Frame]] = {}
+        self._last_max_body_h: Optional[int] = None
+        self._wrap_labels: list[tuple[tk.Label, int]] = []
+        self._tab_btns: dict[str, tk.Button] = {}
         self._tab_frames: dict[str, tk.Frame] = {}
         self.btn_back: Optional[tk.Button] = None
+        self._icon_refs: list[tk.PhotoImage] = []
 
-        top = tk.Frame(self, bg=BG)
-        top.pack(fill="x", padx=14, pady=(6, 3))
+        self._ico_back = get_icon("arrow_left", tone="secondary", size=12, master=self)
+        self._ico_help = get_icon("help", tone="accent_fg", size=14, master=self)
+        self._ico_settings = get_icon("settings", tone="secondary", size=12, master=self)
+        self._ico_folder = get_icon("folder_open", tone="secondary", size=12, master=self)
+        self._icon_refs.extend([self._ico_back, self._ico_help, self._ico_settings, self._ico_folder])
+
+        # ---- Header Dock ----
+        hdr = tk.Frame(self, bg=SURFACE_DOCK, padx=14, pady=6)
+        hdr.pack(fill="x")
+        hdr_row = tk.Frame(hdr, bg=SURFACE_DOCK)
+        hdr_row.pack(fill="x")
         if self._show_header_back:
-            hdr_row = tk.Frame(top, bg=BG)
-            hdr_row.pack(fill="x")
-            self.btn_back = button(hdr_row, back_label, self._close, bg=BTN, pady=2)
-            self.btn_back.pack(side="left", padx=(0, 8))
-            label(hdr_row, "? Help & Quick Guide", fg=FG, bold=True, bg=BG).pack(side="left")
-        else:
-            label(top, "? Help & Quick Guide", fg=FG, bold=True, bg=BG).pack(anchor="w")
+            self.btn_back = pill_button(
+                hdr_row,
+                _strip_back_arrow(back_label),
+                self._close,
+                image=self._ico_back,
+                padx=8,
+                pady=2,
+                font=FONT_SM_B,
+            )
+            self.btn_back.pack(side="left", padx=(0, 10))
+        ico_lbl = tk.Label(hdr_row, image=self._ico_help, bg=SURFACE_DOCK, bd=0)
+        ico_lbl._icon_ref = self._ico_help
+        ico_lbl.pack(side="left", padx=(0, 5))
+        label(hdr_row, "Help & Quick Guide", fg=FG, bold=True, bg=SURFACE_DOCK, font=FONT_B).pack(side="left")
         tk.Label(
-            top,
+            hdr_row,
             text="Simple guide to using your desktop stock widget.",
             fg=MUTED,
-            bg=BG,
-            font=_SMALL_FONT,
-            anchor="w",
-        ).pack(anchor="w", pady=(1, 0))
+            bg=SURFACE_DOCK,
+            font=FONT_XS,
+            anchor="e",
+        ).pack(side="right")
 
-        # ---- 3-Tab Bar ----
-        tab_bar = tk.Frame(self, bg=BG2, highlightthickness=1, highlightbackground=_CARD_BORDER)
-        tab_bar.pack(fill="x", padx=14, pady=(0, 5))
-        for key, title in _TAB_ORDER:
-            cell = tk.Frame(tab_bar, bg=BG2)
-            cell.pack(side="left", fill="x", expand=True)
-            btn = tk.Button(
-                cell,
-                text=title,
-                command=lambda k=key: self.select_tab(k),
-                bg=BG2,
-                fg=MUTED,
-                activebackground="#35353A",
-                activeforeground="#FFFFFF",
-                relief="flat",
-                bd=0,
+        divider(self, color=BORDER).pack(fill="x")
+
+        # ---- Segmented 3-Tab Bar ----
+        tab_wrap = tk.Frame(self, bg=SURFACE_SHELL)
+        tab_wrap.pack(fill="x", padx=14, pady=(6, 5))
+        tab_bar = tk.Frame(
+            tab_wrap,
+            bg=SURFACE_INSET,
+            padx=3,
+            pady=3,
+            highlightthickness=1,
+            highlightbackground=BORDER_INSET,
+            highlightcolor=BORDER_INSET,
+        )
+        tab_bar.pack(fill="x")
+        for idx, (key, title) in enumerate(_TAB_ORDER):
+            btn = pill_button(
+                tab_bar,
+                title,
+                lambda k=key: self.select_tab(k),
+                active=(key == initial_tab),
                 padx=10,
-                pady=5,
-                font=_SMALL_BOLD,
-                cursor="hand2",
+                pady=3,
+                font=FONT_SM_B,
             )
-            btn.pack(fill="x")
-            bar = tk.Frame(cell, bg=BG2, height=2)
-            bar.pack(fill="x")
-            self._tab_btns[key] = (btn, bar)
+            btn.pack(side="left", fill="x", expand=True, padx=(0 if idx == 0 else 3, 0))
+            self._tab_btns[key] = btn
 
-        self._tab_body = tk.Frame(self, bg=BG)
+        # ---- Scrollable Body ----
+        self._tab_body = tk.Frame(self, bg=SURFACE_SHELL)
         self._tab_body.pack(fill="both", expand=True, padx=14, pady=(0, 4))
-        self._tab_canvas = tk.Canvas(self._tab_body, bg=BG, highlightthickness=0, bd=0)
-        self._tab_sb = tk.Scrollbar(self._tab_body, orient="vertical", command=self._tab_canvas.yview)
+        self._tab_canvas = tk.Canvas(self._tab_body, bg=SURFACE_SHELL, highlightthickness=0, bd=0)
+        self._tab_sb = tk.Scrollbar(
+            self._tab_body,
+            orient="vertical",
+            command=self._tab_canvas.yview,
+            bg=SURFACE_CTRL,
+            troughcolor=SURFACE_SHELL,
+            activebackground=SURFACE_HOVER,
+            highlightthickness=0,
+            bd=0,
+        )
         self._tab_canvas.configure(yscrollcommand=self._tab_sb.set)
         self._tab_canvas.pack(side="left", fill="both", expand=True)
-        self._tab_inner = tk.Frame(self._tab_canvas, bg=BG)
+        self._tab_inner = tk.Frame(self._tab_canvas, bg=SURFACE_SHELL)
         self._tab_win_id = self._tab_canvas.create_window((0, 0), window=self._tab_inner, anchor="nw")
         self._tab_canvas.bind("<Configure>", self._on_canvas_configure)
         self.bind("<MouseWheel>", self.on_mousewheel)
         for key, _title in _TAB_ORDER:
-            self._tab_frames[key] = tk.Frame(self._tab_inner, bg=BG)
+            self._tab_frames[key] = tk.Frame(self._tab_inner, bg=SURFACE_SHELL)
 
         self._build_basics_tab()
         self._build_controls_tab()
         self._build_sessions_tab()
 
         self._tab_inner.update_idletasks()
-        base_w = max((f.winfo_reqwidth() for f in self._tab_frames.values()), default=600)
-        self._tab_base_w = max(560, base_w)
+        base_w = max((f.winfo_reqwidth() for f in self._tab_frames.values()), default=580)
+        self._tab_base_w = max(560, min(640, base_w))
         self._tab_canvas.config(width=self._tab_base_w)
         self._tab_canvas.itemconfigure(self._tab_win_id, width=self._tab_base_w)
 
-        # ---- Footer ----
-        foot = tk.Frame(self, bg=BG)
-        foot.pack(fill="x", padx=14, pady=(2, 6))
+        # ---- Footer Dock ----
+        divider(self, color=BORDER).pack(fill="x")
+        foot = tk.Frame(self, bg=SURFACE_DOCK, padx=14, pady=6)
+        foot.pack(fill="x")
         self.btn_open_settings: Optional[tk.Button] = None
         if callable(self._on_open_settings):
-            self.btn_open_settings = button(foot, "⚙ Open Settings", self._open_settings, bg=BTN)
+            self.btn_open_settings = pill_button(
+                foot,
+                "Open Settings",
+                self._open_settings,
+                image=self._ico_settings,
+                padx=9,
+                pady=3,
+                font=FONT_SM_B,
+            )
             self.btn_open_settings.pack(side="left", padx=(0, 6))
-        self.btn_open_folder = button(foot, "Open Data Folder", self._open_data_folder, bg=BTN)
+        self.btn_open_folder = pill_button(
+            foot,
+            "Open Data Folder",
+            self._open_data_folder,
+            image=self._ico_folder,
+            padx=9,
+            pady=3,
+            font=FONT_SM_B,
+        )
         self.btn_open_folder.pack(side="left", padx=(0, 8))
         self.lbl_status = tk.Label(
-            foot, text="", fg=MUTED, bg=BG, font=_SMALL_FONT, anchor="w", wraplength=240, justify="left"
+            foot,
+            text="",
+            fg=MUTED,
+            bg=SURFACE_DOCK,
+            font=FONT_XS,
+            anchor="w",
+            wraplength=220,
+            justify="left",
         )
         close_txt = "Done" if self._show_header_back else "Close"
-        self.btn_close = button(foot, close_txt, self._close, bg=ACCENT)
+        self.btn_close = pill_button(foot, close_txt, self._close, primary=True, padx=12, pady=3, font=FONT_SM_B)
         self.btn_close.pack(side="right")
         self.lbl_status.pack(side="left", fill="x", expand=True, padx=(0, 8))
 
@@ -150,118 +235,126 @@ class HelpPanel(tk.Frame):
 
     # ---- Layout Helpers --------------------------------------------------------------------
     def _card(self, parent: tk.Frame, title: str, *, last: bool = False) -> tk.Frame:
-        card = tk.Frame(parent, bg=BG2, highlightthickness=1, highlightbackground=_CARD_BORDER)
+        card = tk.Frame(
+            parent,
+            bg=SURFACE_CARD,
+            highlightthickness=1,
+            highlightbackground=BORDER,
+            highlightcolor=BORDER,
+        )
         card.pack(fill="x", pady=(0, 2 if last else 5))
-        label(card, title, fg=FG, bold=True, bg=BG2).pack(anchor="w", padx=12, pady=(5, 2))
+        label(card, title, fg=FG, bold=True, bg=SURFACE_CARD, font=_SMALL_BOLD).pack(
+            anchor="w", padx=12, pady=(4, 2)
+        )
         return card
 
-    @staticmethod
-    def _bullet(card: tk.Frame, text: str, *, fg: str = "#D4D4D8", bottom_pad: int = 2) -> None:
-        tk.Label(
+    def _bullet(self, card: tk.Frame, text: str, *, fg: str = FG_SECONDARY, bottom_pad: int = 2) -> None:
+        lbl = tk.Label(
             card,
             text=f"• {text}",
-            bg=BG2,
+            bg=SURFACE_CARD,
             fg=fg,
             font=_SMALL_FONT,
             anchor="w",
             justify="left",
-            wraplength=585,
-        ).pack(fill="x", padx=12, pady=(0, bottom_pad))
+            wraplength=565,
+        )
+        lbl.pack(fill="x", padx=12, pady=(0, bottom_pad))
+        self._wrap_labels.append((lbl, 28))
 
     @staticmethod
-    def _grid_body(card: tk.Frame, *, stretch_col: int = 1, bottom_pad: int = 5) -> tk.Frame:
-        body = tk.Frame(card, bg=BG2)
+    def _grid_body(card: tk.Frame, *, stretch_col: int = 1, bottom_pad: int = 4) -> tk.Frame:
+        body = tk.Frame(card, bg=SURFACE_CARD)
         body.pack(fill="x", padx=12, pady=(0, bottom_pad))
         body.columnconfigure(stretch_col, weight=1)
         return body
 
-    @staticmethod
     def _kv_row(
+        self,
         body: tk.Frame,
         row_idx: int,
         title: str,
         desc: str,
         *,
-        title_fg: str = "#93C5FD",
+        title_fg: str = ACCENT_FG,
         bottom_pad: int = 2,
     ) -> None:
         tk.Label(
             body,
             text=title,
-            bg=BG2,
+            bg=SURFACE_CARD,
             fg=title_fg,
             font=_SMALL_BOLD,
             anchor="nw",
             justify="left",
         ).grid(row=row_idx, column=0, sticky="nw", padx=(0, 12), pady=(0, bottom_pad))
-        tk.Label(
+        lbl = tk.Label(
             body,
             text=desc,
-            bg=BG2,
-            fg="#D4D4D8",
+            bg=SURFACE_CARD,
+            fg=FG_SECONDARY,
             font=_SMALL_FONT,
             anchor="w",
             justify="left",
-            wraplength=455,
-        ).grid(row=row_idx, column=1, sticky="w", pady=(0, bottom_pad))
+            wraplength=430,
+        )
+        lbl.grid(row=row_idx, column=1, sticky="w", pady=(0, bottom_pad))
+        self._wrap_labels.append((lbl, 185))
 
-    @staticmethod
-    def _key_row(body: tk.Frame, row_idx: int, keycap: str, desc: str, *, bottom_pad: int = 2) -> None:
+    def _key_row(self, body: tk.Frame, row_idx: int, keycap: str, desc: str, *, bottom_pad: int = 2) -> None:
         tk.Label(
             body,
             text=keycap,
-            bg=_KEYCAP_BG,
-            fg="#F8FAFC",
-            font=_KEYCAP_FONT,
+            bg=SURFACE_CTRL,
+            fg=FG,
+            font=mono_font(8, bold=True, master=self),
             padx=6,
             pady=1,
             highlightthickness=1,
-            highlightbackground=_KEYCAP_BORDER,
+            highlightbackground=BORDER_CTRL,
+            highlightcolor=BORDER_CTRL,
         ).grid(row=row_idx, column=0, sticky="w", padx=(0, 12), pady=(0, bottom_pad))
-        tk.Label(
+        lbl = tk.Label(
             body,
             text=desc,
-            bg=BG2,
-            fg="#D4D4D8",
+            bg=SURFACE_CARD,
+            fg=FG_SECONDARY,
             font=_SMALL_FONT,
             anchor="w",
             justify="left",
-            wraplength=455,
-        ).grid(row=row_idx, column=1, sticky="w", pady=(0, bottom_pad))
+            wraplength=410,
+        )
+        lbl.grid(row=row_idx, column=1, sticky="w", pady=(0, bottom_pad))
+        self._wrap_labels.append((lbl, 200))
 
-    @staticmethod
     def _pill_row(
+        self,
         body: tk.Frame,
         row_idx: int,
         badge: str,
-        badge_bg: str,
-        badge_fg: str,
+        tone: str,
         desc: str,
         *,
         bottom_pad: int = 2,
     ) -> None:
-        tk.Label(
-            body,
-            text=badge,
-            bg=badge_bg,
-            fg=badge_fg,
-            font=_SMALL_BOLD,
-            padx=8,
-            pady=1,
-        ).grid(row=row_idx, column=0, sticky="w", padx=(0, 10), pady=(0, bottom_pad))
-        tk.Label(
+        badge_label(body, badge, tone=tone, font=FONT_XS_B, padx=7, pady=1).grid(
+            row=row_idx, column=0, sticky="w", padx=(0, 10), pady=(0, bottom_pad)
+        )
+        lbl = tk.Label(
             body,
             text=desc,
-            bg=BG2,
-            fg="#D4D4D8",
+            bg=SURFACE_CARD,
+            fg=FG_SECONDARY,
             font=_SMALL_FONT,
             anchor="w",
             justify="left",
-            wraplength=515,
-        ).grid(row=row_idx, column=1, sticky="w", pady=(0, bottom_pad))
+            wraplength=505,
+        )
+        lbl.grid(row=row_idx, column=1, sticky="w", pady=(0, bottom_pad))
+        self._wrap_labels.append((lbl, 110))
 
-    @staticmethod
     def _dot_row(
+        self,
         body: tk.Frame,
         row_idx: int,
         color: str,
@@ -270,22 +363,24 @@ class HelpPanel(tk.Frame):
         *,
         bottom_pad: int = 1,
     ) -> None:
-        tk.Label(body, text="●", bg=BG2, fg=color, font=("Segoe UI", 10, "bold")).grid(
-            row=row_idx, column=0, sticky="w", padx=(0, 6), pady=(0, bottom_pad)
-        )
-        tk.Label(body, text=name, bg=BG2, fg=FG, font=_SMALL_BOLD, anchor="w").grid(
+        dot = tk.Canvas(body, width=10, height=10, bg=SURFACE_CARD, highlightthickness=0, bd=0)
+        dot.create_oval(1, 1, 9, 9, fill=color, outline="")
+        dot.grid(row=row_idx, column=0, sticky="w", padx=(0, 6), pady=(0, bottom_pad))
+        tk.Label(body, text=name, bg=SURFACE_CARD, fg=FG, font=_SMALL_BOLD, anchor="w").grid(
             row=row_idx, column=1, sticky="w", padx=(0, 10), pady=(0, bottom_pad)
         )
-        tk.Label(
+        lbl = tk.Label(
             body,
             text=desc,
-            bg=BG2,
-            fg="#D4D4D8",
+            bg=SURFACE_CARD,
+            fg=FG_SECONDARY,
             font=_SMALL_FONT,
             anchor="w",
             justify="left",
-            wraplength=500,
-        ).grid(row=row_idx, column=2, sticky="w", pady=(0, bottom_pad))
+            wraplength=490,
+        )
+        lbl.grid(row=row_idx, column=2, sticky="w", pady=(0, bottom_pad))
+        self._wrap_labels.append((lbl, 125))
 
     # ---- Tab 1: Basics ---------------------------------------------------------------------
     def _build_basics_tab(self) -> None:
@@ -294,9 +389,9 @@ class HelpPanel(tk.Frame):
         c1 = self._card(tab, "What This Widget Does")
         self._bullet(c1, "Stays quietly on your desktop behind open windows so it never blocks your work.")
         self._bullet(c1, "Monitors your US stocks in Pre-Market, Regular Hours, and After-Hours.")
-        self._bullet(c1, "Alert-only tool: it never connects to a broker and never places trades.", bottom_pad=6)
+        self._bullet(c1, "Alert-only tool: it never connects to a broker and never places trades.", bottom_pad=5)
 
-        c2 = self._card(tab, "The 3 Views")
+        c2 = self._card(tab, "Workspace Views")
         g2 = self._grid_body(c2)
         self._kv_row(g2, 0, "Main Widget", "Your full desktop watchlist pinned to your wallpaper.")
         self._kv_row(g2, 1, "Mini Tracker", "A small always-on-top corner strip for quick glances over other apps.")
@@ -308,20 +403,20 @@ class HelpPanel(tk.Frame):
             bottom_pad=0,
         )
 
-        c3 = self._card(tab, "Top-Right Header Icons")
+        c3 = self._card(tab, "Bottom Dock Icons")
         g3 = self._grid_body(c3, bottom_pad=4)
-        self._kv_row(g3, 0, "Calendar (📅)", "2-Week Earnings & US/India IPO Calendar (Esc = back, ⤢ = pop out).", bottom_pad=1)
-        self._kv_row(g3, 1, "Filter (funnel)", "Choose which stocks appear on the Main Widget (hidden stocks still fire alerts).", bottom_pad=1)
-        self._kv_row(g3, 2, "Bell (🔔)", "Opens the Alerts Inbox for alerts triggered while you were away.", bottom_pad=1)
+        self._kv_row(g3, 0, "Calendar", "2-Week Earnings & US/India IPO Calendar (Esc = back, Pop out).", bottom_pad=1)
+        self._kv_row(g3, 1, "Filter", "Choose which stocks appear on the Main Widget (hidden stocks still fire alerts).", bottom_pad=1)
+        self._kv_row(g3, 2, "Bell", "Opens the Alerts Inbox for alerts triggered while you were away.", bottom_pad=1)
         self._kv_row(g3, 3, "Mini switch", "Turns the floating Mini Tracker on or off.", bottom_pad=1)
-        self._kv_row(g3, 4, "Gear (⚙)", "Opens Edit Mode.", bottom_pad=0)
+        self._kv_row(g3, 4, "Gear", "Opens Edit Mode.", bottom_pad=0)
 
         c4 = self._card(tab, "API Keys (First-Time Setup)", last=True)
         self._bullet(
             c4,
             "Live quotes use a free Finnhub API key. Add or manage keys anytime in Settings → Live Feed & Keys "
             "(adding more free keys speeds up updates on larger watchlists).",
-            bottom_pad=6,
+            bottom_pad=5,
         )
 
     # ---- Tab 2: Clicks & Shortcuts ---------------------------------------------------------
@@ -334,20 +429,20 @@ class HelpPanel(tk.Frame):
             g1,
             0,
             "Right-click a stock",
-            "See the Day / Pre-Market Range bar, open a chart, edit alerts, or filter stocks (works on Main Widget & Mini Tracker).",
+            "See the Day / Pre-Market Range bar, open a chart, edit alerts, or filter stocks (Main Widget & Mini Tracker).",
         )
         self._kv_row(g1, 1, "Double-click a stock", "Open Edit Mode directly to that stock.")
         self._kv_row(g1, 2, "Drag a row (Edit Mode)", "Reorder your watchlist (press Esc to cancel).")
         self._kv_row(
             g1,
             3,
-            "✥ Move (Edit Mode)",
+            "Move (Edit Mode)",
             "Drag the Main Widget anywhere on any monitor (Reset position snaps it back).",
             bottom_pad=0,
         )
 
         c2 = self._card(tab, "Keyboard Shortcuts (Work Anywhere)", last=True)
-        g2 = self._grid_body(c2, bottom_pad=3)
+        g2 = self._grid_body(c2, bottom_pad=2)
         shortcuts = (
             ("Alt + W (hold)", "Peek the Main Widget over all open windows (works even when hidden)."),
             ("Alt + Shift + H", "Hide or show both widgets for instant privacy (alerts keep running)."),
@@ -364,11 +459,11 @@ class HelpPanel(tk.Frame):
         tk.Label(
             c2,
             text="Tip: Press Esc inside Edit Mode (or wait 60s) to return to the desktop view.",
-            bg=BG2,
+            bg=SURFACE_CARD,
             fg=MUTED,
-            font=_SMALL_FONT,
+            font=FONT_XS,
             anchor="w",
-        ).pack(fill="x", padx=12, pady=(1, 5))
+        ).pack(fill="x", padx=12, pady=(1, 4))
 
     # ---- Tab 3: Sessions & Alerts ----------------------------------------------------------
     def _build_sessions_tab(self) -> None:
@@ -380,32 +475,28 @@ class HelpPanel(tk.Frame):
             g1,
             0,
             "PH",
-            "#78350F",
-            "#FDE68A",
+            "amber",
             "Pre-Market (4:00–9:30 AM ET): Early trading before the bell; right-click shows the Pre-Market (PH) Range.",
         )
         self._pill_row(
             g1,
             1,
             "RH",
-            "#14532D",
-            "#86EFAC",
+            "green",
             "Regular Hours (9:30 AM–4:00 PM ET): Main market with ~1-second live updates and brief green/red price flashes.",
         )
         self._pill_row(
             g1,
             2,
             "AH",
-            "#312E81",
-            "#C7D2FE",
+            "accent",
             "After-Hours (4:00–8:00 PM ET): Evening trading after the closing bell.",
         )
         self._pill_row(
             g1,
             3,
             "Closed",
-            "#334155",
-            "#E2E8F0",
+            "neutral",
             "Overnight, weekends & US holidays: Calm silver prices showing the last trading session.",
             bottom_pad=0,
         )
@@ -419,7 +510,7 @@ class HelpPanel(tk.Frame):
             2,
             RED,
             "Red",
-            "Offline, no API key configured, or server problem (hover the top bar for details).",
+            "Offline, no API key configured, or server problem (hover the bottom dock for details).",
             bottom_pad=0,
         )
 
@@ -441,7 +532,7 @@ class HelpPanel(tk.Frame):
         )
         self._bullet(
             c3,
-            "Alerts Inbox (🔔): Missed alerts (including while your PC slept) wait in the Inbox with live price comparison plus 1-click Chart and Re-arm.",
+            "Alerts Inbox: Missed alerts (including while your PC slept) wait in the Inbox with live price comparison plus 1-click Chart and Re-arm.",
             bottom_pad=4,
         )
 
@@ -450,6 +541,19 @@ class HelpPanel(tk.Frame):
         if hasattr(self, "_tab_canvas") and hasattr(self, "_tab_win_id"):
             cw = max(1, int(e.width))
             self._tab_canvas.itemconfigure(self._tab_win_id, width=cw)
+            self._update_wraplengths(cw)
+
+    def _update_wraplengths(self, cw: int) -> None:
+        if cw < 240:
+            return
+        for lbl, sub in getattr(self, "_wrap_labels", ()):
+            try:
+                if lbl.winfo_exists():
+                    target = max(160, int(cw) - int(sub))
+                    if int(float(lbl.cget("wraplength"))) != target:
+                        lbl.config(wraplength=target)
+            except tk.TclError:
+                pass
 
     def on_mousewheel(self, e) -> str:
         if not getattr(e, "delta", 0) or not hasattr(self, "_tab_canvas"):
@@ -469,10 +573,15 @@ class HelpPanel(tk.Frame):
     def sync_scroll_viewport(self, max_body_h: Optional[int] = None) -> None:
         if not hasattr(self, "_tab_canvas") or not self._tab_canvas.winfo_exists():
             return
+        if max_body_h is not None:
+            self._last_max_body_h = max(120, int(max_body_h))
+        elif self._last_max_body_h is not None:
+            max_body_h = self._last_max_body_h
         try:
             self._tab_inner.update_idletasks()
             active = self._tab_frames.get(self._active_tab)
-            req_w = max(getattr(self, "_tab_base_w", 580), self._tab_inner.winfo_reqwidth())
+            alloc_w = int(self._tab_canvas.winfo_width() or 0)
+            req_w = alloc_w if alloc_w > 1 else max(getattr(self, "_tab_base_w", 580), self._tab_inner.winfo_reqwidth())
             req_h = max(1, (active.winfo_reqheight() if active is not None else self._tab_inner.winfo_reqheight()))
             if max_body_h is None:
                 top = self.winfo_toplevel()
@@ -488,8 +597,12 @@ class HelpPanel(tk.Frame):
                         pass
                 max_body_h = max(200, (b - t) - 180)
             vis_h = min(req_h, max(120, int(max_body_h)))
-            self._tab_canvas.config(width=req_w, height=vis_h, scrollregion=(0, 0, req_w, req_h))
+            cfg_kw: dict = {"height": vis_h, "scrollregion": (0, 0, req_w, req_h)}
+            if alloc_w <= 1:
+                cfg_kw["width"] = req_w
+            self._tab_canvas.config(**cfg_kw)
             self._tab_canvas.itemconfigure(self._tab_win_id, width=req_w)
+            self._update_wraplengths(req_w)
             if req_h > vis_h:
                 if not self._tab_sb.winfo_manager():
                     self._tab_sb.pack(side="right", fill="y")
@@ -507,15 +620,13 @@ class HelpPanel(tk.Frame):
         key = tab_key if tab_key in self._tab_frames else "basics"
         self._active_tab = key
         for k, frame in self._tab_frames.items():
-            btn, bar = self._tab_btns[k]
+            btn = self._tab_btns[k]
             if k == key:
                 frame.pack(fill="both", expand=True)
-                btn.config(bg="#2B2B30", fg="#FFFFFF")
-                bar.config(bg=ACCENT)
+                btn.set_active(True)
             else:
                 frame.pack_forget()
-                btn.config(bg=BG2, fg=MUTED)
-                bar.config(bg=BG2)
+                btn.set_active(False)
         self.sync_scroll_viewport()
         if getattr(self, "_ready", False) and callable(self._on_size_change):
             try:
@@ -568,12 +679,12 @@ class HelpDialog(tk.Toplevel):
         on_open_settings: Optional[Callable[[], None]] = None,
         open_folder_fn: Optional[Callable[[str], None]] = None,
     ):
-        super().__init__(parent, bg=BG)
+        super().__init__(parent, bg=SURFACE_SHELL)
         self._closing = False
         self._ready = False
 
         self.title("Help & Quick Guide — Stock Alert Widget")
-        self.configure(bg=BG)
+        self.configure(bg=SURFACE_SHELL)
         self.resizable(False, False)
         set_transient_if_mapped(self, parent)
         try:

@@ -652,7 +652,7 @@ def test_l13_l15_l17_l21_l22_l26_l29_l31_ui_polish(tmp_path, tk_root):
     assert not hasattr(EditPanel, "_open_keys_status")
     view.enter_edit()
     tk_root.update_idletasks()
-    brk_lbl = view.panel._rows["BRK.A"][1].cget("text")
+    brk_lbl = view.panel._row_widgets["BRK.A"]["lbl_price"].cget("text")
     assert "750000.00" in brk_lbl
     view.exit_edit()
 

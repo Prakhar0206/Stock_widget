@@ -7,6 +7,7 @@ transition, alpha/geometry call, and modal executes on a real Win32 desktop out 
 from __future__ import annotations
 
 import ctypes
+import logging
 import os
 import subprocess
 import sys
@@ -15,6 +16,8 @@ import time
 import uuid
 from pathlib import Path
 from typing import BinaryIO, Optional
+
+log = logging.getLogger("saw.run_tests_hidden")
 
 HIDDEN_DESKTOP_ENV = "STOCK_WIDGET_HIDDEN_DESKTOP"
 DEFAULT_PYTEST_ARGS: tuple[str, ...] = ("-p", "no:cacheprovider", "-q")
@@ -79,6 +82,35 @@ def _is_valid_handle(h) -> bool:
         return False
     val = int(h.value) if hasattr(h, "value") else int(h)
     return val != 0 and val != int(_INVALID_HANDLE_VALUE or -1)
+
+
+class _TextSinkAdapter:
+    """Adapt a text-only stream (no `.buffer`) to accept raw byte chunks."""
+
+    def __init__(self, stream) -> None:
+        self._stream = stream
+
+    def write(self, data: bytes) -> int:
+        self._stream.write(data.decode("utf-8", errors="replace"))
+        return len(data)
+
+    def flush(self) -> None:
+        flush_fn = getattr(self._stream, "flush", None)
+        if callable(flush_fn):
+            flush_fn()
+
+
+def _resolve_binary_sink(explicit: Optional[BinaryIO], fallback) -> tuple[BinaryIO, Optional[BinaryIO]]:
+    """Return `(sink, owned_handle_to_close)` supporting streams without `.buffer` and `None`."""
+    if explicit is not None:
+        return explicit, None
+    buf = getattr(fallback, "buffer", None)
+    if buf is not None:
+        return buf, None
+    if fallback is not None and callable(getattr(fallback, "write", None)):
+        return _TextSinkAdapter(fallback), None  # type: ignore[return-value]
+    fh = open(os.devnull, "wb")
+    return fh, fh
 
 
 def _run_on_hidden_desktop_win32(
@@ -226,12 +258,16 @@ def _run_on_hidden_desktop_win32(
         if _is_valid_handle(handle):
             kernel32.CloseHandle(handle)
 
-    out_sink: BinaryIO = stdout_stream if stdout_stream is not None else sys.stdout.buffer
-    err_sink: BinaryIO = stderr_stream if stderr_stream is not None else sys.stderr.buffer
+    out_sink, own_out = _resolve_binary_sink(stdout_stream, sys.stdout)
+    err_sink, own_err = _resolve_binary_sink(stderr_stream, sys.stderr)
 
     desk_name = f"{desktop_prefix}_{os.getpid()}_{uuid.uuid4().hex[:8]}"
     h_desk = user32.CreateDesktopW(desk_name, None, None, 0, _GENERIC_ALL, None)
     if not _is_valid_handle(h_desk):
+        if own_out is not None:
+            own_out.close()
+        if own_err is not None:
+            own_err.close()
         err = ctypes.get_last_error()
         raise OSError(err, f"CreateDesktopW({desk_name!r}) failed (Win32 error {err})")
 
@@ -242,6 +278,7 @@ def _run_on_hidden_desktop_win32(
     h_in = wt.HANDLE()
     h_job = wt.HANDLE()
     pi = PROCESS_INFORMATION()
+    resumed = False
     desktop_closed = False
     exit_code = 1
 
@@ -325,8 +362,17 @@ def _run_on_hidden_desktop_win32(
         h_in = wt.HANDLE()
 
         if _is_valid_handle(h_job):
-            kernel32.AssignProcessToJobObject(h_job, pi.hProcess)
-        kernel32.ResumeThread(pi.hThread)
+            if not kernel32.AssignProcessToJobObject(h_job, pi.hProcess):
+                err = ctypes.get_last_error()
+                log.warning("AssignProcessToJobObject failed (Win32 error %d)", err)
+                _safe_close(h_job)
+                h_job = wt.HANDLE()
+        if kernel32.ResumeThread(pi.hThread) == 0xFFFFFFFF:
+            err = ctypes.get_last_error()
+            kernel32.TerminateProcess(pi.hProcess, 1)
+            kernel32.WaitForSingleObject(pi.hProcess, 3000)
+            raise OSError(err, f"ResumeThread failed (Win32 error {err})")
+        resumed = True
 
         def _pump(handle_val, sink: BinaryIO) -> None:
             buf = ctypes.create_string_buffer(_READ_CHUNK_BYTES)
@@ -352,6 +398,11 @@ def _run_on_hidden_desktop_win32(
             kernel32.TerminateProcess(pi.hProcess, 130)
             kernel32.WaitForSingleObject(pi.hProcess, 3000)
 
+        # Close job object (KILL_ON_JOB_CLOSE) before joining pump threads so stray
+        # grandchildren cannot keep stdout/stderr pipes open and hang joins.
+        _safe_close(h_job)
+        h_job = wt.HANDLE()
+
         t_out.join(timeout=5.0)
         t_err.join(timeout=5.0)
 
@@ -364,6 +415,9 @@ def _run_on_hidden_desktop_win32(
             else:
                 exit_code = 1
     finally:
+        if not resumed and _is_valid_handle(pi.hProcess):
+            kernel32.TerminateProcess(pi.hProcess, 1)
+            kernel32.WaitForSingleObject(pi.hProcess, 3000)
         _safe_close(w_out)
         _safe_close(w_err)
         _safe_close(h_in)
@@ -372,11 +426,29 @@ def _run_on_hidden_desktop_win32(
         _safe_close(pi.hThread)
         _safe_close(pi.hProcess)
         _safe_close(h_job)
+        if own_out is not None:
+            try:
+                own_out.close()
+            except Exception:
+                pass
+        if own_err is not None:
+            try:
+                own_err.close()
+            except Exception:
+                pass
+        last_err = 0
         for _ in range(10):
             if user32.CloseDesktop(h_desk):
                 desktop_closed = True
                 break
+            last_err = ctypes.get_last_error()
             time.sleep(0.025)
+        if not desktop_closed:
+            log.warning(
+                "CloseDesktop(%r) failed after retries (Win32 error %d)",
+                desk_name,
+                last_err,
+            )
 
     return exit_code, desktop_closed
 

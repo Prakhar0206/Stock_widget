@@ -18,7 +18,7 @@ from providers.mock import MockProvider
 from store import Store
 from test_config_store import EXAMPLE, write
 from ui.calendar_panel import CalendarPanel, CalendarPopoutWindow
-from ui.common import AMBER, BG2, MUTED, TkTimers
+from ui.common import AMBER, BG2, MUTED, SURFACE_CTRL, TkTimers
 from ui.editor import AddStockDialog, AddStockPanel
 from ui.widget import WidgetView
 
@@ -103,11 +103,10 @@ def test_calendar_header_button_calm_vs_urgent_and_tooltip(tmp_path):
         assert cal_bbox is not None and flt_bbox is not None
         # Positioned immediately to the LEFT of the Filter pill
         assert cal_bbox[2] <= flt_bbox[0]
-        assert len([i for i in c.find_all() if c.type(i) == "rectangle"]) == 0
 
         # Calm default when no urgent events exist
-        assert c.itemcget(view._calendar_items["bg"], "fill") == BG2
-        assert c.itemcget(view._calendar_items["lbl"], "fill") == MUTED
+        assert c.itemcget(view._calendar_items["bg"], "fill").upper() == SURFACE_CTRL.upper()
+        assert str(c.itemcget(view._calendar_items["lbl"], "image")) != ""
         assert view._calendar_items["dot"] is None
         assert "Calendar" in view.tooltips["status_calendar_btn"]
 
@@ -128,11 +127,10 @@ def test_calendar_header_button_calm_vs_urgent_and_tooltip(tmp_path):
         ctrl._notify_calendar_listeners()
         root.update()
 
-        assert c.itemcget(view._calendar_items["bg"], "fill") == BG2
-        assert c.itemcget(view._calendar_items["lbl"], "fill") == MUTED
+        assert c.itemcget(view._calendar_items["bg"], "fill").upper() == SURFACE_CTRL.upper()
+        assert str(c.itemcget(view._calendar_items["lbl"], "image")) != ""
         assert view._calendar_items["dot"] is None
         assert "AAPL" in view.tooltips["status_calendar_btn"]
-        assert len([i for i in c.find_all() if c.type(i) == "rectangle"]) == 0
 
         view.cleanup()
     finally:
@@ -234,17 +232,17 @@ def test_open_add_stock_prefilled_and_popover_next_earnings_hud_and_mini(tmp_pat
     root, _st, ctrl, _layer, view = _setup_app(tmp_path, snapshot=snap)
     try:
         # 1. Main HUD StockRowPopover shows Next Earnings for AAPL and hides it for TTWO
-        ry1, ry2, sym = view._row_hitboxes[0]
+        rx1, ry1, rx2, ry2, sym = view._row_hitboxes[0]
         assert sym == "AAPL"
-        view._on_canvas_right_click(type("E", (), {"y": (ry1 + ry2) / 2, "x_root": 120, "y_root": 160})())
+        view._on_canvas_right_click(type("E", (), {"x": (rx1 + rx2) / 2, "y": (ry1 + ry2) / 2, "x_root": 120, "y_root": 160})())
         pop = view._row_popover
         assert pop.is_open
         assert "Next Earnings" in pop._lbl_earnings.cget("text")
         assert pop._lbl_earnings.winfo_manager() == "pack"
 
-        ry1b, ry2b, symb = view._row_hitboxes[1]
+        rx1b, ry1b, rx2b, ry2b, symb = view._row_hitboxes[1]
         assert symb == "TTWO"
-        view._on_canvas_right_click(type("E", (), {"y": (ry1b + ry2b) / 2, "x_root": 120, "y_root": 200})())
+        view._on_canvas_right_click(type("E", (), {"x": (rx1b + rx2b) / 2, "y": (ry1b + ry2b) / 2, "x_root": 120, "y_root": 200})())
         assert pop.is_open
         assert pop._lbl_earnings.winfo_manager() == ""
 

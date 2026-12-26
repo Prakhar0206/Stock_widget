@@ -20,7 +20,7 @@ from notifier import Notifier, NullBackends
 from providers.mock import MockProvider
 from store import Store
 from test_config_store import EXAMPLE, write
-from ui.common import ACCENT, BG, BG2, BTN, FG, MUTED, TkTimers
+from ui.common import ACCENT, ACCENT_ACTIVE_BG, BG, BG2, BTN, FG, MUTED, TkTimers
 from ui import mini_tracker
 from ui.mini_tracker import (
     ALPHA,
@@ -231,8 +231,9 @@ def test_mini_tracker_alert_pill_acknowledge(tk_app):
     try:
         assert win._alerting is True
         assert "1 Alert" in win.center.cget("text")
-        assert win.center.cget("bg").upper() == "#FBBF24"
-        assert win.center.cget("fg").upper() == "#111111"
+        assert str(win.center.cget("image")) != ""
+        assert win.center.cget("bg").upper() == "#2E2009"
+        assert win.center.cget("fg").upper() == "#FBBF24"
 
         # Click the alert pill
         win._center_click(None)
@@ -259,9 +260,10 @@ def test_mini_tracker_critical_alert_pill(tk_app):
     )
     try:
         assert win._alerting is True
-        assert "🚨 2 Alerts" in win.center.cget("text")
-        assert win.center.cget("bg").upper() == "#F87171"
-        assert win.center.cget("fg").upper() == "#111111"
+        assert "2 Alerts" in win.center.cget("text")
+        assert str(win.center.cget("image")) != ""
+        assert win.center.cget("bg").upper() == "#32181C"
+        assert win.center.cget("fg").upper() == "#F87171"
     finally:
         win.destroy()
 
@@ -330,7 +332,8 @@ def test_end_to_end_alert_flow_in_mini_tracker(tk_app):
     }
     view._refresh_mini()
     assert view.mini._alerting is True
-    assert "🚨 1 Alert" in view.mini.center.cget("text")
+    assert "1 Alert" in view.mini.center.cget("text")
+    assert str(view.mini.center.cget("image")) != ""
 
     # Acknowledge via clicking the center pill
     view.mini._center_click(None)
@@ -372,10 +375,11 @@ def test_edit_mode_and_mini_tracker_coexistence(tk_app):
     assert view.editing is True
     assert view.panel.btn_mini.cget("bg").upper() == BTN.upper()
 
-    # Open Mini Tracker from Edit Mode -> ACCENT
+    # Open Mini Tracker from Edit Mode -> ACCENT_ACTIVE_BG + ACCENT border
     view.toggle_mini()
     assert view.mini is not None and view.mini.winfo_exists()
-    assert view.panel.btn_mini.cget("bg").upper() == ACCENT.upper()
+    assert view.panel.btn_mini.cget("bg").upper() == ACCENT_ACTIVE_BG.upper()
+    assert view.panel.btn_mini.cget("highlightbackground").upper() == ACCENT.upper()
 
     # Close Mini Tracker via X while in Edit Mode -> immediately syncs back to BTN
     view.mini._close()
@@ -385,7 +389,8 @@ def test_edit_mode_and_mini_tracker_coexistence(tk_app):
 
     # Open again, exit Edit Mode, and verify Mini Tracker stays open
     view.toggle_mini()
-    assert view.panel.btn_mini.cget("bg").upper() == ACCENT.upper()
+    assert view.panel.btn_mini.cget("bg").upper() == ACCENT_ACTIVE_BG.upper()
+    assert view.panel.btn_mini.cget("highlightbackground").upper() == ACCENT.upper()
     view.exit_edit()
     assert view.editing is False
     assert view.mini.winfo_exists()
@@ -456,7 +461,7 @@ def test_toggle_switch_is_far_right_of_header(tk_app):
     right = view.canvas.bbox("status_mini_tracker")[2]
     for tag in ("status_sun_moon", "status_heartbeat", "status_clocks"):
         assert view.canvas.bbox(tag)[2] < view.canvas.bbox("status_mini_tracker")[0]
-    assert int(float(view.canvas.cget("width"))) - right <= 40
+    assert int(float(view.canvas.cget("width"))) - right <= 64
 
 
 def test_toggle_switch_syncs_when_mini_closed_with_x(tk_app):
@@ -472,10 +477,10 @@ def test_toggle_switch_syncs_when_mini_closed_with_x(tk_app):
 # ---- 2. main widget theme (no glass / -transparentcolor) -----------------------------
 def test_mini_tracker_matches_main_widget_theme(tk_app):
     root, *_ = tk_app
-    assert mini_tracker.BG == BG == "#202020"
-    assert mini_tracker.BG2 == BG2 == "#2D2D2D"
-    assert mini_tracker.BORDER == BORDER == "#444444"
-    assert mini_tracker.FLASH_BG == FLASH_BG == "#4B5563"
+    assert mini_tracker.BG == BG == "#0D0F12"
+    assert mini_tracker.BG2 == BG2 == "#14171E"
+    assert mini_tracker.BORDER == BORDER == "#232730"
+    assert mini_tracker.FLASH_BG == FLASH_BG == "#2E2009"
     assert not hasattr(mini_tracker, "KEY")
     assert not hasattr(mini_tracker, "GLASS")
     assert not hasattr(mini_tracker, "apply_glass")

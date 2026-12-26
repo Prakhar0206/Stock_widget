@@ -33,14 +33,19 @@ US_EXCHANGE_LABELS: dict[str, str] = {
     "BTS": "ARCA",
 }
 
-_SHARE_CLASS_HYPHEN_RE = re.compile(r"^([A-Z0-9]{1,5})-([A-C])$")
-_CLEAN_US_SYMBOL_RE = re.compile(r"^[A-Z0-9]{1,5}(?:\.[A-C])?$")
+_SHARE_CLASS_HYPHEN_RE = re.compile(r"^(?=[A-Z0-9]*[A-Z])([A-Z0-9]{1,5})-([A-C])$")
+_CLEAN_US_SYMBOL_RE = re.compile(r"^(?=[A-Z0-9]*[A-Z])[A-Z0-9]{1,5}(?:\.[A-C])?$")
 _WORD_SPLIT_RE = re.compile(r"[^a-z0-9]+")
 
 _CACHE_TTL_S = 300.0
+_NEG_CACHE_TTL_S = 45.0
+_YAHOO_429_COOLDOWN_S = 60.0
 _CACHE_MAX_ENTRIES = 64
 _cache_lock = threading.Lock()
 _yahoo_cache: dict[str, tuple[float, list["SymbolSuggestion"]]] = {}
+_yahoo_429_until = 0.0
+_session_lock = threading.Lock()
+_shared_session = None
 
 
 @dataclass(frozen=True)
@@ -460,6 +465,23 @@ def search_local(
 
 
 _PAREN_ALIAS_RE = re.compile(r"\(([^)]+)\)")
+_SHARE_CLASS_SUFFIX_RE = re.compile(r"\bclass\s+[a-z]\b", re.IGNORECASE)
+_CORP_SUFFIXES = frozenset({
+    "inc", "corp", "corporation", "co", "company", "ltd", "limited",
+    "plc", "llc", "lp", "holdings", "group",
+})
+
+
+def _strip_corp_suffixes(words: list[str]) -> list[str]:
+    out = list(words)
+    while len(out) > 1 and out[-1] in _CORP_SUFFIXES:
+        out.pop()
+    return out
+
+
+def _company_base_key(name: str) -> str:
+    stripped = _SHARE_CLASS_SUFFIX_RE.sub("", _PAREN_ALIAS_RE.sub("", name))
+    return " ".join(_strip_corp_suffixes(_tokens(stripped)))
 
 
 def resolve_company_name_local(
@@ -486,15 +508,26 @@ def resolve_company_name_local(
     q_compact = " ".join(q_words)
     if not q_compact:
         return None
+    q_stripped = " ".join(_strip_corp_suffixes(q_words))
 
-    # 1. Exact normalized company name match (e.g., "apple", "tesla", "oracle", "nike").
+    # Do not hijack ALL-CAPS valid US tickers outside the catalog (e.g. SEA, HP, HOME, CROWN, ROSS, BANK.A, BANK-A).
+    if q.isupper() and (
+        (len(q_words) == 1 and _CLEAN_US_SYMBOL_RE.match(q))
+        or (("." in q or "-" in q) and q_norm)
+    ):
+        return None
+
+    # 1. Exact normalized company name match (e.g., "apple", "apple inc", "tesla", "oracle", "nike").
     for sym, name, exch in LOCAL_US_SYMBOLS:
-        name_compact = " ".join(_tokens(name))
-        if name_compact == q_compact:
+        name_words = _tokens(name)
+        name_compact = " ".join(name_words)
+        name_stripped = " ".join(_strip_corp_suffixes(name_words))
+        if name_compact == q_compact or name_stripped == q_stripped:
             return SymbolSuggestion(symbol=sym, name=name, exchange=exch, source="local")
 
     # 2. Unambiguous single-word brand / alias match (len >= 4 so tickers like "APP"/"ON" stay safe).
     if len(q_words) == 1 and len(q_compact) >= 4:
+        matches: list[SymbolSuggestion] = []
         for sym, name, exch in LOCAL_US_SYMBOLS:
             base_name = _PAREN_ALIAS_RE.sub("", name).strip()
             base_words = _tokens(base_name)
@@ -503,7 +536,13 @@ def resolve_company_name_local(
             for grp in _PAREN_ALIAS_RE.findall(name):
                 alias_tokens.extend(_tokens(grp))
             if q_compact == first_word or q_compact in alias_tokens:
-                return SymbolSuggestion(symbol=sym, name=name, exchange=exch, source="local")
+                matches.append(SymbolSuggestion(symbol=sym, name=name, exchange=exch, source="local"))
+        if len(matches) == 1:
+            return matches[0]
+        if len(matches) > 1 and len({_company_base_key(m.name) for m in matches}) == 1:
+            return matches[0]
+        if matches:
+            return None
 
     # 3. Multi-word query fallback (e.g., "take two" -> TTWO, "berkshire hathaway" -> BRK.B).
     if len(q_words) >= 2:
@@ -516,10 +555,31 @@ def resolve_company_name_local(
     return None
 
 
+def _get_shared_session():
+    global _shared_session
+    with _session_lock:
+        if _shared_session is None:
+            import requests
+            sess = requests.Session()
+            sess.headers.update(_YAHOO_HEADERS)
+            _shared_session = sess
+        return _shared_session
+
+
 def clear_search_cache() -> None:
-    """Clear the in-memory Yahoo symbol search cache (used by tests)."""
+    """Clear the in-memory Yahoo symbol search cache, 429 cooldown, and pooled session."""
+    global _yahoo_429_until, _shared_session
     with _cache_lock:
         _yahoo_cache.clear()
+        _yahoo_429_until = 0.0
+    with _session_lock:
+        sess = _shared_session
+        _shared_session = None
+    if sess is not None:
+        try:
+            sess.close()
+        except Exception:
+            pass
 
 
 def _parse_yahoo_search_payload(payload: object, limit: int) -> list[SymbolSuggestion]:
@@ -561,26 +621,28 @@ def search_yahoo_symbols(
     use_cache: bool = True,
 ) -> list[SymbolSuggestion]:
     """Query Yahoo Finance's zero-key search endpoint filtered to US equities & ETFs. Never raises."""
+    global _yahoo_429_until
     q = str(query or "").strip()
     if len(q) < 2 or limit <= 0:
         return []
     cache_key = q.lower()
     now_m = time.monotonic()
-    if use_cache:
-        with _cache_lock:
+    with _cache_lock:
+        if now_m < _yahoo_429_until:
+            return []
+        if use_cache:
             hit = _yahoo_cache.get(cache_key)
-            if hit is not None and (now_m - hit[0]) < _CACHE_TTL_S:
-                return list(hit[1][:limit])
+            if hit is not None:
+                ttl = _CACHE_TTL_S if hit[1] else _NEG_CACHE_TTL_S
+                if (now_m - hit[0]) < ttl:
+                    return list(hit[1][:limit])
 
-    owns_session = False
     sess = session
     if sess is None:
         try:
-            import requests
+            sess = _get_shared_session()
         except Exception:
             return []
-        sess = requests.Session()
-        owns_session = True
     try:
         resp = sess.get(
             YAHOO_SEARCH_URL,
@@ -588,21 +650,20 @@ def search_yahoo_symbols(
             headers=_YAHOO_HEADERS,
             timeout=timeout,
         )
-        if getattr(resp, "status_code", 0) != 200:
+        status = int(getattr(resp, "status_code", 0) or 0)
+        if status == 429:
+            with _cache_lock:
+                _yahoo_429_until = time.monotonic() + _YAHOO_429_COOLDOWN_S
+            return []
+        if status != 200:
             return []
         data = resp.json()
         parsed = _parse_yahoo_search_payload(data, max(limit, 8))
     except Exception:
         log.debug("yahoo symbol search failed for %r", q, exc_info=True)
         return []
-    finally:
-        if owns_session:
-            try:
-                sess.close()
-            except Exception:
-                pass
 
-    if use_cache and parsed:
+    if use_cache:
         with _cache_lock:
             if len(_yahoo_cache) >= _CACHE_MAX_ENTRIES:
                 oldest_key = min(_yahoo_cache, key=lambda k: _yahoo_cache[k][0])

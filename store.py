@@ -45,28 +45,36 @@ def _parse_log_time(value) -> datetime:
     return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
 
 
-def atomic_write_bytes(path: Path, data: bytes) -> None:
+def _reject_json_constant(value: str):
+    raise ValueError(f"Invalid JSON constant: {value}")
+
+
+def atomic_write_bytes(path: Path, data: bytes, *, fast: bool = False) -> None:
     """Temp file in the same folder, flush + fsync, then replace. A crash never leaves half a file."""
     path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=path.name + ".", suffix=".tmp")
     try:
         with os.fdopen(fd, "wb") as f:
             f.write(data)
             f.flush()
-            try:
-                os.fsync(f.fileno())
-            except (OSError, AttributeError):
-                pass
-        for attempt in range(10):
+            if not fast:
+                try:
+                    os.fsync(f.fileno())
+                except (OSError, AttributeError):
+                    pass
+        attempts = 1 if fast else 10
+        for attempt in range(attempts):
             try:
                 os.replace(tmp, path)
                 break
             except PermissionError:
-                if attempt == 9:
+                if attempt == attempts - 1:
                     raise
                 import time
                 time.sleep(0.02 * (attempt + 1))
-        _fsync_dir(path.parent)
+        if not fast:
+            _fsync_dir(path.parent)
     except BaseException:
         try:
             os.unlink(tmp)
@@ -75,15 +83,16 @@ def atomic_write_bytes(path: Path, data: bytes) -> None:
         raise
 
 
-def atomic_write_text(path: Path, text: str) -> None:
+def atomic_write_text(path: Path, text: str, *, fast: bool = False) -> None:
     """Temp file in the same folder, flush + fsync, then replace. A crash never leaves half a file."""
-    atomic_write_bytes(path, text.replace("\r\n", "\n").encode("utf-8"))
+    atomic_write_bytes(path, text.replace("\r\n", "\n").encode("utf-8"), fast=fast)
 
 
-def atomic_write_json(path: Path, data) -> None:
+def atomic_write_json(path: Path, data, *, fast: bool = False) -> None:
     atomic_write_text(
         path,
         json.dumps(data, indent=2, default=_default, ensure_ascii=False, allow_nan=False) + "\n",
+        fast=fast,
     )
 
 
@@ -122,7 +131,11 @@ class Store:
 
     @staticmethod
     def _parse_file(path: Path, cfg: Config) -> Watchlist:
-        data = json.loads(path.read_text(encoding="utf-8"), parse_float=Decimal)
+        data = json.loads(
+            path.read_text(encoding="utf-8-sig"),
+            parse_float=Decimal,
+            parse_constant=_reject_json_constant,
+        )
         return parse_watchlist(data, cfg, strict_trade_refs=False)
 
     def _refresh_last_good(self, wl: Watchlist):
@@ -160,12 +173,19 @@ class Store:
     # ---- state -----------------------------------------------------------------------------
     def load_state(self) -> dict:
         try:
-            st = json.loads(self.state_path.read_text(encoding="utf-8"))
-            if isinstance(st, dict) and isinstance(st.get("symbols"), dict):
-                st["symbols"] = {
-                    k: (v if isinstance(v, dict) else {})
-                    for k, v in st["symbols"].items()
-                }
+            st = json.loads(
+                self.state_path.read_text(encoding="utf-8-sig"),
+                parse_constant=_reject_json_constant,
+            )
+            if isinstance(st, dict):
+                raw_syms = st.get("symbols")
+                if isinstance(raw_syms, dict):
+                    st["symbols"] = {
+                        k: (v if isinstance(v, dict) else {})
+                        for k, v in raw_syms.items()
+                    }
+                else:
+                    st["symbols"] = {}
                 for key in (
                     "last_regular",
                     "mini_tracker",
@@ -173,11 +193,17 @@ class Store:
                     "session_alerts",
                     "proximity_alerts",
                     "widget_position",
+                    "calendar_prefs",
+                    "earnings_reminders",
+                    "earnings_reminders_sent",
+                    "chart",
                 ):
                     if key in st and not isinstance(st[key], dict):
                         st.pop(key, None)
                 if "unacked_alerts" in st and not isinstance(st["unacked_alerts"], list):
                     st["unacked_alerts"] = []
+                if "proximity_notified" in st and not isinstance(st["proximity_notified"], list):
+                    st["proximity_notified"] = []
                 return st
         except FileNotFoundError:
             pass
@@ -185,8 +211,8 @@ class Store:
             log.warning("state.json unreadable (%s); starting fresh", exc)
         return {"version": 1, "symbols": {}}
 
-    def save_state(self, state: dict) -> None:
-        atomic_write_json(self.state_path, state)
+    def save_state(self, state: dict, *, fast: bool = False) -> None:
+        atomic_write_json(self.state_path, state, fast=fast)
 
     # ---- alert log (no shares, prices paid, fees or P/L) -------------------------------------
     def log_alert(self, ev: AlertEvent) -> None:
@@ -213,12 +239,14 @@ class Store:
         if since is not None and since.tzinfo is None:
             since = since.replace(tzinfo=timezone.utc)
         out = []
-        with self._log_lock, open(self.alert_log_path, encoding="utf-8", errors="replace") as f:
+        with self._log_lock, open(self.alert_log_path, encoding="utf-8-sig", errors="replace") as f:
             for n, line in enumerate(f, 1):
                 if not line.strip():
                     continue
                 try:
                     rec = json.loads(line)
+                    if not isinstance(rec, dict):
+                        raise TypeError("record must be object")
                     if since is not None and _parse_log_time(rec["time"]) < since:
                         continue
                 except (ValueError, KeyError, TypeError):
@@ -244,13 +272,15 @@ class Store:
             if not self.alert_log_path.exists():
                 return 0
             keep, old, bad = [], [], 0
-            with open(self.alert_log_path, encoding="utf-8", errors="replace") as f:
+            with open(self.alert_log_path, encoding="utf-8-sig", errors="replace") as f:
                 for line in f:
                     line = line.rstrip("\r\n")
                     if not line.strip():
                         continue
                     try:
                         rec = json.loads(line)
+                        if not isinstance(rec, dict):
+                            raise TypeError("record must be object")
                         t = _parse_log_time(rec["time"])
                     except (ValueError, KeyError, TypeError):
                         bad += 1
@@ -283,10 +313,10 @@ class Store:
 
 
 _SENSITIVE_FIELD = re.compile(
-    r"""(["']?)\b(avg_price|actual_buy_fee|total_cost_basis|cost_basis|shares|buy_price|sell_price|fees|live_pnl|target_pnl|cost_total|cost_per_share|sell_total)\1(\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,;}\]]+)""",
+    r"""(["']?)\b(avg_price|actual_buy_fee|actual_sell_fee|total_cost_basis|cost_basis|shares|buy_price|sell_price|fees|live_pnl|target_pnl|cost_total|cost_per_share|sell_total|api_key|api_keys)\1(\s*[:=]\s*)(?:\[[^\]]*\]|"[^"]*"|'[^']*'|[^\s,;}\]]+)""",
     re.IGNORECASE)
 _TOKEN_HEADER = re.compile(r"(X-Finnhub-Token\W+)[^\s,;}'\"]+", re.IGNORECASE)
-_TOKEN_QUERY = re.compile(r"([?&]token=)[^&\s'\"]+", re.IGNORECASE)
+_TOKEN_QUERY = re.compile(r"((?:[?&]|%3F|%26)token(?:=|%3D))[^&\s'\"%]+", re.IGNORECASE)
 
 
 _EXTRA_KEYS_TO_REDACT: set[str] = set()

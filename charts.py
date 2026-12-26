@@ -107,8 +107,10 @@ def open_chart_url(url: str, opener=None) -> bool:
     if not isinstance(url, str):
         return False
     clean = url.strip()
-    parsed = urllib.parse.urlparse(clean)
+    if not clean or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in clean):
+        return False
     try:
+        parsed = urllib.parse.urlparse(clean)
         _ = parsed.port
     except ValueError:
         return False
@@ -128,7 +130,7 @@ def open_external_url(url: str) -> Optional[str]:
     """Open an external https:// URL safely in the user's browser.
 
     Returns None on success or a human-readable error string on failure.
-    Strictly rejects non-https schemes, missing netloc, whitespace, and control characters.
+    Strictly rejects non-https schemes, missing hostname, whitespace, and control characters.
     """
     if not isinstance(url, str):
         return "Invalid URL."
@@ -142,7 +144,7 @@ def open_external_url(url: str) -> Optional[str]:
         _ = parsed.port
     except ValueError:
         return "URL is malformed."
-    if parsed.scheme.lower() != "https" or not parsed.netloc:
+    if parsed.scheme.lower() != "https" or not parsed.hostname:
         return "Only https:// links can be opened."
     try:
         ok = webbrowser.open(clean_url, new=2)

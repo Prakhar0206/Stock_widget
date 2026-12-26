@@ -1,11 +1,14 @@
-"""Unified 2-Week Earnings & US/India IPO Calendar panel and pop-out window."""
+"""Unified 2-Week Earnings & US/India IPO Calendar panel and pop-out window (Command Bento)."""
 from __future__ import annotations
 
+import logging
 import tkinter as tk
 from datetime import date, datetime, timedelta, timezone
 from typing import Callable, Optional
 
-from market_clock import ET, holidays_for_year, utcnow
+log = logging.getLogger("saw.calendar_panel")
+
+from market_clock import ET, IST, holidays_for_year, utcnow
 from providers.calendar_feeds import (
     CalendarDayEvent,
     CalendarSnapshot,
@@ -19,58 +22,56 @@ from providers.calendar_feeds import (
 )
 from ui.common import (
     ACCENT,
+    ACCENT_ACTIVE_BG,
+    ACCENT_FG,
+    ACCENT_PILL_BG,
+    ACCENT_PILL_BORDER,
     AMBER,
-    BG,
-    BG2,
-    BTN,
+    AMBER_PILL_BG,
+    AMBER_PILL_BORDER,
+    AMBER_SOLID,
+    BORDER,
+    BORDER_CTRL,
+    BORDER_INSET,
+    BORDER_QUIET,
     DIM,
     FG,
-    FONT,
-    FONT_B,
+    FG_SECONDARY,
+    FG_SUBTLE,
+    FG_WHITE,
     GREEN,
-    GREY,
+    GREEN_PILL_BG,
+    GREEN_PILL_BORDER,
+    GREEN_SOLID,
     MUTED,
     RED,
-    button,
+    RED_PILL_BG,
+    RED_PILL_BORDER,
+    RED_SOLID,
+    SURFACE_CARD,
+    SURFACE_CTRL,
+    SURFACE_DOCK,
+    SURFACE_HOVER,
+    SURFACE_INSET,
+    SURFACE_QUIET,
+    SURFACE_SHELL,
+    badge_label,
+    card_frame,
+    divider,
+    mono_font,
+    pill_button,
     set_transient_if_mapped,
+    ui_font,
 )
+from ui.icons import get_icon
 
 try:
     from desktop_layer import work_area_for_point
 except ImportError:
     work_area_for_point = None
 
-# Surface & border palette layered cleanly over ui.common dark theme
-_BAR_BG = "#242428"
-_TILE_BG = "#27272B"
-_TILE_HOVER = "#30343C"
-_TILE_SEL_BG = "#1E3A5F"
-_TILE_HOL_BG = "#212125"
-_TILE_WKND_BG = "#1D1D21"
-_TILE_BORDER = "#3A3A42"
-_TILE_SEL_BORDER = "#60A5FA"
-_CARD_BG = "#2A2A2F"
-_CARD_HOVER = "#32333A"
-_CARD_EXP_BG = "#232A34"
-_CARD_EXP_BORDER = "#3B82F6"
-_CARD_BORDER = "#383840"
-_PILL_OFF_BG = "#2F2F35"
-_PILL_OFF_HOVER = "#3C3C44"
-_BLUE_SOFT = "#60A5FA"
-_BLUE_BADGE_BG = "#172F4F"
-_GREEN_BADGE_BG = "#123822"
-_AMBER_BADGE_BG = "#452A06"
-_RED_BADGE_BG = "#3D1D1D"
-_NEUTRAL_BADGE_BG = "#313640"
-
-_FONT_SM = ("Segoe UI", 8)
-_FONT_SM_B = ("Segoe UI", 8, "bold")
-_FONT_XS = ("Segoe UI", 7)
-_FONT_XS_B = ("Segoe UI", 7, "bold")
-_FONT_TITLE = ("Segoe UI", 10, "bold")
-_FONT_CARD = ("Segoe UI", 9)
-_FONT_CARD_B = ("Segoe UI", 9, "bold")
-_FONT_MONO_SM = ("Consolas", 8)
+# Expanded card surface tint (subtle indigo lift over SURFACE_CARD)
+_CARD_EXP_BG = "#171B26"
 
 _WEEKDAYS = ("MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN")
 _HOUR_SHORT = {"bmo": "BMO", "amc": "AMC", "dmh": "DMH"}
@@ -97,11 +98,13 @@ def _to_date_et(raw) -> date:
     return utcnow().astimezone(ET).date()
 
 
-def _default_weekday(d: date) -> date:
-    """Return `d` if Mon-Fri, otherwise the upcoming Monday."""
-    if d.weekday() >= 5:
-        return d + timedelta(days=7 - d.weekday())
-    return d
+def _to_date_ist(raw) -> date:
+    if isinstance(raw, datetime):
+        dt = raw.replace(tzinfo=timezone.utc) if raw.tzinfo is None else raw
+        return dt.astimezone(IST).date()
+    if isinstance(raw, date):
+        return raw
+    return utcnow().astimezone(IST).date()
 
 
 def _parse_iso_date(iso: str) -> Optional[date]:
@@ -204,55 +207,6 @@ def _wheel_delta(event) -> int:
     return -1 if delta > 0 else 1
 
 
-def _pill_button(
-    parent: tk.Misc,
-    text: str,
-    command: Callable,
-    *,
-    active: bool = False,
-    active_bg: str = ACCENT,
-    active_fg: str = "#FFFFFF",
-    bg: str = _PILL_OFF_BG,
-    fg: str = MUTED,
-    font=_FONT_SM,
-    padx: int = 7,
-    pady: int = 2,
-) -> tk.Button:
-    use_bg = active_bg if active else bg
-    use_fg = active_fg if active else fg
-    use_font = _FONT_SM_B if active else font
-    hover_bg = "#2563EB" if (active and active_bg == ACCENT) else (_PILL_OFF_HOVER if not active else active_bg)
-    return tk.Button(
-        parent,
-        text=text,
-        command=command,
-        bg=use_bg,
-        fg=use_fg,
-        activebackground=hover_bg,
-        activeforeground="#FFFFFF",
-        relief="flat",
-        bd=0,
-        highlightthickness=0,
-        padx=padx,
-        pady=pady,
-        font=use_font,
-        cursor="hand2",
-    )
-
-
-def _badge_label(
-    parent: tk.Misc,
-    text: str,
-    *,
-    bg: str = _NEUTRAL_BADGE_BG,
-    fg: str = FG,
-    font=_FONT_XS_B,
-    padx: int = 5,
-    pady: int = 1,
-) -> tk.Label:
-    return tk.Label(parent, text=text, bg=bg, fg=fg, font=font, padx=padx, pady=pady)
-
-
 def _us_holidays_for_dates(dates: list[date], ctrl) -> set[date]:
     years = {d.year for d in dates}
     hols: set[date] = set()
@@ -264,18 +218,28 @@ def _us_holidays_for_dates(dates: list[date], ctrl) -> set[date]:
     return hols
 
 
+def _draw_chevron(canvas: tk.Canvas, expanded: bool, color: str) -> None:
+    canvas.delete("all")
+    if expanded:
+        canvas.create_line(2, 4, 6, 8, 10, 4, fill=color, width=1.6, capstyle="round", joinstyle="round")
+    else:
+        canvas.create_line(4, 2, 8, 6, 4, 10, fill=color, width=1.6, capstyle="round", joinstyle="round")
+
+
 def _ipo_status_style(
     ipo: IpoItem,
     day_role: str = "",
     *,
     event_date: str = "",
     today_iso: str = "",
-) -> tuple[str, str, str]:
-    """Return (label_text, bg, fg) for an IPO status/role badge."""
+) -> tuple[str, str, str, str]:
+    """Return (label_text, bg, fg, border) for an IPO status/role badge."""
     role = (day_role or "").lower()
     st = (ipo.status or "").strip().lower()
     ev_d = str(event_date or "")[:10]
     td_d = str(today_iso or "")[:10]
+    if st == "withdrawn":
+        return "WITHDRAWN", RED_PILL_BG, RED, RED_PILL_BORDER
     if ipo.country == "IN" and role in ("in_open", "in_active", "in_close"):
         prog = india_ipo_day_progress(ipo, ev_d)
         day_prefix = f"DAY {prog[0]}" if prog is not None else ""
@@ -286,105 +250,102 @@ def _ipo_status_style(
             if td_d and ev_d != td_d:
                 if ev_d and ev_d < td_d:
                     lbl = f"{day_prefix} · CLOSED" if day_prefix else "CLOSED"
-                else:
-                    lbl = f"{day_prefix} · CLOSES" if day_prefix else "CLOSES"
-                return lbl, _AMBER_BADGE_BG, AMBER
+                    return lbl, SURFACE_CTRL, FG_SUBTLE, BORDER_CTRL
+                lbl = f"{day_prefix} · CLOSES" if day_prefix else "CLOSES"
+                return lbl, AMBER_PILL_BG, AMBER, AMBER_PILL_BORDER
             lbl = f"{day_prefix} · LAST DAY" if day_prefix else "CLOSES TODAY"
-            return lbl, _AMBER_BADGE_BG, AMBER
+            return lbl, AMBER_PILL_BG, AMBER, AMBER_PILL_BORDER
         if role == "in_open":
             if td_d and ev_d and ev_d > td_d:
                 lbl = f"{day_prefix} · OPENS" if day_prefix else "OPENS"
-                return lbl, _GREEN_BADGE_BG, GREEN
+                return lbl, GREEN_PILL_BG, GREEN, GREEN_PILL_BORDER
             if td_d and ev_d and ev_d < td_d:
                 lbl = day_prefix or "OPEN"
                 if still_open_today:
-                    return lbl, _GREEN_BADGE_BG, GREEN
-                return lbl, _NEUTRAL_BADGE_BG, "#CBD5E1"
+                    return lbl, GREEN_PILL_BG, GREEN, GREEN_PILL_BORDER
+                return lbl, SURFACE_CTRL, FG_SUBTLE, BORDER_CTRL
             lbl = f"{day_prefix} · OPEN" if day_prefix else "OPEN"
-            return lbl, _GREEN_BADGE_BG, GREEN
+            return lbl, GREEN_PILL_BG, GREEN, GREEN_PILL_BORDER
         if role == "in_active":
             if td_d and ev_d == td_d:
                 lbl = f"{day_prefix} · OPEN" if day_prefix else "OPEN"
-                return lbl, _GREEN_BADGE_BG, GREEN
+                return lbl, GREEN_PILL_BG, GREEN, GREEN_PILL_BORDER
             if td_d and ev_d and ev_d > td_d:
                 lbl = day_prefix or "ONGOING"
-                return lbl, _GREEN_BADGE_BG, "#86EFAC"
+                return lbl, GREEN_PILL_BG, GREEN, GREEN_PILL_BORDER
             lbl = day_prefix or "OPEN"
             if still_open_today:
-                return lbl, _GREEN_BADGE_BG, "#86EFAC"
-            return lbl, _NEUTRAL_BADGE_BG, "#CBD5E1"
+                return lbl, GREEN_PILL_BG, GREEN, GREEN_PILL_BORDER
+            return lbl, SURFACE_CTRL, FG_SUBTLE, BORDER_CTRL
     if role == "in_listing":
-        return "LISTING", _BLUE_BADGE_BG, _BLUE_SOFT
+        if st == "listed" or (ev_d and td_d and ev_d < td_d):
+            return "LISTED", GREEN_PILL_BG, GREEN, GREEN_PILL_BORDER
+        return "LISTING", ACCENT_PILL_BG, ACCENT_FG, ACCENT_PILL_BORDER
     if st == "open":
-        return "OPEN", _GREEN_BADGE_BG, GREEN
+        return "OPEN", GREEN_PILL_BG, GREEN, GREEN_PILL_BORDER
     if st == "listed":
-        return "LISTED", _GREEN_BADGE_BG, GREEN
+        return "LISTED", GREEN_PILL_BG, GREEN, GREEN_PILL_BORDER
     if st == "priced":
-        return "PRICED", _BLUE_BADGE_BG, "#93C5FD"
+        return "PRICED", ACCENT_PILL_BG, ACCENT_FG, ACCENT_PILL_BORDER
     if st in ("withdrawn", "closed"):
-        return st.upper(), _RED_BADGE_BG, RED
+        return st.upper(), RED_PILL_BG, RED, RED_PILL_BORDER
     if st in ("expected", "upcoming", "filed"):
-        return st.upper(), _NEUTRAL_BADGE_BG, "#CBD5E1"
-    return (st.upper() or "IPO"), _NEUTRAL_BADGE_BG, "#CBD5E1"
+        return st.upper(), SURFACE_CTRL, FG_SUBTLE, BORDER_CTRL
+    return (st.upper() or "IPO"), SURFACE_CTRL, FG_SUBTLE, BORDER_CTRL
 
 
-def _collapsed_earnings_text(ev: CalendarDayEvent) -> str:
+def _collapsed_earnings_parts(ev: CalendarDayEvent) -> tuple[str, str, str, str]:
+    """Return (symbol, company_short, hour_short, eps_text) for earnings card."""
     item = ev.earnings
     assert item is not None
-    parts: list[str] = []
-    head = f"★ {item.symbol}" if ev.in_watchlist else item.symbol
+    cname = ""
     if item.company_name and item.company_name.strip().upper() != item.symbol.upper():
         cname = item.company_name.strip()
         if len(cname) > 22:
             cname = cname[:21] + "…"
-        head = f"{head} · {cname}"
-    parts.append(head)
     hr = _HOUR_SHORT.get((item.hour or "").lower(), "")
-    if hr:
-        parts.append(hr)
+    eps = ""
     if item.eps_actual is not None:
         if item.eps_estimate is not None:
-            parts.append(f"Act {_fmt_eps(item.eps_actual)} (Est {_fmt_eps(item.eps_estimate)})")
+            eps = f"Act {_fmt_eps(item.eps_actual)} (Est {_fmt_eps(item.eps_estimate)})"
         else:
-            parts.append(f"Act {_fmt_eps(item.eps_actual)}")
+            eps = f"Act {_fmt_eps(item.eps_actual)}"
     elif item.eps_estimate is not None:
-        parts.append(f"Est {_fmt_eps(item.eps_estimate)}")
-    return " · ".join(parts)
+        eps = f"Est {_fmt_eps(item.eps_estimate)}"
+    return item.symbol, cname, hr, eps
 
 
-def _collapsed_ipo_text(ev: CalendarDayEvent, *, today_iso: str = "") -> tuple[str, str, str, str]:
-    """Return (prefix_badge_text, badge_bg, badge_fg, rest_text)."""
+def _collapsed_ipo_parts(ev: CalendarDayEvent, *, today_iso: str = "") -> tuple[str, str, str, str, str, str]:
+    """Return (badge_txt, badge_bg, badge_fg, badge_border, title_text, metrics_text)."""
     ipo = ev.ipo
     assert ipo is not None
-    badge_txt, badge_bg, badge_fg = _ipo_status_style(
+    badge_txt, badge_bg, badge_fg, badge_border = _ipo_status_style(
         ipo, ev.day_role, event_date=ev.event_date, today_iso=today_iso,
     )
-    parts: list[str] = []
     name = ipo.name.strip()
-    if len(name) > 26:
-        name = name[:25] + "…"
+    if len(name) > 24:
+        name = name[:23] + "…"
+    metrics: list[str] = []
     if ipo.country == "US":
         title = f"{name} ({ipo.symbol})" if ipo.symbol else name
-        parts.append(title)
         if ipo.price_range:
-            parts.append(ipo.price_range)
+            metrics.append(ipo.price_range)
         size = ipo.issue_size_text or format_compact_money(ipo.deal_value, "$")
         if size:
-            parts.append(size)
+            metrics.append(size)
     else:
         if ipo.board and not name.lower().endswith(ipo.board.lower()):
             title = f"{name} ({ipo.board})"
         else:
             title = name
-        parts.append(title)
         if ipo.price_range:
-            parts.append(ipo.price_range)
+            metrics.append(ipo.price_range)
         sub = _fmt_sub_times(ipo.subscription_times)
         if sub:
-            parts.append(sub)
+            metrics.append(sub)
         elif ipo.issue_size_text:
-            parts.append(ipo.issue_size_text)
-    return badge_txt, badge_bg, badge_fg, " · ".join(parts)
+            metrics.append(ipo.issue_size_text)
+    return badge_txt, badge_bg, badge_fg, badge_border, title, " · ".join(metrics)
 
 
 class CalendarPanel(tk.Frame):
@@ -403,7 +364,7 @@ class CalendarPanel(tk.Frame):
         now_fn: Callable = utcnow,
         is_popout: bool = False,
     ):
-        super().__init__(parent, bg=BG)
+        super().__init__(parent, bg=SURFACE_SHELL)
         self.ctrl = ctrl
         self._on_back = on_back
         self._on_popout = on_popout
@@ -424,6 +385,7 @@ class CalendarPanel(tk.Frame):
         self._snapshot: Optional[CalendarSnapshot] = None
         self._last_rendered_key: Optional[tuple[str, str, int]] = None
         self._last_filter_sig: Optional[tuple] = None
+        self._icon_refs: list = []
 
         # Publicly inspectable widget references
         self.day_tiles: dict[str, tk.Frame] = {}
@@ -432,6 +394,20 @@ class CalendarPanel(tk.Frame):
         self._card_handles: dict[str, dict] = {}
         self.tile_summaries: dict[str, list[str]] = {}
         self._events_by_date: dict[str, list[CalendarDayEvent]] = {}
+
+        # Typography resolved against this Tk root
+        self._f_title = ui_font(10, bold=True)
+        self._f_hdr_btn = ui_font(8, bold=True)
+        self._f_sm = ui_font(8)
+        self._f_sm_b = ui_font(8, bold=True)
+        self._f_xs = ui_font(7)
+        self._f_xs_b = ui_font(7, bold=True)
+        self._f_card = ui_font(9)
+        self._f_card_b = ui_font(9, bold=True)
+        self._f_mono_sm = mono_font(8, master=self)
+        self._f_mono_sm_b = mono_font(8, bold=True, master=self)
+        self._f_mono_xs = mono_font(7, master=self)
+        self._f_mono_xs_b = mono_font(7, bold=True, master=self)
 
         self._build_shell()
         self.bind("<Destroy>", self._on_destroy, add="+")
@@ -446,8 +422,16 @@ class CalendarPanel(tk.Frame):
         return self._get_prefs().get("view_mode", "day")
 
     # ------------------------------------------------------------- helpers
+    def _icon(self, name: str, *, tone: str = "muted", size: int = 14) -> tk.PhotoImage:
+        img = get_icon(name, tone=tone, size=size, master=self)
+        self._icon_refs.append(img)
+        return img
+
     def _today(self) -> date:
         return _to_date_et(self._now_fn())
+
+    def _today_ist(self) -> date:
+        return _to_date_ist(self._now_fn())
 
     def _get_prefs(self) -> dict:
         raw = {}
@@ -455,7 +439,8 @@ class CalendarPanel(tk.Frame):
         if callable(getter):
             try:
                 raw = dict(getter() or {})
-            except Exception:
+            except Exception as exc:
+                log.warning("Failed to read calendar prefs: %s", exc)
                 raw = {}
         out = dict(_DEFAULT_PREFS)
         for k, v in raw.items():
@@ -478,8 +463,8 @@ class CalendarPanel(tk.Frame):
         if callable(setter):
             try:
                 setter(dict(patch))
-            except Exception:
-                pass
+            except Exception as exc:
+                log.warning("Failed to save calendar prefs: %s", exc)
         self.refresh()
 
     def _watchlist_symbols(self) -> set[str]:
@@ -492,130 +477,202 @@ class CalendarPanel(tk.Frame):
                 out.add(str(sym).strip().upper())
         return out
 
-    def _schedule_after(self, ms: int, fn: Callable) -> None:
-        if self._destroyed:
-            return
-        try:
-            job = self.after(int(ms), fn)
-            self._after_jobs.append(job)
-        except tk.TclError:
-            pass
-
     def _on_destroy(self, event) -> None:
         if event.widget is self:
             self._destroyed = True
             self._cancel_jobs()
+            self._icon_refs.clear()
 
     def _cancel_jobs(self) -> None:
         jobs, self._after_jobs = self._after_jobs, []
         for j in jobs:
             try:
                 self.after_cancel(j)
-            except Exception:
-                pass
+            except Exception as exc:
+                log.debug("Failed to cancel calendar after job: %s", exc)
 
     def cleanup(self) -> None:
         self._destroyed = True
         self._cancel_jobs()
+        self._icon_refs.clear()
 
     # ------------------------------------------------------------ UI shell
     def _build_shell(self) -> None:
-        # 1. Top Header Bar
-        self._hdr = tk.Frame(self, bg=_BAR_BG, padx=10, pady=7)
+        # 1. Pinned Command Bento header (fits comfortably inside 680 px)
+        self._hdr = tk.Frame(self, bg=SURFACE_DOCK, padx=10, pady=7)
         self._hdr.pack(fill="x")
 
-        hdr_left = tk.Frame(self._hdr, bg=_BAR_BG)
+        hdr_left = tk.Frame(self._hdr, bg=SURFACE_DOCK)
         hdr_left.pack(side="left")
 
         if not self._is_popout:
-            self.btn_back = button(
-                hdr_left, "← Stocks", self._handle_back, bg=BTN, padx=8, pady=3, font=_FONT_SM_B,
+            ico_back = get_icon("arrow_left", tone="secondary", size=12, master=self)
+            self.btn_back = pill_button(
+                hdr_left,
+                "Stocks",
+                self._handle_back,
+                image=ico_back,
+                compound="left",
+                padx=7,
+                pady=3,
+                font=self._f_hdr_btn,
             )
             self.btn_back.pack(side="left", padx=(0, 8))
         else:
             self.btn_back = None
 
-        tk.Label(hdr_left, text="📅 2-Week Calendar", bg=_BAR_BG, fg=FG, font=_FONT_TITLE).pack(side="left")
-        self.lbl_demo_badge = _badge_label(hdr_left, "DEMO", bg=_AMBER_BADGE_BG, fg=AMBER, font=_FONT_XS_B)
+        ico_cal = self._icon("calendar", tone="accent_fg", size=14)
+        lbl_cal_ico = tk.Label(hdr_left, image=ico_cal, bg=SURFACE_DOCK, bd=0)
+        lbl_cal_ico._icon_ref = ico_cal
+        lbl_cal_ico.pack(side="left", padx=(0, 5))
+
+        self._lbl_hdr_title = tk.Label(
+            hdr_left, text="2-Week Calendar", bg=SURFACE_DOCK, fg=FG, font=self._f_title,
+        )
+        self._lbl_hdr_title.pack(side="left")
+        self._hdr.bind("<Configure>", self._on_hdr_configure, add="+")
+
+        self.lbl_demo_badge = badge_label(
+            hdr_left, "DEMO", tone="amber", font=self._f_xs_b, padx=4, pady=0,
+        )
         # packed dynamically in refresh() when snapshot.is_demo is True
 
-        hdr_right = tk.Frame(self._hdr, bg=_BAR_BG)
+        hdr_right = tk.Frame(self._hdr, bg=SURFACE_DOCK)
         hdr_right.pack(side="right")
 
-        self.btn_prev = button(hdr_right, "◀", lambda: self.step_weeks(-1), bg=_PILL_OFF_BG, padx=6, pady=2, font=_FONT_SM_B)
+        ico_prev = get_icon("chevron_left", tone="secondary", size=12, master=self)
+        self.btn_prev = pill_button(
+            hdr_right, "", lambda: self.step_weeks(-1), image=ico_prev, padx=4, pady=3,
+        )
         self.btn_prev.pack(side="left")
 
-        self.lbl_range = tk.Label(hdr_right, text="", bg=_BAR_BG, fg=FG, font=_FONT_SM_B, padx=6)
+        self.lbl_range = tk.Label(
+            hdr_right,
+            text="",
+            bg=SURFACE_DOCK,
+            fg=FG,
+            font=self._f_mono_sm_b,
+            padx=5,
+        )
         self.lbl_range.pack(side="left")
 
-        self.btn_next = button(hdr_right, "▶", lambda: self.step_weeks(1), bg=_PILL_OFF_BG, padx=6, pady=2, font=_FONT_SM_B)
+        ico_next = get_icon("chevron_right", tone="secondary", size=12, master=self)
+        self.btn_next = pill_button(
+            hdr_right, "", lambda: self.step_weeks(1), image=ico_next, padx=4, pady=3,
+        )
         self.btn_next.pack(side="left")
 
-        self.btn_today = button(hdr_right, "Today", self.go_today, bg=_PILL_OFF_BG, padx=7, pady=2, font=_FONT_SM)
+        self.btn_today = pill_button(
+            hdr_right, "Today", self.go_today, padx=7, pady=3, font=self._f_hdr_btn,
+        )
         self.btn_today.pack(side="left", padx=(6, 0))
 
-        self.btn_refresh = button(hdr_right, "↻", self._force_refresh, bg=_PILL_OFF_BG, padx=7, pady=2, font=_FONT_SM_B)
-        self.btn_refresh.pack(side="left", padx=(5, 0))
+        self._ico_refresh_normal = self._icon("refresh", tone="secondary", size=12)
+        self._ico_refresh_busy = self._icon("refresh", tone="muted", size=12)
+        self.btn_refresh = pill_button(
+            hdr_right,
+            "Refresh",
+            self._force_refresh,
+            image=self._ico_refresh_normal,
+            compound="left",
+            padx=6,
+            pady=3,
+            font=self._f_hdr_btn,
+        )
+        self.btn_refresh.pack(side="left", padx=(4, 0))
 
         if not self._is_popout and callable(self._on_popout):
-            self.btn_popout = button(hdr_right, "⤢", self._handle_popout, bg=_PILL_OFF_BG, padx=6, pady=2, font=_FONT_SM_B)
-            self.btn_popout.pack(side="left", padx=(5, 0))
+            ico_pop = get_icon("maximize", tone="secondary", size=12, master=self)
+            self.btn_popout = pill_button(
+                hdr_right,
+                "Pop out",
+                self._handle_popout,
+                image=ico_pop,
+                compound="left",
+                padx=6,
+                pady=3,
+                font=self._f_hdr_btn,
+            )
+            self.btn_popout.pack(side="left", padx=(4, 0))
         else:
             self.btn_popout = None
 
-        # Hairline divider (only self._hdr stays pinned above the unified scroll canvas)
-        tk.Frame(self, bg=_CARD_BORDER, height=1).pack(fill="x")
+        # 1px bottom hairline divider under header
+        divider(self, color=BORDER).pack(fill="x")
 
         # Unified scrollable body: filters + 2x7 grid + drawer header + event cards
-        scroll_outer = tk.Frame(self, bg=BG)
+        scroll_outer = tk.Frame(self, bg=SURFACE_SHELL)
         scroll_outer.pack(fill="both", expand=True)
 
-        self._canvas = tk.Canvas(scroll_outer, bg=BG, highlightthickness=0, bd=0, height=540)
-        self._sb = tk.Scrollbar(scroll_outer, orient="vertical", command=self._canvas.yview)
+        self._canvas = tk.Canvas(scroll_outer, bg=SURFACE_SHELL, highlightthickness=0, bd=0, height=520)
+        self._sb = tk.Scrollbar(
+            scroll_outer,
+            orient="vertical",
+            command=self._canvas.yview,
+            bd=0,
+            highlightthickness=0,
+            bg=SURFACE_DOCK,
+            troughcolor=SURFACE_SHELL,
+            activebackground=SURFACE_HOVER,
+        )
         self._canvas.configure(yscrollcommand=self._sb.set)
-        self._scroll_inner = tk.Frame(self._canvas, bg=BG)
+        self._scroll_inner = tk.Frame(self._canvas, bg=SURFACE_SHELL)
         self._canvas_win = self._canvas.create_window((0, 0), window=self._scroll_inner, anchor="nw")
         self._canvas.pack(side="left", fill="both", expand=True)
         self._sb.pack(side="right", fill="y")
 
-        # 2. Compact Filter Bar (inside unified scroll body)
-        self._filter_bar = tk.Frame(self._scroll_inner, bg=BG, padx=10, pady=6)
+        # 2. Compact Command Bento Filter Bar (inside unified scroll body)
+        self._filter_bar = tk.Frame(self._scroll_inner, bg=SURFACE_SHELL, padx=10, pady=7)
         self._filter_bar.pack(fill="x")
 
-        # 3. 2-Week 7-Day Calendar Grid (Mon-Sun × 2 rows)
-        self._grid_wrap = tk.Frame(self._scroll_inner, bg=BG, padx=10, pady=2)
+        # 3. 2-Week 7-Day Calendar Grid (Mon-Sun x 2 rows)
+        self._grid_wrap = tk.Frame(self._scroll_inner, bg=SURFACE_SHELL, padx=10, pady=2)
         self._grid_wrap.pack(fill="x")
         for col_idx, wd in enumerate(_WEEKDAYS):
             self._grid_wrap.columnconfigure(col_idx, weight=1, uniform="cal_col")
             tk.Label(
                 self._grid_wrap,
                 text=wd,
-                bg=BG,
-                fg=DIM if col_idx < 5 else "#52525B",
-                font=_FONT_XS_B,
+                bg=SURFACE_SHELL,
+                fg=DIM if col_idx < 5 else "#5B6273",
+                font=self._f_xs_b,
                 anchor="center",
                 pady=2,
             ).grid(row=0, column=col_idx, sticky="ew", padx=2)
-        self._grid_cells_frame = self._grid_wrap  # grid rows 1..2 hold the 14 day tiles
+        self._grid_cells_frame = self._grid_wrap
 
         # 4. Drawer Header Bar
-        tk.Frame(self._scroll_inner, bg=_CARD_BORDER, height=1).pack(fill="x", pady=(6, 0))
-        self._drawer_hdr = tk.Frame(self._scroll_inner, bg=_BAR_BG, padx=10, pady=6)
+        divider(self._scroll_inner, color=BORDER).pack(fill="x", pady=(8, 0))
+        self._drawer_hdr = tk.Frame(self._scroll_inner, bg=SURFACE_DOCK, padx=10, pady=6)
         self._drawer_hdr.pack(fill="x")
 
-        self.lbl_drawer_title = tk.Label(self._drawer_hdr, text="", bg=_BAR_BG, fg=FG, font=_FONT_CARD_B, anchor="w")
+        self.lbl_drawer_title = tk.Label(
+            self._drawer_hdr, text="", bg=SURFACE_DOCK, fg=FG, font=self._f_card_b, anchor="w",
+        )
         self.lbl_drawer_title.pack(side="left")
 
-        self.btn_view_mode = _pill_button(
+        self.btn_view_mode = pill_button(
             self._drawer_hdr, "All 2w List", self.toggle_view_mode,
-            active=False, bg=BTN, fg=FG, padx=8, pady=2,
+            active=False, padx=8, pady=2, font=self._f_sm_b,
         )
         self.btn_view_mode.pack(side="right")
 
-        self.lbl_refresh_status = tk.Label(self._drawer_hdr, text="", bg=_BAR_BG, fg=AMBER, font=_FONT_XS)
+        self.lbl_refresh_status = tk.Label(
+            self._drawer_hdr,
+            text="",
+            bg=AMBER_PILL_BG,
+            fg=AMBER,
+            font=self._f_xs_b,
+            padx=6,
+            pady=1,
+            highlightthickness=1,
+            highlightbackground=AMBER_PILL_BORDER,
+            highlightcolor=AMBER_PILL_BORDER,
+        )
+        divider(self._scroll_inner, color=BORDER).pack(fill="x")
 
         # 5. Event Cards Container (inside same unified scroll body)
-        self._drawer_inner = tk.Frame(self._scroll_inner, bg=BG, padx=8, pady=6)
+        self._drawer_inner = tk.Frame(self._scroll_inner, bg=SURFACE_SHELL, padx=10, pady=8)
         self._drawer_inner.pack(fill="x")
 
         self._scroll_inner.bind("<Configure>", lambda _e: self._sync_scrollregion())
@@ -625,9 +682,40 @@ class CalendarPanel(tk.Frame):
         self._canvas.bind("<Button-5>", self._on_wheel, add="+")
         _bind_wheel_recursive(self._scroll_inner, self._on_wheel)
 
+    def _on_hdr_configure(self, event) -> None:
+        title_lbl = getattr(self, "_lbl_hdr_title", None)
+        if title_lbl is None:
+            return
+        try:
+            w = int(getattr(event, "width", 0) or 0)
+            want = "Calendar" if (w > 0 and w < 620) else "2-Week Calendar"
+            if title_lbl.cget("text") != want:
+                title_lbl.config(text=want)
+        except tk.TclError:
+            pass
+
     def _on_canvas_configure(self, event) -> None:
         try:
-            self._canvas.itemconfigure(self._canvas_win, width=max(1, int(event.width)))
+            cw = max(1, int(event.width))
+            self._canvas.itemconfigure(self._canvas_win, width=cw)
+            self._update_drawer_wraplengths(cw)
+            self._sync_scrollregion()
+        except tk.TclError:
+            pass
+
+    def _update_drawer_wraplengths(self, cw: Optional[int] = None) -> None:
+        try:
+            if cw is None:
+                cw = int(self._canvas.winfo_width() or 0)
+            if cw <= 1:
+                return
+            banner_wrap = max(220, cw - 72)
+            empty_wrap = max(180, cw - 150)
+            for lbl, kind in getattr(self, "_wrap_labels", ()):
+                if lbl.winfo_exists():
+                    target = empty_wrap if kind == "empty" else banner_wrap
+                    if int(float(lbl.cget("wraplength"))) != target:
+                        lbl.config(wraplength=target)
         except tk.TclError:
             pass
 
@@ -637,20 +725,40 @@ class CalendarPanel(tk.Frame):
             bbox = self._canvas.bbox("all")
             if bbox:
                 self._canvas.configure(scrollregion=bbox)
+                content_h = max(0, int(bbox[3] - bbox[1]))
+                canvas_h = int(self._canvas.winfo_height() or 0)
+                if canvas_h > 1 and content_h <= canvas_h + 1:
+                    if self._sb.winfo_manager():
+                        self._sb.pack_forget()
+                    self._canvas.yview_moveto(0.0)
+                elif not self._sb.winfo_manager():
+                    self._sb.pack(side="right", fill="y")
         except tk.TclError:
             pass
 
-    def _on_wheel(self, event) -> None:
+    def sync_scroll_viewport(self, max_body_h: Optional[int] = None) -> None:
+        """Keep the unified canvas scrollregion synchronized with the workspace shell."""
+        if self._destroyed:
+            return
+        self._sync_scrollregion()
+
+    def on_mousewheel(self, event) -> str:
+        """Public mousewheel entrypoint used by WidgetView view-stack routing."""
+        self._on_wheel(event)
+        return "break"
+
+    def _on_wheel(self, event) -> str:
         step = _wheel_delta(event)
         if not step:
-            return
+            return "break"
         try:
             first, last = self._canvas.yview()
             if first <= 0.0 and last >= 1.0:
-                return
+                return "break"
             self._canvas.yview_scroll(step * 2, "units")
         except tk.TclError:
             pass
+        return "break"
 
     # ------------------------------------------------------------ actions
     def _handle_back(self) -> None:
@@ -661,7 +769,7 @@ class CalendarPanel(tk.Frame):
         if callable(self._on_popout):
             self._on_popout()
 
-    def _force_refresh(self) -> None:
+    def refresh_async(self, *, force: bool = False) -> None:
         if self._refreshing or self._destroyed:
             return
         refresher = getattr(self.ctrl, "refresh_calendar", None)
@@ -673,6 +781,8 @@ class CalendarPanel(tk.Frame):
         self._sync_refresh_indicator()
 
         def _done(_snap=None, _err=None):
+            if _err is not None:
+                log.warning("Calendar refresh returned error: %s", _err)
             if self._destroyed:
                 return
             try:
@@ -681,10 +791,14 @@ class CalendarPanel(tk.Frame):
                 self._refreshing = False
 
         try:
-            refresher(callback=_done, force=True)
-        except Exception:
+            refresher(callback=_done, force=force)
+        except Exception as exc:
+            log.warning("Calendar refresh_async failed: %s", exc)
             self._refreshing = False
             self._sync_refresh_indicator()
+
+    def _force_refresh(self) -> None:
+        self.refresh_async(force=True)
 
     def _finish_refresh(self) -> None:
         self._refreshing = False
@@ -696,12 +810,34 @@ class CalendarPanel(tk.Frame):
     def _sync_refresh_indicator(self) -> None:
         try:
             if self._refreshing:
-                self.btn_refresh.config(state="disabled", text="…", fg=MUTED)
+                self.btn_refresh.config(
+                    state="disabled",
+                    text="…",
+                    image=self._ico_refresh_busy,
+                    fg=MUTED,
+                    disabledforeground=DIM,
+                    cursor="arrow",
+                    bg=SURFACE_INSET,
+                    highlightbackground=BORDER_INSET,
+                    highlightcolor=BORDER_INSET,
+                )
+                self.btn_refresh._icon_ref = self._ico_refresh_busy
                 self.lbl_refresh_status.config(text="Refreshing...")
                 if not self.lbl_refresh_status.winfo_manager():
-                    self.lbl_refresh_status.pack(side="right", padx=(0, 6))
+                    self.lbl_refresh_status.pack(side="right", padx=(0, 8))
             else:
-                self.btn_refresh.config(state="normal", text="↻", fg=FG)
+                self.btn_refresh.config(
+                    state="normal",
+                    text="Refresh",
+                    image=self._ico_refresh_normal,
+                    fg=FG_SECONDARY,
+                    disabledforeground=DIM,
+                    cursor="hand2",
+                    bg=SURFACE_CTRL,
+                    highlightbackground=BORDER_CTRL,
+                    highlightcolor=BORDER_CTRL,
+                )
+                self.btn_refresh._icon_ref = self._ico_refresh_normal
                 if self.lbl_refresh_status.winfo_manager():
                     self.lbl_refresh_status.pack_forget()
         except tk.TclError:
@@ -744,8 +880,8 @@ class CalendarPanel(tk.Frame):
             if callable(setter):
                 try:
                     setter({"view_mode": "day"})
-                except Exception:
-                    pass
+                except Exception as exc:
+                    log.warning("Failed to persist view_mode=day: %s", exc)
             prefs["view_mode"] = "day"
         self._render_drawer(prefs)
         if prev != iso:
@@ -768,16 +904,13 @@ class CalendarPanel(tk.Frame):
         handle = self._card_handles.get(eid)
         if handle is None:
             return
-        bg = _CARD_EXP_BG if is_exp else _CARD_BG
-        border = _CARD_EXP_BORDER if is_exp else _CARD_BORDER
+        bg = _CARD_EXP_BG if is_exp else SURFACE_CARD
+        border = ACCENT if is_exp else BORDER
         try:
             handle["card"].config(bg=bg, highlightbackground=border, highlightcolor=border)
             for w in handle["hdr_bg_widgets"]:
                 w.config(bg=bg)
-            handle["chevron"].config(
-                text="▾" if is_exp else "▸",
-                fg=ACCENT if is_exp else MUTED,
-            )
+            _draw_chevron(handle["chevron"], is_exp, ACCENT_FG if is_exp else MUTED)
             if is_exp:
                 self._attach_card_detail(handle, bg)
             else:
@@ -792,9 +925,6 @@ class CalendarPanel(tk.Frame):
     def toggle_view_mode(self) -> None:
         next_mode = "day" if self.view_mode == "list" else "list"
         self._update_prefs({"view_mode": next_mode})
-
-    def _show_all_list(self) -> None:
-        self._update_prefs({"view_mode": "list"})
 
     def _open_url(self, url: str) -> None:
         self._url_error = ""
@@ -821,7 +951,6 @@ class CalendarPanel(tk.Frame):
         flat_grid = [d for row in grid_dates for d in row]
         grid_end = grid_dates[-1][-1]
         start, end = two_week_bounds(today, self.week_offset)
-        # Ensure end includes the Sunday of week 2 so weekend events are detectable
         cal_end = end if end.weekday() == 6 else (end + timedelta(days=6 - end.weekday()))
 
         snap = None
@@ -829,7 +958,8 @@ class CalendarPanel(tk.Frame):
         if callable(getter):
             try:
                 snap = getter()
-            except Exception:
+            except Exception as exc:
+                log.warning("Failed to read calendar snapshot: %s", exc)
                 snap = None
         if snap is None:
             snap = CalendarSnapshot()
@@ -838,9 +968,25 @@ class CalendarPanel(tk.Frame):
         # Header range + Today button + DEMO badge
         self.lbl_range.config(text=_fmt_range_label(start, grid_end))
         if self.week_offset != 0:
-            self.btn_today.config(state="normal", fg=FG, bg=BTN)
+            self.btn_today.config(
+                state="normal",
+                fg=FG_SECONDARY,
+                disabledforeground=DIM,
+                cursor="hand2",
+                bg=SURFACE_CTRL,
+                highlightbackground=BORDER_CTRL,
+                highlightcolor=BORDER_CTRL,
+            )
         else:
-            self.btn_today.config(state="disabled", fg=DIM, bg=_PILL_OFF_BG)
+            self.btn_today.config(
+                state="disabled",
+                fg=DIM,
+                disabledforeground=DIM,
+                cursor="arrow",
+                bg=SURFACE_INSET,
+                highlightbackground=BORDER_INSET,
+                highlightcolor=BORDER_INSET,
+            )
         if getattr(snap, "is_demo", False):
             if not self.lbl_demo_badge.winfo_manager():
                 self.lbl_demo_badge.pack(side="left", padx=(6, 0))
@@ -901,60 +1047,87 @@ class CalendarPanel(tk.Frame):
         for ch in list(self._filter_bar.winfo_children()):
             ch.destroy()
 
-        row1 = tk.Frame(self._filter_bar, bg=BG)
+        row1 = tk.Frame(self._filter_bar, bg=SURFACE_SHELL)
         row1.pack(fill="x")
 
-        type_wrap = tk.Frame(row1, bg=BG)
+        # Segmented type pills: All | Earnings | IPOs
+        type_wrap = card_frame(row1, inset=True, padx=2, pady=2)
         type_wrap.pack(side="left")
-        for val, lbl in (("all", "All"), ("earnings", "Earnings"), ("ipo", "IPOs")):
-            _pill_button(
-                type_wrap, lbl,
+        for idx, (val, lbl) in enumerate((("all", "All"), ("earnings", "Earnings"), ("ipo", "IPOs"))):
+            pill_button(
+                type_wrap,
+                lbl,
                 lambda v=val: self._update_prefs({"type_filter": v}),
-                active=(tf == val), padx=8, pady=2,
-            ).pack(side="left", padx=(0, 3))
+                active=(tf == val),
+                padx=9,
+                pady=2,
+                font=self._f_sm_b,
+            ).pack(side="left", padx=(0 if idx == 0 else 2, 0))
 
-        # Right-aligned scope on Row 1 when Earnings shown or IPO-only
-        right_wrap = tk.Frame(row1, bg=BG)
+        # Right-aligned segmented scope / region pills
+        right_wrap = card_frame(row1, inset=True, padx=2, pady=2)
         right_wrap.pack(side="right")
         if tf != "ipo":
-            for val, lbl in (("watchlist", "★ Watchlist"), ("major", "Major"), ("all", "All Mkt")):
-                _pill_button(
-                    right_wrap, lbl,
+            for idx, (val, lbl) in enumerate((("watchlist", "Watchlist"), ("major", "Major"), ("all", "All Mkt"))):
+                pill_button(
+                    right_wrap,
+                    lbl,
                     lambda v=val: self._update_prefs({"earnings_scope": v}),
-                    active=(es == val), padx=7, pady=2,
-                ).pack(side="left", padx=(3, 0))
+                    active=(es == val),
+                    padx=8,
+                    pady=2,
+                    font=self._f_sm_b,
+                ).pack(side="left", padx=(0 if idx == 0 else 2, 0))
         else:
-            for val, lbl in (("all", "All"), ("us", "US"), ("in", "IN")):
-                _pill_button(
-                    right_wrap, lbl,
+            for idx, (val, lbl) in enumerate((("all", "All"), ("us", "US"), ("in", "IN"))):
+                pill_button(
+                    right_wrap,
+                    lbl,
                     lambda v=val: self._update_prefs({"ipo_region": v}),
-                    active=(reg == val), padx=8, pady=2,
-                ).pack(side="left", padx=(3, 0))
+                    active=(reg == val),
+                    padx=9,
+                    pady=2,
+                    font=self._f_sm_b,
+                ).pack(side="left", padx=(0 if idx == 0 else 2, 0))
 
-        # Compact Row 2 for IPO region + India board (avoids clipping at 520px!)
+        # Compact sub-pill strip for IPO region + India board
         show_ipo_row = (tf == "all") or (tf == "ipo" and reg in ("all", "in"))
         if show_ipo_row:
-            row2 = tk.Frame(self._filter_bar, bg=BG)
-            row2.pack(fill="x", pady=(4, 0))
+            row2 = card_frame(self._filter_bar, inset=True, padx=6, pady=3)
+            row2.pack(fill="x", pady=(5, 0))
 
             if tf == "all":
-                tk.Label(row2, text="IPO:", bg=BG, fg=DIM, font=_FONT_XS_B).pack(side="left", padx=(0, 4))
+                tk.Label(
+                    row2, text="IPO", bg=SURFACE_INSET, fg=DIM, font=self._f_xs_b,
+                ).pack(side="left", padx=(0, 5))
                 for val, lbl in (("all", "All"), ("us", "US"), ("in", "IN")):
-                    _pill_button(
-                        row2, lbl,
+                    pill_button(
+                        row2,
+                        lbl,
                         lambda v=val: self._update_prefs({"ipo_region": v}),
-                        active=(reg == val), padx=7, pady=1, font=_FONT_XS,
+                        active=(reg == val),
+                        padx=7,
+                        pady=1,
+                        font=self._f_xs_b if reg == val else self._f_xs,
                     ).pack(side="left", padx=(0, 3))
 
             if reg in ("all", "in"):
                 if tf == "all":
-                    tk.Label(row2, text="·", bg=BG, fg=DIM, font=_FONT_SM).pack(side="left", padx=4)
-                tk.Label(row2, text="Board:", bg=BG, fg=DIM, font=_FONT_XS_B).pack(side="left", padx=(0, 4))
+                    divider(row2, color=BORDER_INSET, orient="vertical").pack(
+                        side="left", fill="y", padx=(5, 7), pady=1,
+                    )
+                tk.Label(
+                    row2, text="BOARD", bg=SURFACE_INSET, fg=DIM, font=self._f_xs_b,
+                ).pack(side="left", padx=(0, 5))
                 for val, lbl in (("all", "All"), ("mainboard", "Main"), ("sme", "SME")):
-                    _pill_button(
-                        row2, lbl,
+                    pill_button(
+                        row2,
+                        lbl,
                         lambda v=val: self._update_prefs({"india_board": v}),
-                        active=(brd == val), padx=7, pady=1, font=_FONT_XS,
+                        active=(brd == val),
+                        padx=7,
+                        pady=1,
+                        font=self._f_xs_b if brd == val else self._f_xs,
                     ).pack(side="left", padx=(0, 3))
 
         _bind_wheel_recursive(self._filter_bar, self._on_wheel)
@@ -965,10 +1138,12 @@ class CalendarPanel(tk.Frame):
         *,
         tile_iso: str = "",
         today_iso: str = "",
-    ) -> list[tuple[str, str, bool]]:
-        """Build up to 3 concise scannable lines: (text, fg, bold)."""
+        today_in_iso: str = "",
+    ) -> list[tuple[str, str, str, str, bool]]:
+        """Build up to 3 concise semantic badge lines: (text, bg, fg, border, bold)."""
         if not events:
             return []
+        in_today = today_in_iso or today_iso
         wl_syms: list[str] = []
         non_wl_earnings = 0
         us_ipos = 0
@@ -988,6 +1163,8 @@ class CalendarPanel(tk.Frame):
                 role = (ev.day_role or "").lower()
                 if ev.ipo.country == "US":
                     us_ipos += 1
+                elif (ev.ipo.status or "").strip().lower() == "withdrawn":
+                    continue
                 elif role == "in_close":
                     in_close += 1
                 elif role == "in_open":
@@ -997,25 +1174,30 @@ class CalendarPanel(tk.Frame):
                 else:
                     in_active += 1
 
-        candidates: list[tuple[str, str, bool]] = []
+        candidates: list[tuple[str, str, str, str, bool]] = []
         if wl_syms:
             extra = f" +{len(wl_syms) - 1}" if len(wl_syms) > 1 else ""
-            candidates.append((f"★ {wl_syms[0]}{extra}", AMBER, True))
+            candidates.append((f"{wl_syms[0]}{extra}", AMBER_PILL_BG, AMBER, AMBER_PILL_BORDER, True))
         if in_close:
-            if today_iso and tile_iso != today_iso:
-                close_txt = f"IN {in_close} Closed" if (tile_iso and tile_iso < today_iso) else f"IN {in_close} Closes"
-                candidates.append((close_txt, AMBER, False))
+            if in_today and tile_iso != in_today:
+                if tile_iso and tile_iso < in_today:
+                    candidates.append((f"IN {in_close} Closed", SURFACE_CTRL, FG_SUBTLE, BORDER_CTRL, False))
+                else:
+                    candidates.append((f"IN {in_close} Closes", AMBER_PILL_BG, AMBER, AMBER_PILL_BORDER, False))
             else:
-                candidates.append((f"IN {in_close} Last Day!", AMBER, True))
+                candidates.append((f"IN {in_close} Last Day!", AMBER_PILL_BG, AMBER, AMBER_PILL_BORDER, True))
         open_total = in_open + in_active
         if open_total:
-            if today_iso and tile_iso and tile_iso > today_iso and in_open and not in_active:
+            if in_today and tile_iso and tile_iso > in_today and in_open and not in_active:
                 open_txt = f"IN {in_open} Opens"
             else:
                 open_txt = f"IN {open_total} Open"
-            candidates.append((open_txt, GREEN, False))
+            candidates.append((open_txt, GREEN_PILL_BG, GREEN, GREEN_PILL_BORDER, False))
         if in_listing:
-            candidates.append((f"IN {in_listing} List", _BLUE_SOFT, False))
+            if in_today and tile_iso and tile_iso < in_today:
+                candidates.append((f"IN {in_listing} Listed", GREEN_PILL_BG, GREEN, GREEN_PILL_BORDER, False))
+            else:
+                candidates.append((f"IN {in_listing} List", ACCENT_PILL_BG, ACCENT_FG, ACCENT_PILL_BORDER, False))
 
         tail_parts: list[str] = []
         if non_wl_earnings:
@@ -1024,31 +1206,32 @@ class CalendarPanel(tk.Frame):
             tail_parts.append(f"US {us_ipos}")
 
         if len(candidates) >= 3:
-            # Keep highest-priority lines, collapse overflow gently
             if tail_parts:
-                candidates = candidates[:2] + [(" · ".join(tail_parts), MUTED, False)]
+                candidates = candidates[:2] + [(" · ".join(tail_parts), SURFACE_CTRL, FG_SUBTLE, BORDER_CTRL, False)]
             else:
                 candidates = candidates[:3]
         elif tail_parts:
             if len(candidates) == 2:
-                candidates.append((" · ".join(tail_parts), MUTED, False))
+                candidates.append((" · ".join(tail_parts), SURFACE_CTRL, FG_SUBTLE, BORDER_CTRL, False))
             else:
                 if non_wl_earnings:
-                    candidates.append((f"{non_wl_earnings}E", MUTED, False))
+                    candidates.append((f"{non_wl_earnings}E", AMBER_PILL_BG, AMBER, AMBER_PILL_BORDER, False))
                 if us_ipos:
-                    candidates.append((f"US {us_ipos}", "#93C5FD", False))
+                    candidates.append((f"US {us_ipos}", ACCENT_PILL_BG, ACCENT_FG, ACCENT_PILL_BORDER, False))
         return candidates[:3]
 
     def _tile_visual_params(self, is_sel: bool, is_today: bool, is_hol: bool, is_weekend: bool):
+        if is_sel and is_today:
+            return ACCENT_ACTIVE_BG, ACCENT, 2, FG_WHITE, self._f_sm_b
         if is_sel:
-            return _TILE_SEL_BG, _TILE_SEL_BORDER, 2, FG, _FONT_SM_B
+            return ACCENT_ACTIVE_BG, ACCENT_FG, 2, FG_WHITE, self._f_sm_b
         if is_today:
-            return _TILE_BG, ACCENT, 2, ACCENT, _FONT_SM_B
+            return SURFACE_CARD, ACCENT, 2, ACCENT_FG, self._f_sm_b
         if is_hol:
-            return _TILE_HOL_BG, _TILE_BORDER, 1, MUTED, _FONT_SM
+            return SURFACE_QUIET, BORDER_QUIET, 1, MUTED, self._f_sm
         if is_weekend:
-            return _TILE_WKND_BG, _TILE_BORDER, 1, MUTED, _FONT_SM
-        return _TILE_BG, _TILE_BORDER, 1, FG, _FONT_SM
+            return SURFACE_QUIET, BORDER_QUIET, 1, MUTED, self._f_sm
+        return SURFACE_CARD, BORDER, 1, FG, self._f_sm
 
     def _apply_tile_visual(self, iso: str, selected: bool) -> None:
         meta = self._tile_meta.get(iso)
@@ -1057,6 +1240,8 @@ class CalendarPanel(tk.Frame):
         tile_bg, border, thick, date_fg, date_font = self._tile_visual_params(
             selected, meta["is_today"], meta["is_hol"], meta["is_weekend"],
         )
+        if meta.get("compact_date"):
+            date_font = self._f_xs_b if (selected or meta["is_today"]) else self._f_xs
         meta["cur_bg"] = tile_bg
         try:
             meta["tile"].config(
@@ -1078,8 +1263,9 @@ class CalendarPanel(tk.Frame):
         if not meta:
             return
         try:
+            meta["tile"].config(bg=SURFACE_HOVER)
             for w in meta["bg_widgets"]:
-                w.config(bg=_TILE_HOVER)
+                w.config(bg=SURFACE_HOVER)
         except tk.TclError:
             pass
 
@@ -1091,13 +1277,13 @@ class CalendarPanel(tk.Frame):
             return
         bg = meta["cur_bg"]
         try:
+            meta["tile"].config(bg=bg)
             for w in meta["bg_widgets"]:
                 w.config(bg=bg)
         except tk.TclError:
             pass
 
     def _render_grid(self, grid_dates: list[list[date]], today: date, us_hols: set[date]) -> None:
-        # Remove previous day tile widgets (keep row 0 weekday labels intact)
         for tile in list(self.day_tiles.values()):
             try:
                 tile.destroy()
@@ -1108,7 +1294,7 @@ class CalendarPanel(tk.Frame):
         self.tile_summaries.clear()
 
         for r_idx, week in enumerate(grid_dates):
-            self._grid_wrap.rowconfigure(r_idx + 1, minsize=68, uniform="cal_row")
+            self._grid_wrap.rowconfigure(r_idx + 1, minsize=72, uniform="cal_row")
             for c_idx, d in enumerate(week):
                 iso = d.isoformat()
                 is_today = (d == today)
@@ -1127,12 +1313,12 @@ class CalendarPanel(tk.Frame):
                     highlightthickness=thick,
                     highlightbackground=border,
                     highlightcolor=border,
-                    padx=5,
+                    padx=3,
                     pady=4,
                 )
                 tile.grid(row=r_idx + 1, column=c_idx, sticky="nsew", padx=2, pady=2)
 
-                # Top line inside tile: date + optional Today / US Hol tag
+                # Top line inside tile: date + optional TODAY / US Hol badge
                 top = tk.Frame(tile, bg=tile_bg)
                 top.pack(fill="x")
 
@@ -1142,37 +1328,62 @@ class CalendarPanel(tk.Frame):
                     text=_fmt_short_date(d, with_month=show_month),
                     bg=tile_bg,
                     fg=date_fg,
-                    font=date_font,
+                    font=(self._f_xs_b if (is_today or is_sel) else self._f_xs) if (show_month and (is_today or is_hol)) else date_font,
                     anchor="w",
                 )
                 date_lbl.pack(side="left")
 
                 if is_today:
-                    _badge_label(top, "TODAY", bg=ACCENT, fg="#FFFFFF", font=_FONT_XS_B, padx=3, pady=0).pack(side="right")
+                    badge_label(
+                        top,
+                        "TODAY",
+                        bg=ACCENT,
+                        fg=FG_WHITE,
+                        border=ACCENT,
+                        font=self._f_xs_b,
+                        padx=2,
+                        pady=0,
+                        highlightthickness=0,
+                    ).pack(side="right")
                 elif is_hol:
-                    _badge_label(top, "US Hol", bg="#2E2E34", fg=DIM, font=_FONT_XS, padx=3, pady=0).pack(side="right")
+                    badge_label(
+                        top,
+                        "US Hol",
+                        bg=SURFACE_INSET,
+                        fg=DIM,
+                        border=BORDER_INSET,
+                        font=self._f_xs,
+                        padx=2,
+                        pady=0,
+                        highlightthickness=0,
+                    ).pack(side="right")
 
-                # Summary lines (max 3 tight lines)
-                lines = self._tile_lines_for_events(events, tile_iso=iso, today_iso=today.isoformat())
-                self.tile_summaries[iso] = [txt for txt, _fg, _b in lines]
+                # Semantic tinted count pills (max 3 tight rows)
+                lines = self._tile_lines_for_events(
+                    events,
+                    tile_iso=iso,
+                    today_iso=today.isoformat(),
+                    today_in_iso=self._today_ist().isoformat(),
+                )
+                self.tile_summaries[iso] = [txt for txt, _bg, _fg, _br, _b in lines]
                 body = tk.Frame(tile, bg=tile_bg)
                 body.pack(fill="both", expand=True, pady=(3, 0))
                 bg_widgets: list[tk.Misc] = [tile, top, date_lbl, body]
-                for txt, fg, bold in lines:
-                    lbl = tk.Label(
+                for txt, p_bg, p_fg, p_br, bold in lines:
+                    lbl = badge_label(
                         body,
-                        text=txt,
-                        bg=tile_bg,
-                        fg=fg,
-                        font=_FONT_XS_B if bold else _FONT_XS,
+                        txt,
+                        bg=p_bg,
+                        fg=p_fg,
+                        border=p_br,
+                        font=self._f_xs_b if bold else self._f_xs,
+                        padx=2,
+                        pady=0,
                         anchor="w",
                     )
-                    lbl.pack(fill="x")
-                    bg_widgets.append(lbl)
+                    lbl.pack(fill="x", pady=(1, 0))
 
-                # Click anywhere inside tile to select
                 _bind_click_recursive(tile, lambda _e, target=iso: self.select_date(target))
-
                 tile.bind("<Enter>", lambda _e, target=iso: self._on_tile_enter(target))
                 tile.bind("<Leave>", lambda _e, target=iso: self._on_tile_leave(target))
 
@@ -1184,27 +1395,18 @@ class CalendarPanel(tk.Frame):
                     "is_today": is_today,
                     "is_hol": is_hol,
                     "is_weekend": is_weekend,
+                    "compact_date": bool(show_month and (is_today or is_hol)),
                     "cur_bg": tile_bg,
                 }
 
         _bind_wheel_recursive(self._grid_wrap, self._on_wheel)
-
-    @staticmethod
-    def _recolor_frame_bg(widget: tk.Misc, old_bg: str, new_bg: str) -> None:
-        try:
-            if str(widget.cget("bg")).lower() == old_bg.lower():
-                widget.config(bg=new_bg)
-        except tk.TclError:
-            return
-        for ch in widget.winfo_children():
-            if isinstance(ch, (tk.Frame, tk.Label)):
-                CalendarPanel._recolor_frame_bg(ch, old_bg, new_bg)
 
     def _render_drawer(self, prefs: dict) -> None:
         for ch in list(self._drawer_inner.winfo_children()):
             ch.destroy()
         self.event_cards.clear()
         self._card_handles.clear()
+        self._wrap_labels: list[tuple[tk.Label, str]] = []
 
         mode = prefs.get("view_mode", "day")
         if mode == "list":
@@ -1213,34 +1415,22 @@ class CalendarPanel(tk.Frame):
                 for _iso, evs in sorted(self._events_by_date.items())
                 for ev in evs
             ]
-            self.lbl_drawer_title.config(text=f"All 2 Weeks  ({len(ordered_events)} event{'s' if len(ordered_events) != 1 else ''})")
-            self.btn_view_mode.config(text="Day View", bg=ACCENT, fg="#FFFFFF", activebackground="#2563EB", font=_FONT_SM_B)
+            self.lbl_drawer_title.config(
+                text=f"All 2 Weeks  ({len(ordered_events)} event{'s' if len(ordered_events) != 1 else ''})",
+            )
+            self.btn_view_mode.config(text="Day View")
+            self.btn_view_mode.set_active(True)
         else:
             sel = _parse_iso_date(self.selected_date) or self._today()
             ordered_events = list(self._events_by_date.get(self.selected_date, []))
             self.lbl_drawer_title.config(
-                text=f"{_fmt_day_header(sel)}  ({len(ordered_events)} event{'s' if len(ordered_events) != 1 else ''})"
+                text=f"{_fmt_day_header(sel)}  ({len(ordered_events)} event{'s' if len(ordered_events) != 1 else ''})",
             )
-            self.btn_view_mode.config(text="All 2w List", bg=BTN, fg=FG, activebackground=_PILL_OFF_HOVER, font=_FONT_SM)
+            self.btn_view_mode.config(text="All 2w List")
+            self.btn_view_mode.set_active(False)
 
         if not ordered_events:
-            if mode == "list":
-                empty_txt = "No matching events in this 2-week window."
-            else:
-                sel = _parse_iso_date(self.selected_date) or self._today()
-                empty_txt = f"No matching events on {_fmt_day_header(sel)}. Click another day or switch to All 2w List."
-            tk.Label(
-                self._drawer_inner,
-                text=empty_txt,
-                bg=BG,
-                fg=MUTED,
-                font=_FONT_CARD,
-                wraplength=480,
-                justify="left",
-                anchor="w",
-                padx=8,
-                pady=14,
-            ).pack(fill="x")
+            self._build_empty_state(mode)
         else:
             last_date = ""
             for ev in ordered_events:
@@ -1248,15 +1438,66 @@ class CalendarPanel(tk.Frame):
                     last_date = ev.event_date
                     d_obj = _parse_iso_date(ev.event_date)
                     hdr_txt = _fmt_day_header(d_obj) if d_obj else ev.event_date
+                    hdr_row = tk.Frame(self._drawer_inner, bg=SURFACE_SHELL)
+                    hdr_row.pack(fill="x", pady=(8, 3))
                     tk.Label(
-                        self._drawer_inner, text=hdr_txt, bg=BG, fg=ACCENT,
-                        font=_FONT_SM_B, anchor="w", padx=4,
-                    ).pack(fill="x", pady=(6, 2))
+                        hdr_row,
+                        text=hdr_txt.upper(),
+                        bg=SURFACE_SHELL,
+                        fg=ACCENT_FG,
+                        font=self._f_mono_xs_b,
+                        anchor="w",
+                    ).pack(side="left", padx=(2, 8))
+                    divider(hdr_row, color=BORDER).pack(side="left", fill="x", expand=True, pady=1)
                 self._build_event_card(self._drawer_inner, ev)
 
         self._render_error_banners()
         _bind_wheel_recursive(self._drawer_inner, self._on_wheel)
+        self._update_drawer_wraplengths()
         self._sync_scrollregion()
+
+    def _build_empty_state(self, mode: str) -> None:
+        box = card_frame(self._drawer_inner, quiet=True, padx=16, pady=18)
+        box.pack(fill="x", pady=4)
+
+        row = tk.Frame(box, bg=SURFACE_QUIET)
+        row.pack(fill="x")
+
+        ico = get_icon("calendar", tone="dim", size=16, master=self)
+        ico_lbl = tk.Label(row, image=ico, bg=SURFACE_QUIET, bd=0)
+        ico_lbl._icon_ref = ico
+        ico_lbl.pack(side="left", padx=(0, 10))
+
+        if mode == "list":
+            empty_txt = "No matching events in this 2-week window."
+        else:
+            sel = _parse_iso_date(self.selected_date) or self._today()
+            empty_txt = f"No matching events on {_fmt_day_header(sel)}. Click another day or switch to All 2w List."
+
+        empty_lbl = tk.Label(
+            row,
+            text=empty_txt,
+            bg=SURFACE_QUIET,
+            fg=MUTED,
+            font=self._f_card,
+            wraplength=460,
+            justify="left",
+            anchor="w",
+        )
+        empty_lbl.pack(side="left", fill="x", expand=True)
+        if not hasattr(self, "_wrap_labels"):
+            self._wrap_labels = []
+        self._wrap_labels.append((empty_lbl, "empty"))
+
+        if mode != "list":
+            pill_button(
+                row,
+                "All 2w List",
+                self.toggle_view_mode,
+                padx=9,
+                pady=3,
+                font=self._f_sm_b,
+            ).pack(side="right", padx=(10, 0))
 
     def _on_card_enter(self, event_id: str) -> None:
         if event_id in self._expanded_ids:
@@ -1266,7 +1507,7 @@ class CalendarPanel(tk.Frame):
             return
         try:
             for w in handle["hdr_bg_widgets"]:
-                w.config(bg=_CARD_HOVER)
+                w.config(bg=SURFACE_HOVER)
         except tk.TclError:
             pass
 
@@ -1278,9 +1519,26 @@ class CalendarPanel(tk.Frame):
             return
         try:
             for w in handle["hdr_bg_widgets"]:
-                w.config(bg=_CARD_BG)
+                w.config(bg=SURFACE_CARD)
         except tk.TclError:
             pass
+
+    def _card_rail_color(self, ev: CalendarDayEvent) -> str:
+        if ev.kind == "earnings" and ev.earnings is not None:
+            if ev.in_watchlist:
+                return AMBER_SOLID
+            return ACCENT if ev.earnings.is_major else BORDER_CTRL
+        if ev.kind == "ipo" and ev.ipo is not None:
+            role = (ev.day_role or "").lower()
+            st = (ev.ipo.status or "").strip().lower()
+            if st in ("withdrawn", "closed"):
+                return RED_SOLID
+            if role == "in_close":
+                return AMBER_SOLID
+            if role in ("in_open", "in_active") or st in ("open", "listed"):
+                return GREEN_SOLID
+            return ACCENT
+        return BORDER_CTRL
 
     def _attach_card_detail(self, handle: dict, bg: str) -> None:
         prev = handle.get("detail_wrap")
@@ -1292,8 +1550,8 @@ class CalendarPanel(tk.Frame):
         ev = handle["ev"]
         wrap = tk.Frame(handle["card"], bg=bg)
         wrap.pack(fill="x")
-        tk.Frame(wrap, bg="#324054", height=1).pack(fill="x", padx=8)
-        detail = tk.Frame(wrap, bg=bg, padx=12, pady=8)
+        divider(wrap, color=BORDER).pack(fill="x", padx=10)
+        detail = tk.Frame(wrap, bg=bg, padx=12, pady=10)
         detail.pack(fill="x")
         if ev.kind == "earnings" and ev.earnings is not None:
             self._populate_earnings_detail(detail, ev, ev.earnings, bg)
@@ -1307,51 +1565,102 @@ class CalendarPanel(tk.Frame):
 
     def _build_event_card(self, parent: tk.Misc, ev: CalendarDayEvent) -> tk.Frame:
         is_exp = ev.event_id in self._expanded_ids
-        bg = _CARD_EXP_BG if is_exp else _CARD_BG
-        border = _CARD_EXP_BORDER if is_exp else _CARD_BORDER
+        bg = _CARD_EXP_BG if is_exp else SURFACE_CARD
+        border = ACCENT if is_exp else BORDER
 
         card = tk.Frame(
             parent, bg=bg, highlightthickness=1, highlightbackground=border, highlightcolor=border,
         )
-        card.pack(fill="x", padx=2, pady=2)
+        card.pack(fill="x", pady=3)
 
-        hdr = tk.Frame(card, bg=bg, padx=8, pady=6)
-        hdr.pack(fill="x")
+        top_shell = tk.Frame(card, bg=bg)
+        top_shell.pack(fill="x")
 
-        chevron_lbl = tk.Label(
-            hdr, text="▾" if is_exp else "▸", bg=bg, fg=ACCENT if is_exp else MUTED,
-            font=_FONT_CARD_B, width=2, anchor="w",
-        )
-        chevron_lbl.pack(side="left")
-        hdr_bg_widgets: list[tk.Misc] = [hdr, chevron_lbl]
+        # 3px semantic left rail
+        tk.Frame(top_shell, bg=self._card_rail_color(ev), width=3, bd=0).pack(side="left", fill="y")
 
+        hdr = tk.Frame(top_shell, bg=bg, padx=9, pady=7)
+        hdr.pack(side="left", fill="x", expand=True)
+
+        chevron = tk.Canvas(hdr, width=12, height=12, bg=bg, highlightthickness=0, bd=0)
+        _draw_chevron(chevron, is_exp, ACCENT_FG if is_exp else MUTED)
+        chevron.pack(side="left", padx=(0, 7))
+        hdr_bg_widgets: list[tk.Misc] = [top_shell, hdr, chevron]
+
+        today_iso = self._today().isoformat()
+        today_in_iso = self._today_ist().isoformat()
         if ev.kind == "earnings" and ev.earnings is not None:
-            summary = _collapsed_earnings_text(ev)
-            fg = AMBER if ev.in_watchlist else FG
-            lbl = tk.Label(
-                hdr, text=summary, bg=bg, fg=fg,
-                font=_FONT_CARD_B if ev.in_watchlist else _FONT_CARD, anchor="w",
+            sym, cname, hr, eps = _collapsed_earnings_parts(ev)
+            lbl_sym = tk.Label(
+                hdr,
+                text=sym,
+                bg=bg,
+                fg=AMBER if ev.in_watchlist else FG,
+                font=self._f_mono_sm_b,
+                anchor="w",
             )
-            lbl.pack(side="left", fill="x", expand=True)
-            hdr_bg_widgets.append(lbl)
+            lbl_sym.pack(side="left")
+            hdr_bg_widgets.append(lbl_sym)
+
+            if eps:
+                lbl_eps = tk.Label(
+                    hdr, text=eps, bg=bg, fg=FG_SECONDARY, font=self._f_mono_sm, anchor="e",
+                )
+                lbl_eps.pack(side="right", padx=(8, 0))
+                hdr_bg_widgets.append(lbl_eps)
+
+            if cname:
+                lbl_name = tk.Label(
+                    hdr, text=cname, bg=bg, fg=MUTED, font=self._f_card, anchor="w",
+                )
+                lbl_name.pack(side="left", padx=(7, 0))
+                hdr_bg_widgets.append(lbl_name)
+
+            if ev.in_watchlist:
+                badge_label(
+                    hdr, "WL", tone="amber", font=self._f_xs_b, padx=4, pady=0,
+                ).pack(side="left", padx=(7, 0))
+
+            if hr:
+                badge_label(
+                    hdr, hr, tone="neutral", font=self._f_mono_xs_b, padx=4, pady=0,
+                ).pack(side="left", padx=(6, 0))
+
         elif ev.kind == "ipo" and ev.ipo is not None:
             country = ev.ipo.country
-            badge_txt, badge_bg, badge_fg, rest = _collapsed_ipo_text(ev, today_iso=self._today().isoformat())
-            _badge_label(hdr, country, bg=_NEUTRAL_BADGE_BG, fg=FG, font=_FONT_XS_B, padx=4, pady=1).pack(side="left", padx=(0, 4))
-            _badge_label(hdr, badge_txt, bg=badge_bg, fg=badge_fg, font=_FONT_XS_B, padx=4, pady=1).pack(side="left", padx=(0, 6))
-            lbl = tk.Label(hdr, text=rest, bg=bg, fg=FG, font=_FONT_CARD, anchor="w")
-            lbl.pack(side="left", fill="x", expand=True)
-            hdr_bg_widgets.append(lbl)
+            ipo_today_iso = today_in_iso if country == "IN" else today_iso
+            badge_txt, badge_bg, badge_fg, badge_br, title, metrics = _collapsed_ipo_parts(
+                ev, today_iso=ipo_today_iso,
+            )
+            badge_label(
+                hdr, country, tone="neutral", font=self._f_mono_xs_b, padx=4, pady=0,
+            ).pack(side="left", padx=(0, 4))
+            badge_label(
+                hdr, badge_txt, bg=badge_bg, fg=badge_fg, border=badge_br, font=self._f_xs_b, padx=5, pady=0,
+            ).pack(side="left", padx=(0, 7))
 
-        _bind_click_recursive(hdr, lambda _e, eid=ev.event_id: self.toggle_expand(eid))
-        hdr.bind("<Enter>", lambda _e, eid=ev.event_id: self._on_card_enter(eid))
-        hdr.bind("<Leave>", lambda _e, eid=ev.event_id: self._on_card_leave(eid))
+            if metrics:
+                lbl_met = tk.Label(
+                    hdr, text=metrics, bg=bg, fg=FG_SECONDARY, font=self._f_mono_sm, anchor="e",
+                )
+                lbl_met.pack(side="right", padx=(8, 0))
+                hdr_bg_widgets.append(lbl_met)
+
+            lbl_title = tk.Label(
+                hdr, text=title, bg=bg, fg=FG, font=self._f_card_b if ev.day_role == "in_close" else self._f_card, anchor="w",
+            )
+            lbl_title.pack(side="left", fill="x", expand=True)
+            hdr_bg_widgets.append(lbl_title)
+
+        _bind_click_recursive(top_shell, lambda _e, eid=ev.event_id: self.toggle_expand(eid))
+        top_shell.bind("<Enter>", lambda _e, eid=ev.event_id: self._on_card_enter(eid))
+        top_shell.bind("<Leave>", lambda _e, eid=ev.event_id: self._on_card_leave(eid))
 
         handle = {
             "ev": ev,
             "card": card,
             "hdr_bg_widgets": hdr_bg_widgets,
-            "chevron": chevron_lbl,
+            "chevron": chevron,
             "detail_wrap": None,
         }
         self._card_handles[ev.event_id] = handle
@@ -1361,18 +1670,22 @@ class CalendarPanel(tk.Frame):
         self.event_cards[ev.event_id] = card
         return card
 
-    def _add_kv_grid(self, parent: tk.Misc, rows: list[tuple[str, str, str]], bg: str) -> None:
-        """Render clean 2-column key/value grid from (label, value, value_fg)."""
-        grid = tk.Frame(parent, bg=bg)
-        grid.pack(fill="x", pady=(4, 6))
-        grid.columnconfigure(0, weight=1, uniform="kv_col")
-        grid.columnconfigure(1, weight=1, uniform="kv_col")
+    def _add_kv_grid(self, parent: tk.Misc, rows: list[tuple[str, str, str]], _bg: str) -> None:
+        """Render clean 2-column Command Bento inset key/value readout grid."""
+        well = card_frame(parent, inset=True, padx=10, pady=8)
+        well.pack(fill="x", pady=(6, 8))
+        well.columnconfigure(0, weight=1, uniform="kv_col")
+        well.columnconfigure(1, weight=1, uniform="kv_col")
         for idx, (k, v, fg) in enumerate(rows):
             r, c = divmod(idx, 2)
-            cell = tk.Frame(grid, bg=bg)
-            cell.grid(row=r, column=c, sticky="ew", padx=(0, 8), pady=1)
-            tk.Label(cell, text=f"{k}:", bg=bg, fg=MUTED, font=_FONT_SM, anchor="w").pack(side="left", padx=(0, 4))
-            tk.Label(cell, text=v, bg=bg, fg=fg, font=_FONT_SM_B, anchor="w").pack(side="left")
+            cell = tk.Frame(well, bg=SURFACE_INSET)
+            cell.grid(row=r, column=c, sticky="ew", padx=(0, 10), pady=2)
+            tk.Label(
+                cell, text=f"{k}:", bg=SURFACE_INSET, fg=MUTED, font=self._f_sm, anchor="w",
+            ).pack(side="left", padx=(0, 5))
+            tk.Label(
+                cell, text=v, bg=SURFACE_INSET, fg=fg, font=self._f_mono_sm_b, anchor="w",
+            ).pack(side="left")
 
     def _populate_earnings_detail(self, parent: tk.Misc, ev: CalendarDayEvent, item: EarningsItem, bg: str) -> None:
         top = tk.Frame(parent, bg=bg)
@@ -1380,11 +1693,11 @@ class CalendarPanel(tk.Frame):
         title = item.symbol
         if item.company_name and item.company_name.strip().upper() != item.symbol.upper():
             title = f"{item.company_name.strip()} ({item.symbol})"
-        tk.Label(top, text=title, bg=bg, fg=FG, font=_FONT_CARD_B, anchor="w").pack(side="left")
+        tk.Label(top, text=title, bg=bg, fg=FG, font=self._f_card_b, anchor="w").pack(side="left")
         if ev.in_watchlist:
-            _badge_label(top, "★ In Watchlist", bg=_AMBER_BADGE_BG, fg=AMBER, font=_FONT_XS_B).pack(side="left", padx=(6, 0))
+            badge_label(top, "In Watchlist", tone="amber", font=self._f_xs_b, padx=5, pady=1).pack(side="left", padx=(7, 0))
         if item.is_major and not ev.in_watchlist:
-            _badge_label(top, "MAJOR", bg=_BLUE_BADGE_BG, fg=_BLUE_SOFT, font=_FONT_XS_B).pack(side="left", padx=(6, 0))
+            badge_label(top, "MAJOR", tone="accent", font=self._f_xs_b, padx=5, pady=1).pack(side="left", padx=(7, 0))
 
         hr_long = _HOUR_LONG.get((item.hour or "").lower(), "Time TBD")
         q_txt = f"Q{item.quarter} {item.year}" if (item.quarter and item.year) else (f"Q{item.quarter}" if item.quarter else "—")
@@ -1409,7 +1722,7 @@ class CalendarPanel(tk.Frame):
 
         self._add_kv_grid(parent, [
             ("Date", _fmt_full_date(item.report_date), FG),
-            ("Session", hr_long, FG),
+            ("Session", hr_long, FG_SECONDARY),
             ("Quarter", q_txt, FG),
             ("EPS Est", eps_est_txt, FG),
             ("EPS Actual", eps_act_txt, eps_fg),
@@ -1419,37 +1732,77 @@ class CalendarPanel(tk.Frame):
         btns = tk.Frame(parent, bg=bg)
         btns.pack(fill="x", pady=(2, 0))
         if callable(self._on_open_chart):
-            button(
-                btns, "Open Chart ↗",
+            ico_ext = get_icon("external_link", tone="secondary", size=12, master=self)
+            pill_button(
+                btns,
+                "Open Chart",
                 lambda s=item.symbol: self._on_open_chart(s),
-                bg=BTN, padx=9, pady=3, font=_FONT_SM,
+                image=ico_ext,
+                compound="left",
+                padx=9,
+                pady=3,
+                font=self._f_sm_b,
             ).pack(side="left", padx=(0, 6))
         if ev.in_watchlist:
             if callable(self._on_edit_stock):
-                button(
-                    btns, "Edit Stock",
+                ico_edit = get_icon("pencil", tone="secondary", size=12, master=self)
+                pill_button(
+                    btns,
+                    "Edit Stock",
                     lambda s=item.symbol: self._on_edit_stock(s),
-                    bg=BTN, padx=9, pady=3, font=_FONT_SM,
+                    image=ico_edit,
+                    compound="left",
+                    padx=9,
+                    pady=3,
+                    font=self._f_sm_b,
                 ).pack(side="left")
+            else:
+                ico_chk = get_icon("check", tone="green", size=12, master=self)
+                chk_lbl = tk.Label(
+                    btns,
+                    text="Tracked",
+                    image=ico_chk,
+                    compound="left",
+                    bg=GREEN_PILL_BG,
+                    fg=GREEN,
+                    font=self._f_sm_b,
+                    padx=8,
+                    pady=2,
+                    highlightthickness=1,
+                    highlightbackground=GREEN_PILL_BORDER,
+                    highlightcolor=GREEN_PILL_BORDER,
+                )
+                chk_lbl._icon_ref = ico_chk
+                chk_lbl.pack(side="left")
         else:
             if callable(self._on_add_stock):
-                button(
-                    btns, "+ Add to Watchlist",
+                ico_plus = get_icon("plus", tone="white", size=12, master=self)
+                pill_button(
+                    btns,
+                    "Add to Watchlist",
                     lambda s=item.symbol: self._on_add_stock(s),
-                    bg=ACCENT, padx=9, pady=3, font=_FONT_SM_B,
+                    primary=True,
+                    image=ico_plus,
+                    compound="left",
+                    padx=10,
+                    pady=3,
+                    font=self._f_sm_b,
                 ).pack(side="left")
 
     def _populate_us_ipo_detail(self, parent: tk.Misc, ev: CalendarDayEvent, ipo: IpoItem, bg: str) -> None:
         top = tk.Frame(parent, bg=bg)
         top.pack(fill="x")
         title = f"{ipo.name} ({ipo.symbol})" if ipo.symbol else ipo.name
-        tk.Label(top, text=title, bg=bg, fg=FG, font=_FONT_CARD_B, anchor="w").pack(side="left")
-        badge_txt, badge_bg, badge_fg = _ipo_status_style(
-            ipo, ev.day_role, event_date=ev.event_date, today_iso=self._today().isoformat(),
+        tk.Label(top, text=title, bg=bg, fg=FG, font=self._f_card_b, anchor="w").pack(side="left")
+        today_in_iso = self._today_ist().isoformat()
+        badge_txt, badge_bg, badge_fg, badge_br = _ipo_status_style(
+            ipo, ev.day_role, event_date=ev.event_date, today_iso=today_in_iso,
         )
-        _badge_label(top, badge_txt, bg=badge_bg, fg=badge_fg, font=_FONT_XS_B).pack(side="left", padx=(6, 0))
+        badge_label(
+            top, badge_txt, bg=badge_bg, fg=badge_fg, border=badge_br, font=self._f_xs_b, padx=5, pady=1,
+        ).pack(side="left", padx=(7, 0))
         if ipo.exchange:
-            _badge_label(top, ipo.exchange, bg=_NEUTRAL_BADGE_BG, fg=MUTED, font=_FONT_XS).pack(side="left", padx=(4, 0))
+            badge_label(top, ipo.exchange, tone="neutral", font=self._f_xs, padx=5, pady=1).pack(side="left", padx=(4, 0))
 
         deal_txt = ipo.issue_size_text or format_compact_money(ipo.deal_value, "$") or "—"
         self._add_kv_grid(parent, [
@@ -1462,30 +1815,44 @@ class CalendarPanel(tk.Frame):
         btns = tk.Frame(parent, bg=bg)
         btns.pack(fill="x", pady=(2, 0))
         if ipo.symbol and callable(self._on_open_chart):
-            button(
-                btns, "Open Chart ↗",
+            ico_ext = get_icon("external_link", tone="secondary", size=12, master=self)
+            pill_button(
+                btns,
+                "Open Chart",
                 lambda s=ipo.symbol: self._on_open_chart(s),
-                bg=BTN, padx=9, pady=3, font=_FONT_SM,
+                image=ico_ext,
+                compound="left",
+                padx=9,
+                pady=3,
+                font=self._f_sm_b,
             ).pack(side="left", padx=(0, 6))
         if ipo.url:
-            button(
-                btns, "Open IPO Page ↗",
+            ico_ext2 = get_icon("external_link", tone="secondary", size=12, master=self)
+            pill_button(
+                btns,
+                "Open IPO Page",
                 lambda u=ipo.url: self._open_url(u),
-                bg=BTN, padx=9, pady=3, font=_FONT_SM,
+                image=ico_ext2,
+                compound="left",
+                padx=9,
+                pady=3,
+                font=self._f_sm_b,
             ).pack(side="left")
 
     def _populate_in_ipo_detail(self, parent: tk.Misc, ev: CalendarDayEvent, ipo: IpoItem, bg: str) -> None:
         top = tk.Frame(parent, bg=bg)
         top.pack(fill="x")
-        tk.Label(top, text=ipo.name, bg=bg, fg=FG, font=_FONT_CARD_B, anchor="w").pack(side="left")
+        tk.Label(top, text=ipo.name, bg=bg, fg=FG, font=self._f_card_b, anchor="w").pack(side="left")
         if ipo.board:
-            b_bg = _BLUE_BADGE_BG if ipo.board.lower() == "mainboard" else _NEUTRAL_BADGE_BG
-            b_fg = _BLUE_SOFT if ipo.board.lower() == "mainboard" else "#CBD5E1"
-            _badge_label(top, ipo.board, bg=b_bg, fg=b_fg, font=_FONT_XS_B).pack(side="left", padx=(6, 0))
-        badge_txt, badge_bg, badge_fg = _ipo_status_style(
-            ipo, ev.day_role, event_date=ev.event_date, today_iso=self._today().isoformat(),
+            tone = "accent" if ipo.board.lower() == "mainboard" else "neutral"
+            badge_label(top, ipo.board, tone=tone, font=self._f_xs_b, padx=5, pady=1).pack(side="left", padx=(7, 0))
+        today_in_iso = self._today_ist().isoformat()
+        badge_txt, badge_bg, badge_fg, badge_br = _ipo_status_style(
+            ipo, ev.day_role, event_date=ev.event_date, today_iso=today_in_iso,
         )
-        _badge_label(top, badge_txt, bg=badge_bg, fg=badge_fg, font=_FONT_XS_B).pack(side="left", padx=(4, 0))
+        badge_label(
+            top, badge_txt, bg=badge_bg, fg=badge_fg, border=badge_br, font=self._f_xs_b, padx=5, pady=1,
+        ).pack(side="left", padx=(4, 0))
 
         lot_txt = f"{ipo.lot_size:,} shares" if ipo.lot_size else "—"
         min_inv_txt = _fmt_inr(ipo.min_investment)
@@ -1501,7 +1868,7 @@ class CalendarPanel(tk.Frame):
             ("Open Date", _fmt_full_date(ipo.open_date), GREEN if ev.day_role == "in_open" else FG),
             ("Close Date", _fmt_full_date(ipo.close_date), AMBER if ev.day_role == "in_close" else FG),
             ("Allotment", _fmt_full_date(ipo.allotment_date), FG),
-            ("Listing Date", _fmt_full_date(ipo.listing_date), _BLUE_SOFT if ev.day_role == "in_listing" else FG),
+            ("Listing Date", _fmt_full_date(ipo.listing_date), ACCENT_FG if ev.day_role == "in_listing" else FG),
             ("Price Band", ipo.price_range or "—", FG),
             ("Lot / Min Inv", f"{lot_txt} · {min_inv_txt}" if ipo.lot_size and ipo.min_investment else (lot_txt if ipo.lot_size else min_inv_txt), FG),
             ("Issue Size", issue_txt, FG),
@@ -1510,8 +1877,20 @@ class CalendarPanel(tk.Frame):
         if ev.day_role in ("in_open", "in_active", "in_close"):
             prog = india_ipo_day_progress(ipo, ev.event_date)
             if prog is not None:
-                bid_txt = f"Day {prog[0]} of {prog[1]}" + (" (Last Day)" if ev.day_role == "in_close" else "")
-                bid_fg = AMBER if ev.day_role == "in_close" else GREEN
+                is_withdrawn = (ipo.status or "").strip().lower() == "withdrawn"
+                ev_d = str(ev.event_date or "")[:10]
+                is_last_day_live = (ev.day_role == "in_close" and ev_d == today_in_iso and not is_withdrawn)
+                is_past_close = (ev.day_role == "in_close" and bool(ev_d) and ev_d < today_in_iso and not is_withdrawn)
+                if is_withdrawn:
+                    bid_txt, bid_fg = f"Day {prog[0]} of {prog[1]} (Withdrawn)", RED
+                elif is_last_day_live:
+                    bid_txt, bid_fg = f"Day {prog[0]} of {prog[1]} (Last Day)", AMBER
+                elif is_past_close:
+                    bid_txt, bid_fg = f"Day {prog[0]} of {prog[1]} (Closed)", FG_SUBTLE
+                elif ev.day_role == "in_close":
+                    bid_txt, bid_fg = f"Day {prog[0]} of {prog[1]} (Closes)", AMBER
+                else:
+                    bid_txt, bid_fg = f"Day {prog[0]} of {prog[1]}", GREEN
                 rows.insert(0, ("Bidding Day", bid_txt, bid_fg))
         if ipo.listing_gain_pct is not None:
             rows.append(("Listing Gain", gain_txt, gain_fg))
@@ -1520,17 +1899,23 @@ class CalendarPanel(tk.Frame):
         if ipo.url:
             btns = tk.Frame(parent, bg=bg)
             btns.pack(fill="x", pady=(2, 0))
-            button(
-                btns, "Open IPO Page ↗",
+            ico_ext = get_icon("external_link", tone="secondary", size=12, master=self)
+            pill_button(
+                btns,
+                "Open IPO Page",
                 lambda u=ipo.url: self._open_url(u),
-                bg=BTN, padx=9, pady=3, font=_FONT_SM,
+                image=ico_ext,
+                compound="left",
+                padx=9,
+                pady=3,
+                font=self._f_sm_b,
             ).pack(side="left")
 
     def _render_error_banners(self) -> None:
         snap = self._snapshot
-        banners: list[tuple[str, str, str]] = []
+        banners: list[tuple[str, str, str, str, str]] = []
         if self._url_error:
-            banners.append((self._url_error, _RED_BADGE_BG, RED))
+            banners.append((self._url_error, RED_PILL_BG, RED, RED_PILL_BORDER, "red"))
         if snap is not None:
             e_err = (snap.earnings_error or "").strip()
             u_err = (snap.us_ipos_error or "").strip()
@@ -1538,26 +1923,34 @@ class CalendarPanel(tk.Frame):
             if e_err and u_err and "finnhub api key" in e_err.lower() and "finnhub api key" in u_err.lower():
                 banners.append((
                     "Add a Finnhub API key in Settings for US earnings & US IPOs — India IPOs shown live.",
-                    _AMBER_BADGE_BG, AMBER,
+                    AMBER_PILL_BG, AMBER, AMBER_PILL_BORDER, "amber",
                 ))
             else:
                 if e_err:
-                    banners.append((e_err, _AMBER_BADGE_BG, AMBER))
+                    banners.append((e_err, AMBER_PILL_BG, AMBER, AMBER_PILL_BORDER, "amber"))
                 if u_err:
-                    banners.append((u_err, _AMBER_BADGE_BG, AMBER))
+                    banners.append((u_err, AMBER_PILL_BG, AMBER, AMBER_PILL_BORDER, "amber"))
             if i_err:
-                banners.append((i_err, _RED_BADGE_BG, RED))
+                banners.append((i_err, RED_PILL_BG, RED, RED_PILL_BORDER, "red"))
 
-        for msg, bg, fg in banners:
-            box = tk.Frame(self._drawer_inner, bg=bg, padx=8, pady=5)
-            box.pack(fill="x", padx=2, pady=(6, 0))
-            tk.Label(
-                box, text=msg, bg=bg, fg=fg, font=_FONT_SM, anchor="w", justify="left", wraplength=480,
-            ).pack(fill="x")
+        for msg, bg, fg, br, tone in banners:
+            box = card_frame(self._drawer_inner, bg=bg, border=br, padx=9, pady=6)
+            box.pack(fill="x", pady=(6, 0))
+            ico = get_icon("alert_triangle", tone=tone, size=12, master=self)
+            ico_lbl = tk.Label(box, image=ico, bg=bg, bd=0)
+            ico_lbl._icon_ref = ico
+            ico_lbl.pack(side="left", padx=(0, 7))
+            b_lbl = tk.Label(
+                box, text=msg, bg=bg, fg=fg, font=self._f_sm, anchor="w", justify="left", wraplength=540,
+            )
+            b_lbl.pack(side="left", fill="x", expand=True)
+            if not hasattr(self, "_wrap_labels"):
+                self._wrap_labels = []
+            self._wrap_labels.append((b_lbl, "banner"))
 
 
 class CalendarPopoutWindow(tk.Toplevel):
-    """Standalone resizable dark window hosting CalendarPanel."""
+    """Standalone resizable Command Bento window hosting CalendarPanel."""
 
     DEFAULT_W = 720
     DEFAULT_H = 680
@@ -1575,21 +1968,30 @@ class CalendarPopoutWindow(tk.Toplevel):
         alpha: float = 0.96,
         anchor_widget: Optional[tk.Misc] = None,
     ):
-        super().__init__(parent, bg=BG)
+        super().__init__(parent, bg=SURFACE_SHELL)
         self._on_closed = on_closed
         self._closed = False
         self._privacy_hidden = False
 
         self.title("2-Week Earnings & IPO Calendar")
-        self.configure(bg=BG)
+        self.configure(bg=SURFACE_SHELL)
         self.minsize(640, 500)
-        set_transient_if_mapped(self, parent)
         self.set_opacity(alpha)
         self.protocol("WM_DELETE_WINDOW", self.close)
         self.bind("<Escape>", lambda _e: self.close())
 
-        self.panel = CalendarPanel(
+        self._shell = tk.Frame(
             self,
+            bg=SURFACE_SHELL,
+            highlightthickness=1,
+            highlightbackground=BORDER,
+            highlightcolor=BORDER,
+            bd=0,
+        )
+        self._shell.pack(fill="both", expand=True)
+
+        self.panel = CalendarPanel(
+            self._shell,
             ctrl,
             on_back=self.close,
             on_open_chart=on_open_chart,
@@ -1599,7 +2001,9 @@ class CalendarPopoutWindow(tk.Toplevel):
             is_popout=True,
         )
         self.panel.pack(fill="both", expand=True)
+        self.withdraw()
         self._place_near(anchor_widget or parent)
+        self.deiconify()
 
     def _place_near(self, anchor: Optional[tk.Misc]) -> None:
         w, h = self.DEFAULT_W, self.DEFAULT_H
@@ -1620,8 +2024,8 @@ class CalendarPopoutWindow(tk.Toplevel):
                 wl, wt, wr, wb = work_area_for_point(ax + max(1, aw // 2), ay)
                 if wr > wl and wb > wt:
                     l, t, r, b = wl, wt, wr, wb
-            except Exception:
-                pass
+            except Exception as exc:
+                log.debug("work_area_for_point failed in CalendarPopoutWindow: %s", exc)
         w = min(w, max(500, r - l - 24))
         h = min(h, max(500, b - t - 24))
         x = ax + aw + 12 if (ax + aw + 12 + w <= r) else (ax - w - 12 if ax - w - 12 >= l else l + (r - l - w) // 2)
@@ -1652,14 +2056,22 @@ class CalendarPopoutWindow(tk.Toplevel):
         if not self._closed:
             self.panel.refresh()
 
+    def refresh_async(self, *, force: bool = False) -> None:
+        if not self._closed:
+            try:
+                if self.panel.winfo_exists():
+                    self.panel.refresh_async(force=force)
+            except tk.TclError:
+                pass
+
     def close(self) -> None:
         if self._closed:
             return
         self._closed = True
         try:
             self.panel.cleanup()
-        except Exception:
-            pass
+        except Exception as exc:
+            log.debug("CalendarPopoutWindow panel cleanup failed: %s", exc)
         try:
             if self.winfo_exists():
                 self.destroy()

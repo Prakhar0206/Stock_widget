@@ -268,7 +268,7 @@ def resolve_session(
             now_ts = int(now_utc.timestamp())
             if period_date == now_et_date:
                 post_e = trading_periods.get("post_end")
-                post_ended = isinstance(post_e, int) and post_e >= reg_e and now_ts >= post_e
+                post_ended = isinstance(post_e, int) and post_e > reg_e and now_ts >= post_e
                 if cal_sess == Session.REGULAR and now_ts >= reg_e:
                     return Session.CLOSED if post_ended else Session.AFTER
                 if cal_sess == Session.AFTER and post_ended:
@@ -277,7 +277,8 @@ def resolve_session(
 
 
 def fmt_ist(when: datetime) -> str:
-    return when.astimezone(IST).strftime("%H:%M")
+    w_utc = when.replace(tzinfo=timezone.utc) if when.tzinfo is None else when
+    return w_utc.astimezone(IST).strftime("%H:%M")
 
 
 def utcnow() -> datetime:

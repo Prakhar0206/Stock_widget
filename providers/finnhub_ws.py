@@ -30,6 +30,7 @@ WS_FLUSH_INTERVAL_S = 1.0
 WS_BACKOFFS_S = (5.0, 15.0, 30.0, 60.0)
 ODD_LOT_CONDITION = "37"
 ODD_LOT_MAX_JUMP = Decimal("0.05")
+NON_ODD_LOT_MAX_JUMP = Decimal("0.35")
 # SIP condition codes that are delayed/non-last-sale/extended/average-price reports:
 NON_PRICE_SETTING_CONDITIONS = frozenset({
     "2", "7", "10", "12", "13", "20", "21", "22", "29", "32", "33", "38", "41",
@@ -55,11 +56,7 @@ def _to_decimal(v) -> Optional[Decimal]:
     return d if d.is_finite() else None
 
 
-def is_valid_ws_trade(price: Decimal, conditions, last_price: Optional[Decimal] = None) -> bool:
-    """Filter non-price-setting SIP condition codes and extreme odd-lot spikes."""
-    d_price = _to_decimal(price)
-    if d_price is None or d_price <= 0:
-        return False
+def _parse_conditions(conditions) -> set[str]:
     cond_set: set[str] = set()
     if isinstance(conditions, (list, tuple, set, frozenset)):
         for item in conditions:
@@ -72,13 +69,42 @@ def is_valid_ws_trade(price: Decimal, conditions, last_price: Optional[Decimal] 
         s = str(conditions).strip()
         if s:
             cond_set.add(s)
+    return cond_set
+
+
+def is_valid_ws_trade(price: Decimal, conditions, last_price: Optional[Decimal] = None) -> bool:
+    """Filter non-price-setting SIP condition codes and extreme odd-lot spikes."""
+    d_price = _to_decimal(price)
+    if d_price is None or d_price <= 0:
+        return False
+    cond_set = _parse_conditions(conditions)
 
     if cond_set & NON_PRICE_SETTING_CONDITIONS:
         return False
-    if ODD_LOT_CONDITION in cond_set and last_price is not None and last_price > 0:
-        if abs(d_price - last_price) / last_price > ODD_LOT_MAX_JUMP:
+    d_last = _to_decimal(last_price)
+    if d_last is not None and d_last > 0:
+        rel_jump = abs(d_price - d_last) / d_last
+        if ODD_LOT_CONDITION in cond_set and rel_jump > ODD_LOT_MAX_JUMP:
+            return False
+        if rel_jump > NON_ODD_LOT_MAX_JUMP:
             return False
     return True
+
+
+def _normalize_dt_utc(dt) -> Optional[datetime]:
+    if not isinstance(dt, datetime):
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def _seed_ts(seed) -> Optional[datetime]:
+    if seed is None:
+        return None
+    return _normalize_dt_utc(getattr(seed, "provider_time", None)) or _normalize_dt_utc(
+        getattr(seed, "fetched_at", None)
+    )
 
 
 def _parse_ts_ms(ts_ms) -> Optional[datetime]:
@@ -131,16 +157,22 @@ class FinnhubWebSocketStream:
         self._wake_evt = threading.Event()
         self._connected = False
         self._intentional_close = False
+        self._conn_gen = 0
         self._ws = None
         self._subscribed: set[str] = set()
         self._pending: dict[str, dict] = {}
         self._pending_ts: dict[str, datetime] = {}
+        self._last_flushed_ts: dict[str, datetime] = {}
         self._last_prices: dict[str, Decimal] = {}
+        self._last_seed_ts: dict[str, datetime] = {}
+        self._outlier_cand: dict[str, Decimal] = {}
         self._key_idx = 0
         self._active_key_num: Optional[int] = None
         self._backoff_step = 0
         self._recv_thread: Optional[threading.Thread] = None
         self._flush_thread: Optional[threading.Thread] = None
+        self._ctl_queue: queue.Queue = queue.Queue()
+        self._ctl_thread: Optional[threading.Thread] = None
 
     def __repr__(self) -> str:
         with self._lock:
@@ -168,9 +200,9 @@ class FinnhubWebSocketStream:
         except Exception:
             rh_active = False
         raw_syms = [str(s).strip().upper() for s in (self._get_symbols() or []) if str(s).strip()]
-        if not raw_syms or len(raw_syms) > WS_MAX_SYMBOLS:
-            return False
         desired = set(raw_syms)
+        if not desired or len(desired) > WS_MAX_SYMBOLS:
+            return False
         with self._lock:
             if not (self._enabled and self._connected and rh_active):
                 return False
@@ -188,22 +220,51 @@ class FinnhubWebSocketStream:
                 "active_key_num": self._active_key_num,
             }
 
-    def set_enabled(self, on: bool) -> None:
+    def _run_ctl(self) -> None:
+        while True:
+            item = self._ctl_queue.get()
+            if item is None:
+                return
+            try:
+                item()
+            except Exception as exc:
+                log.warning("WebSocket control action failed (%s)", type(exc).__name__)
+
+    def _enqueue_ctl(self, fn: Callable[[], None]) -> None:
+        with self._lock:
+            if self._stop_evt.is_set():
+                return
+            if self._ctl_thread is None or not self._ctl_thread.is_alive():
+                self._ctl_thread = threading.Thread(
+                    target=self._run_ctl, daemon=True, name="ws-ctl"
+                )
+                self._ctl_thread.start()
+        self._ctl_queue.put(fn)
+
+    def set_enabled(self, on: bool, blocking: bool = True) -> None:
         on = bool(on)
         ws_to_close = None
         with self._lock:
             self._enabled = on
             if not on:
+                self._intentional_close = True
+                self._conn_gen += 1
                 ws_to_close = self._ws
                 self._connected = False
                 self._subscribed.clear()
                 self._pending.clear()
                 self._pending_ts.clear()
+                self._last_flushed_ts.clear()
                 self._last_prices.clear()
+                self._last_seed_ts.clear()
+                self._outlier_cand.clear()
             else:
                 self._backoff_step = 0
         if ws_to_close is not None:
-            self._safe_close_ws(ws_to_close)
+            if blocking:
+                self._safe_close_ws(ws_to_close)
+            else:
+                self._enqueue_ctl(lambda ws=ws_to_close: self._safe_close_ws(ws))
         self._wake_evt.set()
 
     @staticmethod
@@ -215,47 +276,64 @@ class FinnhubWebSocketStream:
         except Exception:
             pass
 
-    def sync_symbols(self) -> None:
+    def sync_symbols(self, blocking: bool = True) -> None:
         desired_list = self._desired_symbols()
         desired = set(desired_list)
         to_sub: list[str] = []
         to_unsub: list[str] = []
         ws_ref = None
         ws_to_close = None
-        with self._send_lock:
-            with self._lock:
-                if not desired and self._ws is not None:
-                    ws_to_close = self._ws
-                    self._subscribed.clear()
-                    self._pending.clear()
-                    self._last_prices.clear()
-                elif self._ws is not None and self._connected:
-                    ws_ref = self._ws
-                    to_unsub = sorted(self._subscribed - desired)
-                    to_sub = [s for s in desired_list if s not in self._subscribed]
-                    for s in to_unsub:
-                        self._subscribed.discard(s)
-                        self._pending.pop(s, None)
-                        self._last_prices.pop(s, None)
-            if ws_to_close is not None:
-                self._safe_close_ws(ws_to_close)
-            if ws_ref is not None:
+        with self._lock:
+            if not desired and self._ws is not None:
+                self._intentional_close = True
+                ws_to_close = self._ws
+                self._subscribed.clear()
+                self._pending.clear()
+                self._pending_ts.clear()
+                self._last_flushed_ts.clear()
+                self._last_prices.clear()
+                self._last_seed_ts.clear()
+                self._outlier_cand.clear()
+            elif self._ws is not None and self._connected:
+                ws_ref = self._ws
+                to_unsub = sorted(self._subscribed - desired)
+                to_sub = [s for s in desired_list if s not in self._subscribed]
                 for s in to_unsub:
-                    self._send_json(ws_ref, {"type": "unsubscribe", "symbol": s})
-                subscribed_ok: list[str] = []
-                for s in to_sub:
-                    with self._lock:
-                        still_ok = (self._ws is ws_ref and self._connected and not self._stop_evt.is_set())
-                    if not still_ok:
-                        break
-                    if self._send_json(ws_ref, {"type": "subscribe", "symbol": s}):
-                        subscribed_ok.append(s)
-                    else:
-                        break
-                if subscribed_ok:
-                    with self._lock:
-                        if self._ws is ws_ref and self._connected:
-                            self._subscribed.update(subscribed_ok)
+                    self._subscribed.discard(s)
+                    self._pending.pop(s, None)
+                    self._pending_ts.pop(s, None)
+                    self._last_flushed_ts.pop(s, None)
+                    self._last_prices.pop(s, None)
+                    self._last_seed_ts.pop(s, None)
+                    self._outlier_cand.pop(s, None)
+
+        def _do_io() -> None:
+            with self._send_lock:
+                if ws_to_close is not None:
+                    self._safe_close_ws(ws_to_close)
+                if ws_ref is not None:
+                    for s in to_unsub:
+                        self._send_json(ws_ref, {"type": "unsubscribe", "symbol": s})
+                    subscribed_ok: list[str] = []
+                    for s in to_sub:
+                        with self._lock:
+                            still_ok = (self._ws is ws_ref and self._connected and not self._stop_evt.is_set())
+                        if not still_ok:
+                            break
+                        if self._send_json(ws_ref, {"type": "subscribe", "symbol": s}):
+                            subscribed_ok.append(s)
+                        else:
+                            break
+                    if subscribed_ok:
+                        with self._lock:
+                            if self._ws is ws_ref and self._connected:
+                                self._subscribed.update(subscribed_ok)
+
+        if ws_to_close is not None or to_unsub or to_sub:
+            if blocking:
+                _do_io()
+            else:
+                self._enqueue_ctl(_do_io)
         if desired:
             self._wake_evt.set()
 
@@ -267,30 +345,44 @@ class FinnhubWebSocketStream:
         except Exception:
             return False
 
-    def on_wake(self) -> None:
+    def on_wake(self, blocking: bool = True) -> None:
         with self._lock:
             self._backoff_step = 0
             self._intentional_close = True
+            self._conn_gen += 1
             self._pending.clear()
             self._pending_ts.clear()
+            self._last_flushed_ts.clear()
             self._last_prices.clear()
+            self._last_seed_ts.clear()
+            self._outlier_cand.clear()
             ws_to_close = self._ws
         if ws_to_close is not None:
-            self._safe_close_ws(ws_to_close)
+            if blocking:
+                self._safe_close_ws(ws_to_close)
+            else:
+                self._enqueue_ctl(lambda ws=ws_to_close: self._safe_close_ws(ws))
         self._wake_evt.set()
 
-    def reconnect(self) -> None:
+    def reconnect(self, blocking: bool = True) -> None:
         """Reset key index and backoff, close any active socket, and reconnect with updated keys."""
         with self._lock:
             self._backoff_step = 0
             self._key_idx = 0
             self._intentional_close = True
+            self._conn_gen += 1
             self._pending.clear()
             self._pending_ts.clear()
+            self._last_flushed_ts.clear()
             self._last_prices.clear()
+            self._last_seed_ts.clear()
+            self._outlier_cand.clear()
             ws_to_close = self._ws
         if ws_to_close is not None:
-            self._safe_close_ws(ws_to_close)
+            if blocking:
+                self._safe_close_ws(ws_to_close)
+            else:
+                self._enqueue_ctl(lambda ws=ws_to_close: self._safe_close_ws(ws))
         self._wake_evt.set()
 
     def start(self) -> None:
@@ -311,15 +403,24 @@ class FinnhubWebSocketStream:
         self._stop_evt.set()
         self._wake_evt.set()
         with self._lock:
+            self._intentional_close = True
+            self._conn_gen += 1
             ws_to_close = self._ws
             self._ws = None
             self._connected = False
             self._subscribed.clear()
             self._pending.clear()
+            self._pending_ts.clear()
+            self._last_flushed_ts.clear()
             self._last_prices.clear()
+            self._last_seed_ts.clear()
+            self._outlier_cand.clear()
+            ctl_t = self._ctl_thread
+        if ctl_t is not None and ctl_t.is_alive():
+            self._ctl_queue.put(None)
         self._safe_close_ws(ws_to_close)
         current = threading.current_thread()
-        for t in (self._recv_thread, self._flush_thread):
+        for t in (self._recv_thread, self._flush_thread, ctl_t):
             if t is not None and t is not current and t.is_alive():
                 t.join(timeout=1.5)
 
@@ -331,7 +432,27 @@ class FinnhubWebSocketStream:
             msg = json.loads(raw, parse_float=Decimal)
         except Exception:
             return 0
-        if not isinstance(msg, dict) or msg.get("type") != "trade":
+        if not isinstance(msg, dict):
+            return 0
+        if msg.get("type") == "error":
+            err_msg = str(msg.get("msg") or msg.get("message") or "unknown error")
+            try:
+                for item in self._get_keys() or []:
+                    raw_k = (
+                        str(item[1])
+                        if (isinstance(item, (tuple, list)) and len(item) == 2 and item[1])
+                        else (str(item) if isinstance(item, str) else "")
+                    )
+                    if raw_k and len(raw_k) >= 4 and raw_k in err_msg:
+                        err_msg = err_msg.replace(raw_k, "[REDACTED]")
+            except Exception:
+                pass
+            if "token=" in err_msg.lower():
+                import re as _re
+                err_msg = _re.sub(r"(token=)[^&\s'\"]+", r"\1[REDACTED]", err_msg, flags=_re.IGNORECASE)
+            log.warning("WebSocket server error frame: %s", err_msg[:160])
+            return 0
+        if msg.get("type") != "trade":
             return 0
         data = msg.get("data")
         if not isinstance(data, list) or not data:
@@ -353,19 +474,61 @@ class FinnhubWebSocketStream:
 
             with self._lock:
                 last_px = self._last_prices.get(sym)
-            if last_px is None:
-                try:
-                    seed = self._get_seed(sym)
-                except Exception:
-                    seed = None
-                if seed is not None and getattr(seed, "price", None) and seed.price > 0:
-                    last_px = seed.price
+                last_ft = self._last_flushed_ts.get(sym)
+                prev_pt = self._pending_ts.get(sym)
+                last_seed_dt = self._last_seed_ts.get(sym)
+            try:
+                seed = self._get_seed(sym)
+            except Exception:
+                seed = None
+            seed_px = _to_decimal(getattr(seed, "price", None)) if seed is not None else None
+            if seed_px is not None and seed_px > 0:
+                seed_dt = _seed_ts(seed)
+                ws_ts_candidates = [_normalize_dt_utc(t) for t in (last_ft, prev_pt) if t is not None]
+                ws_ts_candidates = [t for t in ws_ts_candidates if t is not None]
+                latest_ws_ts = max(ws_ts_candidates) if ws_ts_candidates else None
+                is_new_seed = (
+                    seed_dt is not None
+                    and (last_seed_dt is None or seed_dt > last_seed_dt)
+                    and (latest_ws_ts is None or seed_dt > latest_ws_ts)
+                )
+                if last_px is None or is_new_seed:
+                    last_px = seed_px
+                    with self._lock:
+                        self._last_prices[sym] = seed_px
+                        if seed_dt is not None:
+                            self._last_seed_ts[sym] = seed_dt
+                        self._outlier_cand.pop(sym, None)
 
-            if not is_valid_ws_trade(price, item.get("c"), last_px):
-                continue
+            conds = item.get("c")
+            if not is_valid_ws_trade(price, conds, last_px):
+                cond_set = _parse_conditions(conds)
+                d_last = _to_decimal(last_px)
+                is_non_odd_jump = (
+                    not (cond_set & NON_PRICE_SETTING_CONDITIONS)
+                    and ODD_LOT_CONDITION not in cond_set
+                    and d_last is not None
+                    and d_last > 0
+                    and (abs(price - d_last) / d_last) > NON_ODD_LOT_MAX_JUMP
+                )
+                if not is_non_odd_jump:
+                    continue
+                with self._lock:
+                    cand = self._outlier_cand.get(sym)
+                    if cand is not None and cand > 0 and (abs(price - cand) / cand) <= Decimal("0.10"):
+                        self._outlier_cand.pop(sym, None)
+                    else:
+                        self._outlier_cand[sym] = price
+                        continue
+            else:
+                with self._lock:
+                    self._outlier_cand.pop(sym, None)
 
             ptime = _parse_ts_ms(item.get("t")) or now_dt
             with self._lock:
+                last_ft = self._last_flushed_ts.get(sym)
+                if last_ft is not None and ptime < last_ft:
+                    continue
                 rec = self._pending.get(sym)
                 prev_pt = self._pending_ts.get(sym)
                 if rec is None:
@@ -397,6 +560,10 @@ class FinnhubWebSocketStream:
                 return []
             snapshot = self._pending
             self._pending = {}
+            for sym, ptime in self._pending_ts.items():
+                prev_ft = self._last_flushed_ts.get(sym)
+                if prev_ft is None or ptime > prev_ft:
+                    self._last_flushed_ts[sym] = ptime
             self._pending_ts.clear()
 
         now_dt = self._now()
@@ -466,14 +633,19 @@ class FinnhubWebSocketStream:
     def _run_manager(self) -> None:
         while not self._stop_evt.is_set():
             self._wake_evt.clear()
-            raw_keys = self._get_keys() or []
-            key_pairs: list[tuple[int, str]] = []
-            for i, item in enumerate(raw_keys, start=1):
-                if isinstance(item, (tuple, list)) and len(item) == 2 and item[1]:
-                    key_pairs.append((int(item[0]), str(item[1])))
-                elif isinstance(item, str) and item:
-                    key_pairs.append((i, item))
-            desired = self._desired_symbols()
+            try:
+                raw_keys = self._get_keys() or []
+                key_pairs: list[tuple[int, str]] = []
+                for i, item in enumerate(raw_keys, start=1):
+                    if isinstance(item, (tuple, list)) and len(item) == 2 and item[1]:
+                        key_pairs.append((int(item[0]), str(item[1])))
+                    elif isinstance(item, str) and item:
+                        key_pairs.append((i, item))
+                desired = self._desired_symbols()
+            except Exception as exc:
+                log.warning("WebSocket manager setup error (%s)", type(exc).__name__)
+                self._stop_evt.wait(1.0)
+                continue
             try:
                 rh_active = bool(self._is_rh_active())
             except Exception:
@@ -488,13 +660,16 @@ class FinnhubWebSocketStream:
                 idx = self._key_idx % len(key_pairs)
                 key_num, key = key_pairs[idx]
                 self._intentional_close = False
+                gen = self._conn_gen
 
             url = f"{WS_URL}?token={key}"
             conn_box = {"was_connected": False}
 
             def _on_open(_ws):
-                conn_box["was_connected"] = True
                 with self._lock:
+                    if self._ws is not _ws:
+                        return
+                    conn_box["was_connected"] = True
                     self._connected = True
                     self._active_key_num = key_num
                     self._backoff_step = 0
@@ -503,22 +678,44 @@ class FinnhubWebSocketStream:
                 self.sync_symbols()
 
             def _on_message(_ws, raw):
-                if not self._stop_evt.is_set() and self._enabled:
-                    self.ingest_raw_message(raw)
+                with self._lock:
+                    if self._ws is not _ws or self._intentional_close or self._stop_evt.is_set() or not self._enabled:
+                        return
+                self.ingest_raw_message(raw)
 
             def _on_error(_ws, err):
                 code = getattr(err, "status_code", None)
                 if code == 1000:
                     return
                 with self._lock:
-                    intentional = self._intentional_close
-                    if not intentional:
-                        self._key_idx = (idx + 1) % max(1, len(key_pairs))
+                    is_current = (self._ws is _ws and not self._intentional_close)
+                if not is_current:
+                    return
+                rejected_cb_ran = False
                 if code in (401, 403) and callable(self._on_key_rejected):
+                    rejected_cb_ran = True
                     try:
                         self._on_key_rejected(key, int(code))
                     except Exception:
                         pass
+                refreshed_keys: Optional[list[str]] = None
+                if rejected_cb_ran:
+                    try:
+                        raw_after = self._get_keys() or []
+                        refreshed_keys = [
+                            str(item[1]) if (isinstance(item, (tuple, list)) and len(item) == 2) else str(item)
+                            for item in raw_after
+                            if (isinstance(item, (tuple, list)) and len(item) == 2 and item[1])
+                            or (isinstance(item, str) and item)
+                        ]
+                    except Exception:
+                        refreshed_keys = None
+                with self._lock:
+                    if self._ws is _ws and not self._intentional_close:
+                        if refreshed_keys is not None and key not in refreshed_keys:
+                            self._key_idx = idx % max(1, len(refreshed_keys))
+                        else:
+                            self._key_idx = (idx + 1) % max(1, len(key_pairs))
                 if code is not None:
                     log.warning("WebSocket error on key #%d (HTTP %s)", key_num, code)
                 else:
@@ -526,16 +723,20 @@ class FinnhubWebSocketStream:
 
             def _on_close(_ws, *_args):
                 with self._lock:
+                    if self._ws is not _ws:
+                        return
                     was_conn = conn_box["was_connected"] or self._connected
                     conn_box["was_connected"] = False
                     self._connected = False
-                    if self._ws is _ws:
-                        self._ws = None
+                    self._ws = None
                     self._active_key_num = None
                     self._subscribed.clear()
                     self._pending.clear()
                     self._pending_ts.clear()
+                    self._last_flushed_ts.clear()
                     self._last_prices.clear()
+                    self._last_seed_ts.clear()
+                    self._outlier_cand.clear()
                 if was_conn and not self._stop_evt.is_set() and callable(self._on_disconnect):
                     try:
                         self._on_disconnect()
@@ -556,12 +757,16 @@ class FinnhubWebSocketStream:
 
             if ws is not None:
                 run_ws = False
+                gen_changed = False
                 with self._lock:
-                    if not self._stop_evt.is_set() and self._enabled:
+                    gen_changed = (self._conn_gen != gen)
+                    if not gen_changed and not self._stop_evt.is_set() and self._enabled:
                         self._ws = ws
                         run_ws = True
                 if not run_ws:
                     self._safe_close_ws(ws)
+                    if gen_changed:
+                        continue
                 else:
                     try:
                         ws.run_forever(ping_interval=25, ping_timeout=10)
@@ -589,19 +794,28 @@ class FinnhubWebSocketStream:
 
     def _run_flusher(self) -> None:
         while not self._stop_evt.wait(timeout=self._flush_interval_s):
-            ws_to_close = None
             try:
-                rh_active = bool(self._is_rh_active())
-            except Exception:
-                rh_active = False
-            with self._lock:
-                if (self._connected or self._ws is not None) and (not self._enabled or not rh_active):
-                    ws_to_close = self._ws
-                    self._connected = False
-                    self._subscribed.clear()
-                    self._pending.clear()
-                    self._last_prices.clear()
-            if ws_to_close is not None:
-                self._safe_close_ws(ws_to_close)
-                continue
-            self.flush_once()
+                ws_to_close = None
+                try:
+                    rh_active = bool(self._is_rh_active())
+                except Exception:
+                    rh_active = False
+                with self._lock:
+                    if (self._connected or self._ws is not None) and (not self._enabled or not rh_active):
+                        self._intentional_close = True
+                        ws_to_close = self._ws
+                        self._connected = False
+                        self._subscribed.clear()
+                        self._pending.clear()
+                        self._pending_ts.clear()
+                        self._last_flushed_ts.clear()
+                        self._last_prices.clear()
+                        self._last_seed_ts.clear()
+                        self._outlier_cand.clear()
+                if ws_to_close is not None:
+                    self._safe_close_ws(ws_to_close)
+                    continue
+                self.flush_once()
+            except Exception as exc:
+                log.warning("WebSocket flusher error (%s)", type(exc).__name__)
+                self._stop_evt.wait(1.0)

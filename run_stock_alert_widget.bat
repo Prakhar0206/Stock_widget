@@ -122,10 +122,10 @@ rem 6. Verify Finnhub API key (live mode only; env, User Registry, or config.jso
 rem ---------------------------------------------------------------------------
 set "HAS_API_KEY=0"
 for %%K in (FINNHUB_API_KEY FINNHUB_API_KEYS FINNHUB_API_KEY_1 FINNHUB_API_KEY_2 FINNHUB_API_KEY_3 FINNHUB_API_KEY_4 FINNHUB_API_KEY_5 FINNHUB_API_KEY_6 FINNHUB_API_KEY_7 FINNHUB_API_KEY_8 FINNHUB_API_KEY_9 FINNHUB_API_KEY_10) do (
-  if defined %%K set "HAS_API_KEY=1"
+  if defined %%K call :check_env_key %%K
 )
 
-if "%IS_DEMO%"=="0" if "%HAS_API_KEY%"=="0" call :check_reg_keys
+if "%IS_DEMO%"=="0" call :check_reg_keys
 if "%IS_DEMO%"=="0" if "%HAS_API_KEY%"=="0" call :check_config_key
 
 if "%IS_DEMO%"=="0" if "%HAS_API_KEY%"=="0" (
@@ -151,22 +151,14 @@ if errorlevel 1 goto :run_test_pip_err
 :run_test_have_pytest
 if "%~2"=="" goto :run_test_default
 echo Running test suite with custom arguments...
-shift
-set "TAIL_ARGS="
-:test_tail_loop
-if "%~1"=="" goto :test_tail_done
-set TAIL_ARGS=%TAIL_ARGS% %1
-shift
-goto :test_tail_loop
-:test_tail_done
-".venv\Scripts\python.exe" -m pytest %TAIL_ARGS%
+".venv\Scripts\python.exe" -c "import subprocess, sys; args = sys.argv[2:] or ['-q']; sys.exit(subprocess.call([sys.executable, r'tools\run_tests_hidden.py', *args]))" %*
 set "TEST_EXIT=%ERRORLEVEL%"
 pause
 exit /b %TEST_EXIT%
 
 :run_test_default
 echo Running test suite...
-".venv\Scripts\python.exe" -m pytest -q
+".venv\Scripts\python.exe" "tools\run_tests_hidden.py" -q
 set "TEST_EXIT=%ERRORLEVEL%"
 pause
 exit /b %TEST_EXIT%
@@ -178,15 +170,7 @@ exit /b 1
 
 :run_startup
 if "%~2"=="" goto :run_startup_default
-shift
-set "TAIL_ARGS="
-:startup_tail_loop
-if "%~1"=="" goto :startup_tail_done
-set TAIL_ARGS=%TAIL_ARGS% %1
-shift
-goto :startup_tail_loop
-:startup_tail_done
-".venv\Scripts\python.exe" "tools\startup_shortcut.py" %TAIL_ARGS%
+".venv\Scripts\python.exe" -c "import subprocess, sys; args = sys.argv[2:] or ['status']; sys.exit(subprocess.call([sys.executable, r'tools\startup_shortcut.py', *args]))" %*
 set "STARTUP_EXIT=%ERRORLEVEL%"
 pause
 exit /b %STARTUP_EXIT%
@@ -198,45 +182,12 @@ pause
 exit /b %STARTUP_EXIT%
 
 :run_demo
-set "DEMO_ARG2=%~2"
-if "%DEMO_ARG2%"=="" goto :run_demo_all_args
-if "%DEMO_ARG2:~0,1%"=="-" goto :run_demo_all_args
-set "MOCK_SPEED=%DEMO_ARG2%"
-shift
-shift
-set "TAIL_ARGS="
-:demo_tail_loop
-if "%~1"=="" goto :demo_tail_done
-set TAIL_ARGS=%TAIL_ARGS% %1
-shift
-goto :demo_tail_loop
-:demo_tail_done
-start "" ".venv\Scripts\pythonw.exe" "main.py" --mock %TAIL_ARGS%
-exit /b 0
-
-:run_demo_all_args
-shift
-set "TAIL_ARGS="
-:demo_all_tail_loop
-if "%~1"=="" goto :demo_all_tail_done
-set TAIL_ARGS=%TAIL_ARGS% %1
-shift
-goto :demo_all_tail_loop
-:demo_all_tail_done
-start "" ".venv\Scripts\pythonw.exe" "main.py" --mock %TAIL_ARGS%
-exit /b 0
+".venv\Scripts\python.exe" -c "import os, subprocess, sys; rest = sys.argv[2:]; env = dict(os.environ); (env.__setitem__('MOCK_SPEED', rest.pop(0)) if rest and not rest[0].startswith('-') else None); subprocess.Popen([r'.venv\Scripts\pythonw.exe', 'main.py', '--mock', *rest], env=env, close_fds=True)" %*
+exit /b %ERRORLEVEL%
 
 :run_console
-shift
-set "TAIL_ARGS="
-:console_tail_loop
-if "%~1"=="" goto :console_tail_done
-set TAIL_ARGS=%TAIL_ARGS% %1
-shift
-goto :console_tail_loop
-:console_tail_done
 echo Starting Stock Alert Widget in console mode ^(close window or press Ctrl+Alt+Shift+Q to quit^)...
-".venv\Scripts\python.exe" "main.py" %TAIL_ARGS%
+".venv\Scripts\python.exe" -c "import subprocess, sys; sys.exit(subprocess.call([sys.executable, 'main.py', *sys.argv[2:]]))" %*
 set "APP_EXIT=%ERRORLEVEL%"
 if not "%APP_EXIT%"=="0" (
   echo [ERROR] Widget exited with code %APP_EXIT%.
@@ -270,12 +221,24 @@ shift
 shift
 goto :scan_args_loop
 
+:check_env_key
+setlocal EnableDelayedExpansion
+set "_V=!%~1!"
+if not defined _V endlocal & goto :eof
+set "_V=!_V: =!"
+if not defined _V endlocal & set "%~1=" & goto :eof
+set "_V=!_V:	=!"
+if defined _V (endlocal & set "HAS_API_KEY=1") else (endlocal & set "%~1=")
+goto :eof
+
 :check_reg_keys
 for %%K in (FINNHUB_API_KEY FINNHUB_API_KEYS FINNHUB_API_KEY_1 FINNHUB_API_KEY_2 FINNHUB_API_KEY_3 FINNHUB_API_KEY_4 FINNHUB_API_KEY_5 FINNHUB_API_KEY_6 FINNHUB_API_KEY_7 FINNHUB_API_KEY_8 FINNHUB_API_KEY_9 FINNHUB_API_KEY_10) do (
-  for /f "tokens=2,*" %%A in ('reg query "HKCU\Environment" /v %%K 2^>nul ^| findstr /i "%%K"') do (
-    if not "%%~B"=="" (
-      set "%%K=%%B"
-      set "HAS_API_KEY=1"
+  if not defined %%K (
+    for /f "tokens=1,2,*" %%A in ('reg query "HKCU\Environment" /v %%K 2^>nul') do (
+      if /i "%%A"=="%%K" if not "%%C"=="" (
+        set "%%K=%%C"
+        call :check_env_key %%K
+      )
     )
   )
 )
@@ -286,7 +249,7 @@ set "CFG_DIR=%APPDATA%\StockAlertWidget"
 if not "%CLI_DATA_DIR%"=="" set "CFG_DIR=%CLI_DATA_DIR%"
 set "CFG_FILE=%CFG_DIR%\config.json"
 if not exist "%CFG_FILE%" goto :eof
-".venv\Scripts\python.exe" -c "import json, os, sys; d = json.load(open(os.environ['CFG_FILE'], encoding='utf-8')); sys.exit(0 if d.get('api_keys') else 1)" >nul 2>&1
+".venv\Scripts\python.exe" -c "import json, os, sys; d = json.load(open(os.environ['CFG_FILE'], encoding='utf-8-sig')); keys = d.get('api_keys'); sys.exit(0 if isinstance(keys, list) and any(isinstance(k, str) and k.strip() for k in keys) else 1)" >nul 2>&1
 if not errorlevel 1 set "HAS_API_KEY=1"
 goto :eof
 
@@ -298,7 +261,7 @@ echo   %~nx0                         Start the widget in background (live mode)
 echo   %~nx0 demo                    Start in demo mode (--mock, scripted prices, safe demo folder)
 echo   %~nx0 debug [args]            Start in foreground console mode to view errors/tracebacks
 echo   %~nx0 console [args]          Alias for debug
-echo   %~nx0 test [pytest-args]      Run the pytest suite (defaults to -q)
+echo   %~nx0 test [pytest-args]      Run the pytest suite via hidden desktop runner (defaults to -q)
 echo   %~nx0 startup [status^|create^|remove]
 echo                                 Manage the Windows Startup login shortcut
 echo   %~nx0 logs [demo]             Open %%APPDATA%%\StockAlertWidget in File Explorer

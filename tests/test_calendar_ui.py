@@ -321,7 +321,7 @@ def test_day_selection_and_click_to_expand_earnings_and_ipos(tk_root):
     assert "Q4 2026" in nvda_texts
     assert "$38.2B" in nvda_texts
     assert "In Watchlist" in nvda_texts
-    _find_buttons(panel.event_cards[nvda_id], "Open Chart ↗")[0].invoke()
+    _find_buttons(panel.event_cards[nvda_id], "Open Chart")[0].invoke()
     _find_buttons(panel.event_cards[nvda_id], "Edit Stock")[0].invoke()
     assert charts == ["NVDA"]
     assert edits == ["NVDA"]
@@ -339,7 +339,7 @@ def test_day_selection_and_click_to_expand_earnings_and_ipos(tk_root):
     assert "$18–$20" in acme_texts
     assert "$320M" in acme_texts
     assert "16M" in acme_texts
-    _find_buttons(panel.event_cards[acme_id], "Open Chart ↗")[0].invoke()
+    _find_buttons(panel.event_cards[acme_id], "Open Chart")[0].invoke()
     assert charts[-1] == "ACME"
 
     # Expand India IPO (ABC Tech) -> Open IPO Page fires ctrl.open_external_url
@@ -350,7 +350,7 @@ def test_day_selection_and_click_to_expand_earnings_and_ipos(tk_root):
     assert "₹140–₹148" in abc_texts
     assert "₹14,800" in abc_texts
     assert "4.2x" in abc_texts
-    _find_buttons(panel.event_cards[abc_id], "Open IPO Page ↗")[0].invoke()
+    _find_buttons(panel.event_cards[abc_id], "Open IPO Page")[0].invoke()
     assert ctrl.opened_urls == ["https://example.com/abc-tech"]
 
     # Switch to Dec 23 -> ORCL (not in watchlist) shows + Add to Watchlist and Beat
@@ -361,7 +361,7 @@ def test_day_selection_and_click_to_expand_earnings_and_ipos(tk_root):
     tk_root.update_idletasks()
     orcl_texts = " ".join(_all_texts(panel.event_cards[orcl_id]))
     assert "Beat" in orcl_texts
-    _find_buttons(panel.event_cards[orcl_id], "+ Add to Watchlist")[0].invoke()
+    _find_buttons(panel.event_cards[orcl_id], "Add to Watchlist")[0].invoke()
     assert adds == ["ORCL"]
 
     panel.cleanup()
@@ -383,7 +383,7 @@ def test_filters_persist_prefs_and_all_2w_list_toggle(tk_root):
     assert len(panel.event_cards) == 4
 
     # Switch Earnings scope to Watchlist -> drops ORCL & SMLL on Dec 23
-    _find_buttons(panel, "★ Watchlist")[0].invoke()
+    _find_buttons(panel, "Watchlist")[0].invoke()
     tk_root.update_idletasks()
     assert ctrl.prefs["earnings_scope"] == "watchlist"
     assert len(panel.event_cards) == 2  # only India IPOs on Dec 23

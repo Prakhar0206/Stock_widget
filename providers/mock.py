@@ -43,7 +43,7 @@ class MockProvider(QuoteProvider):
             return ZERO
         return p[min(self.i, len(p) - 1)]
 
-    def fetch_quotes(self, symbols):
+    def fetch_quotes(self, symbols, session: Optional[str] = None):
         now = self.now_fn()
         ticks = []
         for sym in symbols:
@@ -237,7 +237,7 @@ class DemoProvider(QuoteProvider):
         h = zlib.crc32(sym.encode())
         return (40.0 + h % 360, 3.0 + (h >> 8) % 4, 120 + (h >> 12) % 120, (h % 628) / 100)
 
-    def fetch_quotes(self, symbols):
+    def fetch_quotes(self, symbols, session: Optional[str] = None):
         now = self.now_fn()
         t = now.timestamp()
         ticks = []

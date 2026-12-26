@@ -160,8 +160,7 @@ def test_main_filter_hud_header_button_filtering_and_zero_leak(tmp_path):
     root, st, _backends, _notifier, ctrl, _layer, view = _setup_app(tmp_path)
     try:
         c = view.canvas
-        assert [sym for _y1, _y2, sym in view._row_hitboxes] == ["AAPL", "TTWO", "NVDA"]
-        assert len([i for i in c.find_all() if c.type(i) == "rectangle"]) == 0
+        assert [hb[-1] for hb in view._row_hitboxes] == ["AAPL", "TTWO", "NVDA"]
 
         # Header button sits to the left of inbox badge and shows unfiltered tooltip
         f_bbox = c.bbox("status_main_filter")
@@ -175,20 +174,19 @@ def test_main_filter_hud_header_button_filtering_and_zero_leak(tmp_path):
         # Apply ticker filter via controller + refresh
         ctrl.set_main_filter_state({"selected_symbols": ["NVDA", "AAPL"]})
         view.refresh()
-        assert [sym for _y1, _y2, sym in view._row_hitboxes] == ["AAPL", "NVDA"]
+        assert [hb[-1] for hb in view._row_hitboxes] == ["AAPL", "NVDA"]
         assert view.tooltips["status_main_filter"] == "Filtered: 2 of 3 stocks shown (click to edit)"
         assert any("2/3" in c.itemcget(i, "text") for i in c.find_withtag("main_filter_label"))
-        assert len([i for i in c.find_all() if c.type(i) == "rectangle"]) == 0
 
         # Respects Edit Mode reorder order
         ctrl.reorder_symbols(["NVDA", "TTWO", "AAPL"])
         view.refresh()
-        assert [sym for _y1, _y2, sym in view._row_hitboxes] == ["NVDA", "AAPL"]
+        assert [hb[-1] for hb in view._row_hitboxes] == ["NVDA", "AAPL"]
 
         # Category filter alone narrows without needing selected_symbols
         ctrl.set_main_filter_state({"category_filter": "BUY", "selected_symbols": []})
         view.refresh()
-        assert [sym for _y1, _y2, sym in view._row_hitboxes] == ["TTWO"]
+        assert [hb[-1] for hb in view._row_hitboxes] == ["TTWO"]
         assert view.tooltips["status_main_filter"] == "Filtered: 1 of 3 stocks shown (click to edit)"
 
         # Zero Tcl command leaks on repeated renders
@@ -224,9 +222,9 @@ def test_main_filter_dialog_popover_and_lifecycle_cleanup(tmp_path):
         assert view._filter_dlg is None
 
         # Open via row right-click popover -> Filter...
-        ry1, ry2, sym = view._row_hitboxes[0]
+        rx1, ry1, rx2, ry2, sym = view._row_hitboxes[0]
         assert sym == "AAPL"
-        ev_hud = type("E", (), {"y": (ry1 + ry2) / 2, "x_root": 140, "y_root": 180})()
+        ev_hud = type("E", (), {"x": (rx1 + rx2) / 2, "y": (ry1 + ry2) / 2, "x_root": 140, "y_root": 180})()
         assert view._on_canvas_right_click(ev_hud) == "break"
         assert view._row_popover.action_labels()[-1] == "Filter..."
         view._row_popover.invoke(3)
@@ -237,7 +235,7 @@ def test_main_filter_dialog_popover_and_lifecycle_cleanup(tmp_path):
         view._filter_dlg.vars["NVDA"].set(True)
         view._filter_dlg._toggle()
         root.update()
-        assert [s for _y1, _y2, s in view._row_hitboxes] == ["NVDA"]
+        assert [hb[-1] for hb in view._row_hitboxes] == ["NVDA"]
         assert ctrl.get_main_filter_state()["selected_symbols"] == ["NVDA"]
 
         # Adding a stock live updates dialog checkboxes while keeping HUD filter active
@@ -245,7 +243,7 @@ def test_main_filter_dialog_popover_and_lifecycle_cleanup(tmp_path):
         view._sync_filter_dialog()
         root.update()
         assert "MSFT" in view._filter_dlg.vars
-        assert [s for _y1, _y2, s in view._row_hitboxes] == ["NVDA"]
+        assert [hb[-1] for hb in view._row_hitboxes] == ["NVDA"]
 
         # Category change refreshes label in open filter dialog and category filter match
         ctrl.update_stock(StockConfig("MSFT", "BUY", "Microsoft"))
@@ -298,13 +296,13 @@ def test_main_filter_deletion_empty_state_hidden_alerts_and_rh_tick_flash(tmp_pa
         # Select only TTWO on Main HUD
         ctrl.set_main_filter_state({"selected_symbols": ["TTWO"]})
         view.refresh()
-        assert [sym for _y1, _y2, sym in view._row_hitboxes] == ["TTWO"]
+        assert [hb[-1] for hb in view._row_hitboxes] == ["TTWO"]
 
         # Deleting a non-selected stock keeps selection untouched; deleting LAST selected shows empty-filter message
         ctrl.remove_stock("NVDA")
         view.refresh()
         assert ctrl.get_main_filter_state()["selected_symbols"] == ["TTWO"]
-        assert [sym for _y1, _y2, sym in view._row_hitboxes] == ["TTWO"]
+        assert [hb[-1] for hb in view._row_hitboxes] == ["TTWO"]
 
         ctrl.remove_stock("TTWO")
         view.refresh()
@@ -322,7 +320,7 @@ def test_main_filter_deletion_empty_state_hidden_alerts_and_rh_tick_flash(tmp_pa
         view.open_main_filter()
         view._filter_dlg._clear()
         view._filter_dlg.destroy()
-        assert [sym for _y1, _y2, sym in view._row_hitboxes] == ["AAPL"]
+        assert [hb[-1] for hb in view._row_hitboxes] == ["AAPL"]
 
         # Zero-match category filter still keeps hidden stock alerts firing normally
         pop_before = len(backends.popups)
@@ -346,7 +344,7 @@ def test_main_filter_deletion_empty_state_hidden_alerts_and_rh_tick_flash(tmp_pa
         view.render()
         assert view._active_tick_flashes().get("AAPL") == "up"
         assert any(
-            view.canvas.itemcget(i, "text") == "226.00" and view.canvas.itemcget(i, "fill") == TICK_FLASH_UP
+            view.canvas.itemcget(i, "text").lstrip("$") == "226.00" and view.canvas.itemcget(i, "fill") == TICK_FLASH_UP
             for i in view.canvas.find_all()
             if view.canvas.type(i) == "text"
         )
@@ -376,7 +374,7 @@ def test_empty_by_deletion_persists_across_restart_and_resets_on_clear(tmp_path)
             on_closed=lambda: None,
         )
         root.update()
-        assert [sym for _y1, _y2, sym in view._row_hitboxes] == ["TTWO"]
+        assert [hb[-1] for hb in view._row_hitboxes] == ["TTWO"]
         assert [r["symbol"] for r in mini1._visible] == ["TTWO"]
 
         # Delete the sole selected symbol -> both HUD and Mini Tracker go blank and persist flag
@@ -428,7 +426,7 @@ def test_empty_by_deletion_persists_across_restart_and_resets_on_clear(tmp_path)
         root.update()
         assert ctrl2.get_main_filter_state()["empty_by_deletion"] is False
         assert ctrl2.get_mini_tracker_state()["empty_by_deletion"] is False
-        assert [sym for _y1, _y2, sym in view2._row_hitboxes] == ["AAPL", "NVDA"]
+        assert [hb[-1] for hb in view2._row_hitboxes] == ["AAPL", "NVDA"]
         assert [r["symbol"] for r in mini2._visible] == ["AAPL", "NVDA"]
     finally:
         if mini2 is not None:

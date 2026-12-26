@@ -43,23 +43,48 @@ from positions import manual_trade_summary, pct_from_price, price_from_pct, q2, 
 from symbol_search import SymbolSuggestion, normalize_us_symbol, resolve_company_name_local, search_local
 from ui.common import (
     ACCENT,
+    ACCENT_ACTIVE_BG,
+    ACCENT_FG,
+    ACCENT_PILL_BG,
+    ACCENT_PILL_BORDER,
     AMBER,
-    BG,
-    BG2,
-    BTN,
+    AMBER_SOLID,
+    BORDER,
+    BORDER_CTRL,
+    BORDER_INSET,
     FG,
+    FG_SECONDARY,
+    FG_SUBTLE,
+    FG_WHITE,
     GREEN,
+    GREEN_PILL_BG,
+    GREEN_SOLID,
     MUTED,
     RED,
+    RED_PILL_BG,
+    RED_SOLID,
+    SURFACE_CARD,
+    SURFACE_CTRL,
+    SURFACE_DOCK,
+    SURFACE_HOVER,
+    SURFACE_INSET,
+    SURFACE_SHELL,
+    badge_label,
     button,
+    card_frame,
     check,
-    entry,
+    divider,
     fmt_pct,
     label,
     menu,
+    mono_font,
     parse_dec,
+    pill_button,
     set_transient_if_mapped,
+    styled_entry,
+    ui_font,
 )
+from ui.icons import get_icon
 from watchlist import parse_alert
 
 try:
@@ -213,21 +238,202 @@ def place_near_widget(win: tk.Toplevel, anchor: tk.Misc) -> None:
     win.geometry(f"+{x}+{y}")
 
 
+_CAT_PILL_STYLES: dict[str, tuple[str, str, str]] = {
+    "HOLD": (ACCENT_PILL_BG, ACCENT_FG, ACCENT),
+    "WATCH": (ACCENT_ACTIVE_BG, FG_WHITE, ACCENT_PILL_BORDER),
+    "BUY": (GREEN_PILL_BG, GREEN, GREEN_SOLID),
+    "SELL": (RED_PILL_BG, RED, RED_SOLID),
+}
+
+
+def _strip_back_arrow(text: str) -> str:
+    s = str(text or "").strip()
+    if s.startswith("←"):
+        return s[1:].strip()
+    return s
+
+
+def _make_cat_selector(
+    parent: tk.Misc,
+    var: tk.StringVar,
+    on_change: Optional[Callable[[], None]] = None,
+    *,
+    bg: str = SURFACE_INSET,
+) -> tk.Frame:
+    """Segmented HOLD / WATCH / BUY / SELL pill bar synced bidirectionally with `var`."""
+    wrap = tk.Frame(parent, bg=bg, bd=0, highlightthickness=0)
+    btns: dict[str, tk.Button] = {}
+
+    def _sync(*_a) -> None:
+        if not wrap.winfo_exists():
+            return
+        cur = var.get().strip().upper()
+        for cat, btn in btns.items():
+            try:
+                if not btn.winfo_exists():
+                    continue
+                if cat == cur:
+                    abg, afg, abrd = _CAT_PILL_STYLES.get(cat, (ACCENT_ACTIVE_BG, ACCENT_FG, ACCENT))
+                    btn.config(bg=abg, fg=afg, highlightbackground=abrd, highlightcolor=abrd)
+                else:
+                    btn.config(
+                        bg=SURFACE_CTRL,
+                        fg=MUTED,
+                        highlightbackground=BORDER_CTRL,
+                        highlightcolor=BORDER_CTRL,
+                    )
+            except tk.TclError:
+                pass
+
+    def _select(cat: str) -> None:
+        if var.get() != cat:
+            var.set(cat)
+        if callable(on_change):
+            on_change()
+
+    for idx, cat in enumerate(CATEGORIES):
+        btn = tk.Button(
+            wrap,
+            text=cat,
+            command=lambda c=cat: _select(c),
+            bg=SURFACE_CTRL,
+            fg=MUTED,
+            activebackground=SURFACE_HOVER,
+            activeforeground=FG_WHITE,
+            relief="flat",
+            bd=0,
+            highlightthickness=1,
+            highlightbackground=BORDER_CTRL,
+            highlightcolor=BORDER_CTRL,
+            padx=9,
+            pady=2,
+            font=ui_font(8, bold=True),
+            cursor="hand2",
+        )
+        btn.pack(side="left", padx=(0 if idx == 0 else 3, 0))
+        btns[cat] = btn
+
+    trace_id = var.trace_add("write", _sync)
+
+    def _on_destroy(ev) -> None:
+        if ev.widget is wrap:
+            try:
+                var.trace_remove("write", trace_id)
+            except Exception:
+                pass
+
+    wrap.bind("<Destroy>", _on_destroy)
+    _sync()
+    return wrap
+
+
+def _status_badge_tone(status: str) -> str:
+    return {
+        "Active": "green",
+        "Waiting": "amber",
+        "Re-arming": "accent",
+        "Cooldown": "amber",
+        "Triggered": "red",
+        "Expired": "neutral",
+        "Paused": "watch",
+    }.get(status, "neutral")
+
+
+def _prio_badge_tone(prio: str) -> str:
+    return {
+        "HIGH": "high",
+        "MEDIUM": "medium",
+        "LOW": "low",
+        "CUSTOM": "accent",
+    }.get(str(prio or "").upper(), "neutral")
+
+
+def _prio_rail_color(prio: str) -> str:
+    return {
+        "HIGH": RED_SOLID,
+        "MEDIUM": AMBER_SOLID,
+        "CUSTOM": ACCENT,
+    }.get(str(prio or "").upper(), BORDER_CTRL)
+
+
+def _style_menu(m: tk.OptionMenu, width: int = 14) -> tk.OptionMenu:
+    m.config(
+        bg=SURFACE_CTRL,
+        fg=FG,
+        activebackground=SURFACE_HOVER,
+        activeforeground=FG_WHITE,
+        relief="flat",
+        bd=0,
+        highlightthickness=1,
+        highlightbackground=BORDER_CTRL,
+        highlightcolor=ACCENT,
+        font=ui_font(9),
+        width=width,
+    )
+    m["menu"].config(
+        bg=SURFACE_CARD,
+        fg=FG,
+        activebackground=ACCENT_ACTIVE_BG,
+        activeforeground=FG_WHITE,
+        font=ui_font(9),
+    )
+    return m
+
+
 class ChoiceDialog(tk.Toplevel):
     """Prompt when a state condition is already satisfied: Fire now / Wait for next cross."""
 
     def __init__(self, master, text: str, on_choice: Callable[[Optional[str]], None]):
-        super().__init__(master, bg=BG)
+        super().__init__(master, bg=SURFACE_SHELL)
         self.title("Alert condition already met")
         set_transient_if_mapped(self, master)
         self.attributes("-topmost", True)
+        self.configure(highlightthickness=1, highlightbackground=BORDER, highlightcolor=BORDER)
         self._cb, self._done = on_choice, False
-        label(self, text, wraplength=360, justify="left").pack(padx=16, pady=(14, 8))
-        row = tk.Frame(self, bg=BG)
-        row.pack(pady=(0, 12))
-        button(row, "Fire now", lambda: self._finish("fire_now")).pack(side="left", padx=4)
-        button(row, "Wait for next cross", lambda: self._finish("wait_cross"), bg=ACCENT).pack(side="left", padx=4)
-        button(row, "Cancel", lambda: self._finish(None)).pack(side="left", padx=4)
+
+        body = card_frame(self, bg=SURFACE_CARD, border=BORDER, padx=16, pady=14)
+        body.pack(fill="both", expand=True, padx=12, pady=(12, 10))
+
+        hdr = tk.Frame(body, bg=SURFACE_CARD)
+        hdr.pack(fill="x", pady=(0, 8))
+        ico_warn = get_icon("alert_triangle", tone="amber", size=16, master=self)
+        lbl_ico = tk.Label(hdr, image=ico_warn, bg=SURFACE_CARD, bd=0)
+        lbl_ico._icon_ref = ico_warn
+        lbl_ico.pack(side="left", padx=(0, 8))
+        label(
+            hdr,
+            "Condition already met",
+            bg=SURFACE_CARD,
+            fg=FG,
+            font=ui_font(10, bold=True),
+        ).pack(side="left")
+
+        label(
+            body,
+            text,
+            bg=SURFACE_CARD,
+            fg=FG_SECONDARY,
+            font=ui_font(9),
+            wraplength=360,
+            justify="left",
+        ).pack(fill="x")
+
+        divider(self, color=BORDER).pack(fill="x")
+        dock = tk.Frame(self, bg=SURFACE_DOCK, padx=12, pady=10)
+        dock.pack(fill="x")
+        row = tk.Frame(dock, bg=SURFACE_DOCK)
+        row.pack(anchor="e")
+        pill_button(row, "Cancel", lambda: self._finish(None), padx=10, pady=4).pack(side="left", padx=(0, 6))
+        pill_button(row, "Fire now", lambda: self._finish("fire_now"), padx=10, pady=4).pack(side="left", padx=(0, 6))
+        pill_button(
+            row,
+            "Wait for next cross",
+            lambda: self._finish("wait_cross"),
+            primary=True,
+            padx=12,
+            pady=4,
+        ).pack(side="left")
+
         self.protocol("WM_DELETE_WINDOW", lambda: self._finish(None))
         self.bind("<Escape>", lambda e: self._finish(None))
         place_near_widget(self, master)
@@ -265,7 +471,7 @@ class AlertEditorPanel(tk.Frame):
         show_header_back: bool = True,
         on_size_change: Optional[Callable[[], None]] = None,
     ):
-        super().__init__(parent, bg=BG)
+        super().__init__(parent, bg=SURFACE_SHELL)
         self.ctrl = ctrl
         self.existing = alert
         self.on_done = on_done
@@ -361,44 +567,102 @@ class AlertEditorPanel(tk.Frame):
         self._lbl_header_title: Optional[tk.Label] = None
         self.lbl_stock_context: Optional[tk.Label] = None
         if self._show_header_back:
-            hdr = tk.Frame(self, bg=BG)
-            hdr.pack(fill="x", padx=12, pady=(10, 6))
-            self.btn_back = button(hdr, back_label, self._close, bg=BTN)
+            hdr = tk.Frame(self, bg=SURFACE_DOCK, padx=12, pady=8)
+            hdr.pack(fill="x")
+            ico_back = get_icon("arrow_left", tone="secondary", size=12, master=self)
+            self.btn_back = pill_button(
+                hdr,
+                _strip_back_arrow(back_label),
+                self._close,
+                image=ico_back,
+                padx=9,
+                pady=3,
+                font=ui_font(9, bold=True),
+            )
             self.btn_back.pack(side="left")
-            self._lbl_header_title = label(hdr, "", bold=True)
-            self._lbl_header_title.pack(side="left", padx=(10, 0))
+            ico_bell = get_icon("bell", tone="accent_fg", size=14, master=self)
+            lbl_bell = tk.Label(hdr, image=ico_bell, bg=SURFACE_DOCK, bd=0)
+            lbl_bell._icon_ref = ico_bell
+            lbl_bell.pack(side="left", padx=(10, 5))
+            self._lbl_header_title = label(
+                hdr,
+                "",
+                bg=SURFACE_DOCK,
+                fg=FG,
+                font=ui_font(10, bold=True),
+            )
+            self._lbl_header_title.pack(side="left")
+            divider(self, color=BORDER).pack(fill="x")
 
-            ctx_wrap = tk.Frame(self, bg=BG2, highlightthickness=1, highlightbackground="#3F3F46")
-            ctx_wrap.pack(fill="x", padx=12, pady=(0, 6))
-            self.lbl_stock_context = label(ctx_wrap, "", bg=BG2, fg=MUTED)
-            self.lbl_stock_context.config(font=("Segoe UI", 9))
-            self.lbl_stock_context.pack(fill="x", padx=8, pady=4)
+        ctx_wrap = card_frame(self, inset=True, padx=10, pady=5)
+        ctx_wrap.pack(fill="x", padx=12, pady=(8, 4))
+        self.lbl_stock_context = label(
+            ctx_wrap,
+            "",
+            bg=SURFACE_INSET,
+            fg=FG_SUBTLE,
+            font=mono_font(8, master=self),
+        )
+        self.lbl_stock_context.pack(fill="x")
 
-        self._body_wrap = tk.Frame(self, bg=BG)
+        self._body_wrap = tk.Frame(self, bg=SURFACE_SHELL)
         self._body_wrap.pack(fill="both", expand=True)
-        self._canvas = tk.Canvas(self._body_wrap, bg=BG, highlightthickness=0, bd=0)
+        self._canvas = tk.Canvas(self._body_wrap, bg=SURFACE_SHELL, highlightthickness=0, bd=0)
         self._scrollbar = tk.Scrollbar(
             self._body_wrap,
             orient="vertical",
             command=self._canvas.yview,
-            bg=BG2,
-            troughcolor=BG,
-            activebackground="#555555",
-            width=10,
+            bg=SURFACE_CTRL,
+            troughcolor=SURFACE_SHELL,
+            activebackground=BORDER_CTRL,
+            width=8,
             relief="flat",
             bd=0,
         )
         self._canvas.configure(yscrollcommand=self._scrollbar.set)
         self._canvas.pack(side="left", fill="both", expand=True)
-        self._container = tk.Frame(self._canvas, bg=BG)
+        self._container = tk.Frame(self._canvas, bg=SURFACE_SHELL)
         self._container_win = self._canvas.create_window((0, 0), window=self._container, anchor="nw")
         self._container.bind("<Configure>", self._on_container_configure)
         self._canvas.bind("<Configure>", self._on_canvas_configure)
         self._canvas.bind("<MouseWheel>", self.on_mousewheel)
 
-        self.f_main = tk.Frame(self._container, bg=BG)
-        self.f_msg = tk.Frame(self._container, bg=BG)
-        self.f_notif = tk.Frame(self._container, bg=BG)
+        self.f_main = tk.Frame(self._container, bg=SURFACE_SHELL)
+        self.f_msg = tk.Frame(self._container, bg=SURFACE_SHELL)
+        self.f_notif = tk.Frame(self._container, bg=SURFACE_SHELL)
+
+        self._footer_sep = divider(self, color=BORDER)
+        self._footer_bar = tk.Frame(self, bg=SURFACE_DOCK, padx=12, pady=8)
+        ico_save = get_icon("check", tone="white", size=12, master=self)
+        self.btn_save = pill_button(
+            self._footer_bar,
+            "Save Alert" if alert is not None else "Create Alert",
+            self._save,
+            primary=True,
+            image=ico_save,
+            padx=12,
+            pady=4,
+            font=ui_font(9, bold=True),
+        )
+        self.btn_save.pack(side="right", padx=(6, 0))
+        pill_button(
+            self._footer_bar,
+            "Cancel",
+            self._close,
+            padx=10,
+            pady=4,
+            font=ui_font(9, bold=True),
+        ).pack(side="right")
+        self.err = label(
+            self._footer_bar,
+            "",
+            bg=SURFACE_DOCK,
+            fg=RED,
+            font=ui_font(8),
+            wraplength=420,
+            justify="left",
+        )
+        self.err.pack(side="left", fill="x", expand=True, padx=(0, 8))
 
         self._build_main(symbols, is_edit=(alert is not None))
         self._build_msg_subview()
@@ -492,9 +756,29 @@ class AlertEditorPanel(tk.Frame):
 
     def _on_canvas_configure(self, ev) -> None:
         try:
+            cw = max(1, int(ev.width))
             if self._container.winfo_exists():
-                req_w = int(self._container.winfo_reqwidth())
-                self._canvas.itemconfigure(self._container_win, width=max(int(ev.width), req_w))
+                self._canvas.itemconfigure(self._container_win, width=cw)
+            self._update_wraplengths(cw)
+        except tk.TclError:
+            pass
+
+    def _update_wraplengths(self, cw: int) -> None:
+        if cw < 240:
+            return
+        try:
+            col_wrap = max(150, int((cw - 56) / 2) - 24)
+            msg_wrap = max(200, int(cw) - 170)
+            err_wrap = max(200, int(cw) - 200)
+            for lbl, target in (
+                (getattr(self, "lbl_preview", None), col_wrap),
+                (getattr(self, "lbl_notif_sum", None), col_wrap),
+                (getattr(self, "lbl_msg_sum", None), msg_wrap),
+                (getattr(self, "err", None), err_wrap),
+            ):
+                if lbl is not None and lbl.winfo_exists():
+                    if int(float(lbl.cget("wraplength"))) != target:
+                        lbl.config(wraplength=target)
         except tk.TclError:
             pass
 
@@ -539,8 +823,26 @@ class AlertEditorPanel(tk.Frame):
         finally:
             self._syncing_scroll = False
 
+    def _on_txt_msg_wheel(self, e) -> str:
+        delta = getattr(e, "delta", 0)
+        if delta:
+            step = -1 if delta > 0 else 1
+        else:
+            num = getattr(e, "num", 0)
+            step = -1 if num == 4 else (1 if num == 5 else 0)
+        if step:
+            try:
+                self.txt_msg.yview_scroll(step * 2, "units")
+            except tk.TclError:
+                pass
+        return "break"
+
     def on_mousewheel(self, e) -> str:
-        if self._closed or not self.winfo_exists() or not self._scroll_needed:
+        if self._closed or not self.winfo_exists():
+            return "break"
+        if getattr(e, "widget", None) is getattr(self, "txt_msg", None):
+            return self._on_txt_msg_wheel(e)
+        if not self._scroll_needed:
             return "break"
         delta = getattr(e, "delta", 0)
         if delta:
@@ -628,8 +930,13 @@ class AlertEditorPanel(tk.Frame):
     def _show_view(self, target: tk.Frame) -> None:
         for fr in (self.f_main, self.f_msg, self.f_notif):
             fr.pack_forget()
-        top_pad = 6 if self._show_header_back else 12
-        target.pack(fill="both", expand=True, padx=16, pady=(top_pad, 12))
+        target.pack(fill="both", expand=True, padx=12, pady=(4, 8))
+        if target is self.f_main:
+            self._footer_sep.pack(fill="x")
+            self._footer_bar.pack(fill="x")
+        else:
+            self._footer_sep.pack_forget()
+            self._footer_bar.pack_forget()
         try:
             self._canvas.yview_moveto(0.0)
         except tk.TclError:
@@ -640,219 +947,340 @@ class AlertEditorPanel(tk.Frame):
     # ---- main view -------------------------------------------------------------------------
     def _build_main(self, symbols: list[str], is_edit: bool) -> None:
         f = self.f_main
-        hdr = tk.Frame(f, bg=BG)
-        hdr.pack(fill="x", pady=(0, 8))
-        label(hdr, "Edit alert on" if is_edit else "Create alert on", bold=True).pack(side="left")
-        m_sym = menu(hdr, self.v_symbol, symbols, self._on_symbol_changed, width=8)
+        hdr = tk.Frame(f, bg=SURFACE_SHELL)
+        hdr.pack(fill="x", pady=(2, 8))
+        label(
+            hdr,
+            "Edit alert on" if is_edit else "Create alert on",
+            bg=SURFACE_SHELL,
+            fg=FG,
+            font=ui_font(9, bold=True),
+        ).pack(side="left")
+        m_sym = _style_menu(menu(hdr, self.v_symbol, symbols, self._on_symbol_changed, width=8), width=8)
         if is_edit:
             m_sym.config(state="disabled")
         m_sym.pack(side="left", padx=(6, 0))
-        check(hdr, "Enabled", self.v_on).pack(side="right")
+        check(
+            hdr,
+            "Enabled",
+            self.v_on,
+            bg=SURFACE_SHELL,
+            fg=FG_SECONDARY,
+            selectcolor=SURFACE_INSET,
+            font=ui_font(9),
+        ).pack(side="right")
 
-        grid = tk.Frame(f, bg=BG)
-        grid.pack(fill="x")
+        cols = tk.Frame(f, bg=SURFACE_SHELL)
+        cols.pack(fill="x")
+        cols.grid_columnconfigure(0, weight=1, uniform="alert_col")
+        cols.grid_columnconfigure(1, weight=1, uniform="alert_col")
 
-        r = 0
-        # Row 0: Condition mode (Price / %) + % base ref
-        label(grid, "Condition", fg=MUTED).grid(row=r, column=0, sticky="nw", pady=4, padx=(0, 10))
-        cond_box = tk.Frame(grid, bg=BG)
-        cond_box.grid(row=r, column=1, columnspan=3, sticky="w", pady=2)
+        # Left card: Condition & Target
+        left_card = card_frame(cols, bg=SURFACE_CARD, border=BORDER, padx=10, pady=9)
+        left_card.grid(row=0, column=0, sticky="nsew", padx=(0, 5))
+        label(
+            left_card,
+            "CONDITION & TARGET",
+            bg=SURFACE_CARD,
+            fg=ACCENT_FG,
+            font=ui_font(8, bold=True),
+        ).pack(anchor="w", pady=(0, 6))
 
-        mode_row = tk.Frame(cond_box, bg=BG)
-        mode_row.pack(fill="x", pady=(0, 4))
-        self.m_cmode = menu(mode_row, self.v_cmode, list(_MODE_CHOICES.values()), self._on_cmode_changed, width=11)
+        label(left_card, "Mode", bg=SURFACE_CARD, fg=MUTED, font=ui_font(8)).pack(anchor="w", pady=(0, 2))
+        mode_row = tk.Frame(left_card, bg=SURFACE_CARD)
+        mode_row.pack(fill="x", pady=(0, 5))
+        self.m_cmode = _style_menu(
+            menu(mode_row, self.v_cmode, list(_MODE_CHOICES.values()), self._on_cmode_changed, width=10),
+            width=10,
+        )
         self.m_cmode.pack(side="left")
-        self.f_pct_ref = tk.Frame(mode_row, bg=BG)
-        label(self.f_pct_ref, "vs", fg=MUTED).pack(side="left", padx=(6, 4))
-        self.m_pct_base = menu(self.f_pct_ref, self.v_pct_base, list(PCT_BASE_LABELS.values()), self._refresh_layout, width=23)
+
+        self.f_pct_ref = tk.Frame(left_card, bg=SURFACE_CARD)
+        label(self.f_pct_ref, "Base reference", bg=SURFACE_CARD, fg=MUTED, font=ui_font(8)).pack(anchor="w", pady=(0, 2))
+        pct_row = tk.Frame(self.f_pct_ref, bg=SURFACE_CARD)
+        pct_row.pack(fill="x", pady=(0, 5))
+        self.m_pct_base = _style_menu(
+            menu(pct_row, self.v_pct_base, list(PCT_BASE_LABELS.values()), self._refresh_layout, width=19),
+            width=19,
+        )
         self.m_pct_base.pack(side="left")
-        self.e_ref = entry(self.f_pct_ref, self.v_ref_price, 8)
+        self.e_ref = styled_entry(pct_row, self.v_ref_price, 7, mono=True, font=mono_font(9, master=self))
         self.e_ref.bind("<KeyRelease>", lambda _e: self._update_preview())
 
-        # Operator selector + Show more/less button
-        op_row = tk.Frame(cond_box, bg=BG)
-        op_row.pack(fill="x", pady=(0, 4))
-        self.m_op = menu(op_row, self.v_op, [OPERATOR_LABELS[k] for k in PRIMARY_OPERATORS], self._on_op_changed, width=19)
+        self._lbl_op_hdr = label(left_card, "Condition", bg=SURFACE_CARD, fg=MUTED, font=ui_font(8))
+        self._lbl_op_hdr.pack(anchor="w", pady=(0, 2))
+        self._op_row = tk.Frame(left_card, bg=SURFACE_CARD)
+        self._op_row.pack(fill="x", pady=(0, 6))
+        self.m_op = _style_menu(
+            menu(self._op_row, self.v_op, [OPERATOR_LABELS[k] for k in PRIMARY_OPERATORS], self._on_op_changed, width=17),
+            width=17,
+        )
         self.m_op.pack(side="left")
-        self.btn_more = button(op_row, "Show more ▾", self._toggle_more_ops, bg=BTN)
-        self.btn_more.config(padx=8, pady=2)
+        self.btn_more = pill_button(
+            self._op_row,
+            "Show more ▼",
+            self._toggle_more_ops,
+            padx=7,
+            pady=2,
+            font=ui_font(8, bold=True),
+        )
         self.btn_more.pack(side="left", padx=(6, 0))
         self._rebuild_op_menu()
 
-        # Value / Channel / Moving input row
-        val_row = tk.Frame(cond_box, bg=BG)
-        val_row.pack(fill="x", pady=(0, 2))
+        label(left_card, "Target value", bg=SURFACE_CARD, fg=MUTED, font=ui_font(8)).pack(anchor="w", pady=(0, 2))
+        val_row = tk.Frame(left_card, bg=SURFACE_CARD)
+        val_row.pack(fill="x", pady=(0, 6))
 
-        self.f_single = tk.Frame(val_row, bg=BG)
-        self.e_val = entry(self.f_single, self.v_val, 11)
+        self.f_single = tk.Frame(val_row, bg=SURFACE_CARD)
+        self.e_val = styled_entry(self.f_single, self.v_val, 12, mono=True, font=mono_font(10, bold=True, master=self))
         self.e_val.pack(side="left")
         self.e_val.bind("<KeyRelease>", lambda _e: self._on_value_edited())
-        b_up = button(self.f_single, "▲", lambda: self._nudge(1), bg=BTN)
-        b_up.config(padx=5, pady=1)
-        b_up.pack(side="left", padx=(4, 2))
-        b_dn = button(self.f_single, "▼", lambda: self._nudge(-1), bg=BTN)
-        b_dn.config(padx=5, pady=1)
+        b_up = pill_button(self.f_single, "▲", lambda: self._nudge(1), padx=6, pady=2, font=ui_font(8, bold=True))
+        b_up.pack(side="left", padx=(5, 2))
+        b_dn = pill_button(self.f_single, "▼", lambda: self._nudge(-1), padx=6, pady=2, font=ui_font(8, bold=True))
         b_dn.pack(side="left")
 
-        self.f_channel = tk.Frame(val_row, bg=BG)
-        label(self.f_channel, "Lower", fg=MUTED).pack(side="left", padx=(0, 4))
-        self.e_lo = entry(self.f_channel, self.v_lower, 9)
-        self.e_lo.pack(side="left", padx=(0, 10))
+        self.f_channel = tk.Frame(val_row, bg=SURFACE_CARD)
+        label(self.f_channel, "Low", bg=SURFACE_CARD, fg=MUTED, font=ui_font(8)).pack(side="left", padx=(0, 3))
+        self.e_lo = styled_entry(self.f_channel, self.v_lower, 8, mono=True, font=mono_font(9, master=self))
+        self.e_lo.pack(side="left", padx=(0, 8))
         self.e_lo.bind("<KeyRelease>", lambda _e: self._on_value_edited())
-        label(self.f_channel, "Upper", fg=MUTED).pack(side="left", padx=(0, 4))
-        self.e_hi = entry(self.f_channel, self.v_upper, 9)
+        label(self.f_channel, "High", bg=SURFACE_CARD, fg=MUTED, font=ui_font(8)).pack(side="left", padx=(0, 3))
+        self.e_hi = styled_entry(self.f_channel, self.v_upper, 8, mono=True, font=mono_font(9, master=self))
         self.e_hi.pack(side="left")
         self.e_hi.bind("<KeyRelease>", lambda _e: self._on_value_edited())
 
-        self.f_moving = tk.Frame(val_row, bg=BG)
-        label(self.f_moving, "Amount", fg=MUTED).pack(side="left", padx=(0, 4))
-        self.e_mov = entry(self.f_moving, self.v_val, 8)
-        self.e_mov.pack(side="left", padx=(0, 10))
+        self.f_moving = tk.Frame(val_row, bg=SURFACE_CARD)
+        label(self.f_moving, "Amt", bg=SURFACE_CARD, fg=MUTED, font=ui_font(8)).pack(side="left", padx=(0, 3))
+        self.e_mov = styled_entry(self.f_moving, self.v_val, 8, mono=True, font=mono_font(9, master=self))
+        self.e_mov.pack(side="left", padx=(0, 8))
         self.e_mov.bind("<KeyRelease>", lambda _e: self._on_value_edited())
-        label(self.f_moving, "Window (min)", fg=MUTED).pack(side="left", padx=(0, 4))
-        self.e_win = entry(self.f_moving, self.v_window, 5)
+        label(self.f_moving, "Win (m)", bg=SURFACE_CARD, fg=MUTED, font=ui_font(8)).pack(side="left", padx=(0, 3))
+        self.e_win = styled_entry(self.f_moving, self.v_window, 5, mono=True, font=mono_font(9, master=self))
         self.e_win.pack(side="left")
         self.e_win.bind("<KeyRelease>", lambda _e: self._on_value_edited())
 
-        self.lbl_preview = label(cond_box, "", fg=MUTED, wraplength=390, justify="left")
-        self.lbl_preview.pack(anchor="w", pady=(2, 4))
+        prev_well = card_frame(left_card, inset=True, padx=8, pady=6)
+        prev_well.pack(fill="x", pady=(2, 0))
+        label(prev_well, "LIVE PREVIEW", bg=SURFACE_INSET, fg=MUTED, font=ui_font(7, bold=True)).pack(anchor="w")
+        self.lbl_preview = label(
+            prev_well,
+            "",
+            bg=SURFACE_INSET,
+            fg=ACCENT_FG,
+            font=mono_font(8, master=self),
+            wraplength=260,
+            justify="left",
+        )
+        self.lbl_preview.pack(anchor="w", pady=(2, 0))
 
-        # Row 1: Trigger
-        r += 1
-        label(grid, "Trigger", fg=MUTED).grid(row=r, column=0, sticky="w", pady=4, padx=(0, 10))
-        trig_box = tk.Frame(grid, bg=BG)
-        trig_box.grid(row=r, column=1, columnspan=3, sticky="w", pady=2)
-        menu(trig_box, self.v_trigger, list(TRIGGER_LABELS.values()), self._refresh_layout, width=22).pack(side="left")
-        self.f_cd = tk.Frame(trig_box, bg=BG)
-        label(self.f_cd, "every", fg=MUTED).pack(side="left", padx=(6, 4))
-        entry(self.f_cd, self.v_cd, 4).pack(side="left")
-        label(self.f_cd, "min", fg=MUTED).pack(side="left", padx=(4, 0))
+        # Right card: Trigger, Schedule & Delivery
+        right_card = card_frame(cols, bg=SURFACE_CARD, border=BORDER, padx=10, pady=9)
+        right_card.grid(row=0, column=1, sticky="nsew", padx=(5, 0))
+        label(
+            right_card,
+            "TRIGGER & DELIVERY",
+            bg=SURFACE_CARD,
+            fg=ACCENT_FG,
+            font=ui_font(8, bold=True),
+        ).pack(anchor="w", pady=(0, 6))
 
-        # Row 2: Expiration
-        r += 1
-        label(grid, "Expiration", fg=MUTED).grid(row=r, column=0, sticky="nw", pady=4, padx=(0, 10))
-        exp_box = tk.Frame(grid, bg=BG)
-        exp_box.grid(row=r, column=1, columnspan=3, sticky="w", pady=2)
-        exp_top = tk.Frame(exp_box, bg=BG)
-        exp_top.pack(fill="x")
-        menu(exp_top, self.v_exp, list(EXPIRATION_LABELS.values()), self._refresh_layout, width=24).pack(side="left")
-        self.f_exp_custom = tk.Frame(exp_box, bg=BG)
-        entry(self.f_exp_custom, self.v_exp_custom, 17).pack(side="left", pady=(3, 0))
-        label(self.f_exp_custom, "YYYY-MM-DD HH:MM IST", fg=MUTED).pack(side="left", padx=(6, 0), pady=(3, 0))
-        self.lbl_exp_hint = label(exp_box, "", fg=MUTED)
+        label(right_card, "Trigger", bg=SURFACE_CARD, fg=MUTED, font=ui_font(8)).pack(anchor="w", pady=(0, 2))
+        trig_box = tk.Frame(right_card, bg=SURFACE_CARD)
+        trig_box.pack(fill="x", pady=(0, 5))
+        _style_menu(
+            menu(trig_box, self.v_trigger, list(TRIGGER_LABELS.values()), self._refresh_layout, width=18),
+            width=18,
+        ).pack(side="left")
+        self.f_cd = tk.Frame(trig_box, bg=SURFACE_CARD)
+        label(self.f_cd, "every", bg=SURFACE_CARD, fg=MUTED, font=ui_font(8)).pack(side="left", padx=(4, 2))
+        styled_entry(self.f_cd, self.v_cd, 4, mono=True, font=mono_font(9, master=self)).pack(side="left")
+        label(self.f_cd, "m", bg=SURFACE_CARD, fg=MUTED, font=ui_font(8)).pack(side="left", padx=(2, 0))
+
+        label(right_card, "Expiration", bg=SURFACE_CARD, fg=MUTED, font=ui_font(8)).pack(anchor="w", pady=(0, 2))
+        exp_box = tk.Frame(right_card, bg=SURFACE_CARD)
+        exp_box.pack(fill="x", pady=(0, 5))
+        _style_menu(
+            menu(exp_box, self.v_exp, list(EXPIRATION_LABELS.values()), self._refresh_layout, width=20),
+            width=20,
+        ).pack(anchor="w")
+        self.f_exp_custom = tk.Frame(exp_box, bg=SURFACE_CARD)
+        styled_entry(self.f_exp_custom, self.v_exp_custom, 16, mono=True, font=mono_font(8, master=self)).pack(
+            side="left", pady=(3, 0)
+        )
+        label(self.f_exp_custom, "IST", bg=SURFACE_CARD, fg=MUTED, font=ui_font(8)).pack(
+            side="left", padx=(4, 0), pady=(3, 0)
+        )
+        self.lbl_exp_hint = label(exp_box, "", bg=SURFACE_CARD, fg=MUTED, font=ui_font(8))
         self.lbl_exp_hint.pack(anchor="w")
 
-        # Row 3: Sessions
-        r += 1
-        label(grid, "Sessions", fg=MUTED).grid(row=r, column=0, sticky="w", pady=4, padx=(0, 10))
-        menu(grid, self.v_scope, list(SESSION_SCOPE_LABELS.values()), width=28).grid(
-            row=r, column=1, columnspan=3, sticky="w", pady=2
-        )
+        sess_lbl_row = tk.Frame(right_card, bg=SURFACE_CARD)
+        sess_lbl_row.pack(fill="x", pady=(0, 2))
+        label(sess_lbl_row, "Sessions", bg=SURFACE_CARD, fg=MUTED, font=ui_font(8)).pack(side="left")
+        label(sess_lbl_row, "Label", bg=SURFACE_CARD, fg=MUTED, font=ui_font(8)).pack(side="right", padx=(0, 12))
+        sess_row = tk.Frame(right_card, bg=SURFACE_CARD)
+        sess_row.pack(fill="x", pady=(0, 5))
+        _style_menu(
+            menu(sess_row, self.v_scope, list(SESSION_SCOPE_LABELS.values()), width=18),
+            width=18,
+        ).pack(side="left")
+        _style_menu(menu(sess_row, self.v_label, LABELS, width=7), width=7).pack(side="right")
 
-        # Row 4: Message summary link -> < Edit message
-        r += 1
-        label(grid, "Message", fg=MUTED).grid(row=r, column=0, sticky="w", pady=4, padx=(0, 10))
-        msg_row = tk.Frame(grid, bg=BG)
-        msg_row.grid(row=r, column=1, columnspan=3, sticky="ew", pady=2)
-        self.lbl_msg_sum = label(msg_row, "", fg=FG, wraplength=300, justify="left")
-        self.lbl_msg_sum.pack(side="left", fill="x", expand=True)
-        b_msg = button(msg_row, "Edit ›", self._open_msg_subview, bg=BG2)
-        b_msg.config(padx=8, pady=2)
-        b_msg.pack(side="right")
-
-        # Row 5: Notifications (Priority + Configure ›) & Label
-        r += 1
-        label(grid, "Notifications", fg=MUTED).grid(row=r, column=0, sticky="nw", pady=4, padx=(0, 10))
-        notif_box = tk.Frame(grid, bg=BG)
-        notif_box.grid(row=r, column=1, columnspan=3, sticky="ew", pady=2)
-        prio_row = tk.Frame(notif_box, bg=BG)
+        label(right_card, "Notifications", bg=SURFACE_CARD, fg=MUTED, font=ui_font(8)).pack(anchor="w", pady=(0, 2))
+        prio_row = tk.Frame(right_card, bg=SURFACE_CARD)
         prio_row.pack(fill="x")
-        menu(prio_row, self.v_prio, list(self._prio_choices.values()), self._on_prio_changed, width=26).pack(side="left")
-        b_notif = button(prio_row, "Custom ›", self._open_notif_subview, bg=BG2)
-        b_notif.config(padx=8, pady=2)
-        b_notif.pack(side="left", padx=(6, 0))
-        self.lbl_notif_sum = label(notif_box, "", fg=MUTED)
-        self.lbl_notif_sum.pack(anchor="w", pady=(2, 0))
+        _style_menu(
+            menu(prio_row, self.v_prio, list(self._prio_choices.values()), self._on_prio_changed, width=18),
+            width=18,
+        ).pack(side="left")
+        ico_sliders = get_icon("sliders", tone="secondary", size=12, master=self)
+        pill_button(
+            prio_row,
+            "Custom",
+            self._open_notif_subview,
+            image=ico_sliders,
+            padx=7,
+            pady=2,
+            font=ui_font(8, bold=True),
+        ).pack(side="left", padx=(6, 0))
+        self.lbl_notif_sum = label(
+            right_card,
+            "",
+            bg=SURFACE_CARD,
+            fg=MUTED,
+            font=ui_font(8),
+            wraplength=260,
+            justify="left",
+        )
+        self.lbl_notif_sum.pack(anchor="w", pady=(2, 5))
 
-        r += 1
-        label(grid, "Label", fg=MUTED).grid(row=r, column=0, sticky="w", pady=4, padx=(0, 10))
-        menu(grid, self.v_label, LABELS, width=8).grid(row=r, column=1, sticky="w", pady=2)
-
-        self.err = label(f, "", fg=RED, wraplength=430, justify="left")
-        self.err.pack(fill="x", pady=(6, 2))
-
-        foot = tk.Frame(f, bg=BG)
-        foot.pack(fill="x", pady=(6, 0))
-        button(foot, "Save" if is_edit else "Create", self._save, bg=ACCENT).pack(side="right", padx=(6, 0))
-        button(foot, "Cancel", self._close).pack(side="right")
+        # Full-width Message summary bar inside f_main
+        msg_card = card_frame(f, bg=SURFACE_CARD, border=BORDER, padx=10, pady=7)
+        msg_card.pack(fill="x", pady=(8, 0))
+        label(msg_card, "MESSAGE", bg=SURFACE_CARD, fg=MUTED, font=ui_font(7, bold=True)).pack(side="left", padx=(0, 8))
+        ico_edit = get_icon("pencil", tone="secondary", size=12, master=self)
+        pill_button(
+            msg_card,
+            "Edit",
+            self._open_msg_subview,
+            image=ico_edit,
+            padx=8,
+            pady=2,
+            font=ui_font(8, bold=True),
+        ).pack(side="right", padx=(8, 0))
+        self.lbl_msg_sum = label(
+            msg_card,
+            "",
+            bg=SURFACE_CARD,
+            fg=FG_SECONDARY,
+            font=ui_font(9),
+            wraplength=440,
+            justify="left",
+        )
+        self.lbl_msg_sum.pack(side="left", fill="x", expand=True)
 
     # ---- sub-views -------------------------------------------------------------------------
     def _build_msg_subview(self) -> None:
         f = self.f_msg
-        bar = tk.Frame(f, bg=BG)
+        card = card_frame(f, bg=SURFACE_CARD, border=BORDER, padx=14, pady=12)
+        card.pack(fill="both", expand=True, pady=(4, 0))
+
+        bar = tk.Frame(card, bg=SURFACE_CARD)
         bar.pack(fill="x", pady=(0, 10))
-        b_back = button(bar, "< Edit message", self._cancel_msg_subview, bg=BG)
-        b_back.config(font=("Segoe UI", 10, "bold"), padx=2)
-        b_back.pack(side="left")
+        ico_back = get_icon("arrow_left", tone="secondary", size=12, master=self)
+        pill_button(
+            bar,
+            "Back",
+            self._cancel_msg_subview,
+            image=ico_back,
+            padx=8,
+            pady=2,
+            font=ui_font(9, bold=True),
+        ).pack(side="left")
+        label(bar, "Edit message", bg=SURFACE_CARD, fg=FG, font=ui_font(10, bold=True)).pack(side="left", padx=(10, 0))
 
-        label(f, "Alert name", fg=MUTED).pack(anchor="w", pady=(2, 2))
-        entry(f, self.v_name, 42).pack(fill="x", pady=(0, 8))
+        label(card, "Alert name", bg=SURFACE_CARD, fg=MUTED, font=ui_font(8)).pack(anchor="w", pady=(2, 2))
+        styled_entry(card, self.v_name, 42, font=ui_font(9)).pack(fill="x", pady=(0, 10))
 
-        label(f, "Message", fg=MUTED).pack(anchor="w", pady=(2, 2))
+        label(card, "Message", bg=SURFACE_CARD, fg=MUTED, font=ui_font(8)).pack(anchor="w", pady=(2, 2))
         self.txt_msg = tk.Text(
-            f,
+            card,
             height=4,
             width=44,
-            bg=BG2,
+            bg=SURFACE_INSET,
             fg=FG,
             insertbackground=FG,
             relief="flat",
-            font=("Segoe UI", 10),
+            bd=4,
+            highlightthickness=1,
+            highlightbackground=BORDER_INSET,
+            highlightcolor=ACCENT,
+            font=ui_font(9),
             wrap="word",
         )
-        self.txt_msg.pack(fill="x", pady=(0, 6))
+        self.txt_msg.pack(fill="x", pady=(0, 8))
         self.txt_msg.insert("1.0", self.v_msg_text)
+        self.txt_msg.bind("<MouseWheel>", self._on_txt_msg_wheel)
+        self.txt_msg.bind("<Button-4>", self._on_txt_msg_wheel)
+        self.txt_msg.bind("<Button-5>", self._on_txt_msg_wheel)
 
-        label(f, "Add placeholder:", fg=MUTED).pack(anchor="w", pady=(2, 3))
-        ph_bar = tk.Frame(f, bg=BG)
-        ph_bar.pack(fill="x", pady=(0, 10))
+        label(card, "Add placeholder:", bg=SURFACE_CARD, fg=MUTED, font=ui_font(8)).pack(anchor="w", pady=(2, 4))
+        ph_bar = tk.Frame(card, bg=SURFACE_CARD)
+        ph_bar.pack(fill="x", pady=(0, 12))
         for i, ph in enumerate(_PLACEHOLDERS):
-            b = button(ph_bar, ph, lambda p=ph: self._insert_placeholder(p), bg=BG2)
-            b.config(font=("Consolas", 8), padx=6, pady=2)
-            b.grid(row=i // 3, column=i % 3, sticky="w", padx=(0, 4), pady=2)
+            b = pill_button(
+                ph_bar,
+                ph,
+                lambda p=ph: self._insert_placeholder(p),
+                padx=7,
+                pady=2,
+                font=mono_font(8, master=self),
+            )
+            b.grid(row=i // 3, column=i % 3, sticky="w", padx=(0, 6), pady=3)
 
-        foot = tk.Frame(f, bg=BG)
+        foot = tk.Frame(card, bg=SURFACE_CARD)
         foot.pack(fill="x", pady=(4, 0))
-        button(foot, "Apply", self._apply_msg_subview, bg=ACCENT).pack(side="right", padx=(6, 0))
-        button(foot, "Cancel", self._cancel_msg_subview).pack(side="right")
+        pill_button(foot, "Apply", self._apply_msg_subview, primary=True, padx=12, pady=4).pack(side="right", padx=(6, 0))
+        pill_button(foot, "Cancel", self._cancel_msg_subview, padx=10, pady=4).pack(side="right")
 
     def _build_notif_subview(self) -> None:
         f = self.f_notif
-        bar = tk.Frame(f, bg=BG)
+        card = card_frame(f, bg=SURFACE_CARD, border=BORDER, padx=14, pady=12)
+        card.pack(fill="both", expand=True, pady=(4, 0))
+
+        bar = tk.Frame(card, bg=SURFACE_CARD)
         bar.pack(fill="x", pady=(0, 10))
-        b_back = button(bar, "< Notifications", self._cancel_notif_subview, bg=BG)
-        b_back.config(font=("Segoe UI", 10, "bold"), padx=2)
-        b_back.pack(side="left")
+        ico_back = get_icon("arrow_left", tone="secondary", size=12, master=self)
+        pill_button(
+            bar,
+            "Back",
+            self._cancel_notif_subview,
+            image=ico_back,
+            padx=8,
+            pady=2,
+            font=ui_font(9, bold=True),
+        ).pack(side="left")
+        label(bar, "Notifications", bg=SURFACE_CARD, fg=FG, font=ui_font(10, bold=True)).pack(side="left", padx=(10, 0))
 
-        check(f, "Show desktop popup & flash row", self.v_notif_popup).pack(anchor="w", pady=3)
-        check(f, "Show Windows toast notification", self.v_notif_toast).pack(anchor="w", pady=3)
-        check(f, "Play sound", self.v_notif_sound_on, self._sync_notif_subview).pack(anchor="w", pady=(6, 2))
+        check(card, "Show desktop popup & flash row", self.v_notif_popup, bg=SURFACE_CARD, fg=FG_SECONDARY, selectcolor=SURFACE_INSET, font=ui_font(9)).pack(anchor="w", pady=4)
+        check(card, "Show Windows toast notification", self.v_notif_toast, bg=SURFACE_CARD, fg=FG_SECONDARY, selectcolor=SURFACE_INSET, font=ui_font(9)).pack(anchor="w", pady=4)
+        check(card, "Play sound", self.v_notif_sound_on, self._sync_notif_subview, bg=SURFACE_CARD, fg=FG_SECONDARY, selectcolor=SURFACE_INSET, font=ui_font(9)).pack(anchor="w", pady=(6, 3))
 
-        srow = tk.Frame(f, bg=BG)
-        srow.pack(anchor="w", padx=(22, 0), pady=(0, 6))
+        srow = tk.Frame(card, bg=SURFACE_CARD)
+        srow.pack(anchor="w", padx=(22, 0), pady=(0, 8))
         tones = [t for t in SOUND_TONES if t != "none"]
-        self.m_tone = menu(srow, self.v_notif_tone, tones, width=9)
+        self.m_tone = _style_menu(menu(srow, self.v_notif_tone, tones, width=9), width=9)
         self.m_tone.pack(side="left", padx=(0, 8))
-        self.m_dur = menu(srow, self.v_notif_dur, list(_DUR_LABELS.values()), width=11)
+        self.m_dur = _style_menu(menu(srow, self.v_notif_dur, list(_DUR_LABELS.values()), width=11), width=11)
         self.m_dur.pack(side="left")
 
         esc_lbl = _format_escalation_label(getattr(getattr(self.ctrl, "cfg", None), "escalation_seconds", 120))
-        check(f, f"Repeat every {esc_lbl} until acknowledged", self.v_notif_repeat).pack(anchor="w", pady=4)
+        check(card, f"Repeat every {esc_lbl} until acknowledged", self.v_notif_repeat, bg=SURFACE_CARD, fg=FG_SECONDARY, selectcolor=SURFACE_INSET, font=ui_font(9)).pack(anchor="w", pady=4)
 
-        foot = tk.Frame(f, bg=BG)
-        foot.pack(fill="x", pady=(10, 0))
-        button(foot, "Apply", self._apply_notif_subview, bg=ACCENT).pack(side="right", padx=(6, 0))
-        button(foot, "Cancel", self._cancel_notif_subview).pack(side="right")
+        foot = tk.Frame(card, bg=SURFACE_CARD)
+        foot.pack(fill="x", pady=(12, 0))
+        pill_button(foot, "Apply", self._apply_notif_subview, primary=True, padx=12, pady=4).pack(side="right", padx=(6, 0))
+        pill_button(foot, "Cancel", self._cancel_notif_subview, padx=10, pady=4).pack(side="right")
 
     # ---- interactive updates ---------------------------------------------------------------
     def _rebuild_op_menu(self) -> bool:
@@ -867,7 +1295,7 @@ class AlertEditorPanel(tk.Frame):
         for k in ops:
             lbl = OPERATOR_LABELS[k]
             m.add_command(label=lbl, command=lambda v=lbl: (self.v_op.set(v), self._on_op_changed()))
-        self.btn_more.config(text="Show less ▴" if self._show_more else "Show more ▾")
+        self.btn_more.config(text="Show less ▲" if self._show_more else "Show more ▼")
         return op_reset
 
     def _toggle_more_ops(self) -> None:
@@ -885,6 +1313,10 @@ class AlertEditorPanel(tk.Frame):
                 self.v_val.set(pstr)
                 self.v_lower.set(pstr)
                 self.v_upper.set(pstr)
+            if self._pct_base_key() == "custom" and tick and tick.price > 0:
+                self.v_ref_price.set(f"{q2(tick.price):.2f}")
+            else:
+                self.v_ref_price.set("")
             self.v_label.set(DEFAULT_LABEL_BY_CATEGORY.get(self._cur_stock().category, "WATCH"))
         self._update_header_context()
         self._sync_default_message()
@@ -1132,7 +1564,7 @@ class AlertEditorPanel(tk.Frame):
 
         self.m_cmode.config(state="disabled" if is_mov else "normal")
         if cmode == "pct" and not is_mov:
-            self.f_pct_ref.pack(side="left")
+            self.f_pct_ref.pack(fill="x", before=self._lbl_op_hdr)
             if self._pct_base_key() == "custom":
                 self.e_ref.pack(side="left", padx=(6, 0))
             else:
@@ -1407,13 +1839,13 @@ class AlertDialog(tk.Toplevel):
         on_done: Callable[[str, Alert, Optional[str]], None],
         stock_override: Optional[StockConfig] = None,
     ):
-        super().__init__(master, bg=BG)
+        super().__init__(master, bg=SURFACE_SHELL)
         self._closed = False
         self._sym_trace_id: Optional[str] = None
         self.title(("Edit alert" if alert else "Create alert") + f" · {symbol}")
         set_transient_if_mapped(self, master)
         self.attributes("-topmost", True)
-        self.configure(bg=BG, highlightthickness=1, highlightbackground="#444444")
+        self.configure(bg=SURFACE_SHELL, highlightthickness=1, highlightbackground=BORDER, highlightcolor=BORDER)
         self._panel = AlertEditorPanel(
             self,
             ctrl,
@@ -1527,7 +1959,7 @@ class StockEditor(tk.Frame):
             object,
         ]] = None,
     ):
-        super().__init__(parent, bg=BG, highlightthickness=1, highlightbackground="#444444")
+        super().__init__(parent, bg=SURFACE_CARD, highlightthickness=1, highlightbackground=BORDER, highlightcolor=BORDER)
         self.ctrl, self.symbol, self.now_fn = ctrl, symbol, now_fn
         self.on_resize, self.on_removed = on_resize, on_removed
         self.on_alerts_changed = on_alerts_changed
@@ -1535,7 +1967,34 @@ class StockEditor(tk.Frame):
         self.cfg = ctrl.cfg
         self._alert_dlg = None
         self._saved_job: Optional[str] = None
+        self._alert_summary_labels: list[tk.Label] = []
         self._load(ctrl.stock(symbol))
+        self.bind("<Configure>", self._on_editor_configure, add="+")
+
+    def _apply_wraplengths(self, w: Optional[int] = None) -> None:
+        if not self.winfo_exists():
+            return
+        try:
+            if w is None:
+                w = int(self.winfo_width() or 0)
+            if w < 220:
+                return
+            full_wrap = max(180, w - 40)
+            sum_wrap = max(140, w - 260)
+            for attr in ("lbl_info", "lbl_live", "err"):
+                lbl = getattr(self, attr, None)
+                if lbl is not None and lbl.winfo_exists() and int(float(lbl.cget("wraplength"))) != full_wrap:
+                    lbl.config(wraplength=full_wrap)
+            for lbl in getattr(self, "_alert_summary_labels", ()):
+                if lbl.winfo_exists() and int(float(lbl.cget("wraplength"))) != sum_wrap:
+                    lbl.config(wraplength=sum_wrap)
+        except tk.TclError:
+            pass
+
+    def _on_editor_configure(self, ev) -> None:
+        if ev.widget is not self or not self.winfo_exists():
+            return
+        self._apply_wraplengths(int(getattr(ev, "width", 0) or 0))
 
     def _cancel_saved_timer(self):
         if self._saved_job is not None:
@@ -1570,9 +2029,13 @@ class StockEditor(tk.Frame):
         super().destroy()
 
     # ---- state <-> fields -------------------------------------------------------------------
-    def _load(self, stock: StockConfig):
+    def _load(self, stock: Optional[StockConfig]):
         self._cancel_saved_timer()
         self._close_alert_dlg()
+        if stock is None:
+            if callable(self.on_removed):
+                self.on_removed()
+            return
         self.stock = StockConfig(
             symbol=stock.symbol,
             category=stock.category,
@@ -1655,76 +2118,270 @@ class StockEditor(tk.Frame):
         for w in self.winfo_children():
             w.destroy()
         pad = {"padx": 10}
-        top = tk.Frame(self, bg=BG)
-        top.pack(fill="x", pady=(8, 4), **pad)
-        label(top, "Category").pack(side="left")
-        menu(top, self.v_cat, CATEGORIES, self._on_category, width=7).pack(side="left", padx=(6, 12))
-        label(top, "Nickname").pack(side="left")
-        entry(top, self.v_nick, 14).pack(side="left", padx=(6, 12))
-        check(top, "Noisy stock (2-reading confirm)", self.v_noisy, self._update_live).pack(side="left")
+
+        # Top strip: HOLD/WATCH/BUY/SELL segmented selector + Open Chart
+        top_card = card_frame(self, inset=True, padx=8, pady=6)
+        top_card.pack(fill="x", pady=(8, 6), **pad)
+        label(top_card, "Category", bg=SURFACE_INSET, fg=MUTED, font=ui_font(8)).pack(side="left", padx=(0, 8))
+        _make_cat_selector(top_card, self.v_cat, self._on_category, bg=SURFACE_INSET).pack(side="left")
         if callable(getattr(self.ctrl, "open_chart", None)):
-            self.btn_chart = button(top, "Chart ↗", self._open_chart, bg=BTN)
+            ico_ext = get_icon("external_link", tone="secondary", size=12, master=self)
+            self.btn_chart = pill_button(
+                top_card,
+                "Open Chart",
+                self._open_chart,
+                image=ico_ext,
+                padx=8,
+                pady=2,
+                font=ui_font(8, bold=True),
+            )
             self.btn_chart.pack(side="right")
         else:
             self.btn_chart = None
 
-        tf = tk.Frame(self, bg=BG)
-        tf.pack(fill="x", pady=2, **pad)
-        for txt, var, w in (
-            ("Buy Price", self.v_buy, 9),
+        # Nickname + noisy confirmation toggle
+        meta_row = tk.Frame(self, bg=SURFACE_CARD)
+        meta_row.pack(fill="x", pady=(0, 6), **pad)
+        label(meta_row, "Nickname", bg=SURFACE_CARD, fg=MUTED, font=ui_font(8)).pack(side="left", padx=(0, 6))
+        styled_entry(meta_row, self.v_nick, 18, font=ui_font(9)).pack(side="left", padx=(0, 12))
+        check(
+            meta_row,
+            "Noisy stock (2-reading confirm)",
+            self.v_noisy,
+            self._update_live,
+            bg=SURFACE_CARD,
+            fg=FG_SECONDARY,
+            selectcolor=SURFACE_INSET,
+            font=ui_font(8),
+        ).pack(side="left")
+
+        # Trade figures grid inside SURFACE_INSET card (mono=True for prices/shares)
+        tf_card = card_frame(self, inset=True, padx=8, pady=6)
+        tf_card.pack(fill="x", pady=(0, 4), **pad)
+        for col_idx, (txt, var, w) in enumerate((
+            ("Buy Price", self.v_buy, 10),
             ("Shares", self.v_shares, 8),
-            ("Sell Price", self.v_sell, 9),
+            ("Sell Price", self.v_sell, 10),
             ("Fees", self.v_fees, 8),
-        ):
-            label(tf, txt, fg=MUTED).pack(side="left", padx=(0, 4))
-            e = entry(tf, var, w)
-            e.pack(side="left", padx=(0, 12))
+        )):
+            cell = tk.Frame(tf_card, bg=SURFACE_INSET)
+            cell.pack(side="left", padx=(0 if col_idx == 0 else 10, 0))
+            label(cell, txt, bg=SURFACE_INSET, fg=MUTED, font=ui_font(7, bold=True)).pack(anchor="w")
+            e = styled_entry(cell, var, w, mono=True, font=mono_font(9, master=self))
+            e.pack(anchor="w", pady=(1, 0))
             e.bind("<KeyRelease>", lambda _e: self._update_live())
 
-        self.lbl_info = label(self, "", fg=MUTED, justify="left", wraplength=640)
-        self.lbl_info.pack(fill="x", pady=2, **pad)
+        self.lbl_info = label(
+            self,
+            "",
+            bg=SURFACE_CARD,
+            fg=ACCENT_FG,
+            font=mono_font(8, master=self),
+            justify="left",
+            wraplength=580,
+        )
+        self.lbl_info.pack(fill="x", pady=(2, 4), **pad)
 
-        label(self, "Alerts", bold=True).pack(fill="x", pady=(8, 2), **pad)
-        self.f_alerts = tk.Frame(self, bg=BG)
+        divider(self, color=BORDER).pack(fill="x", pady=(4, 6), **pad)
+
+        # Alerts section header + Add alert primary button
+        stock_cur = self.ctrl.stock(self.symbol) or self.stock
+        al_hdr = tk.Frame(self, bg=SURFACE_CARD)
+        al_hdr.pack(fill="x", pady=(0, 4), **pad)
+        label(al_hdr, "Alerts", bg=SURFACE_CARD, fg=FG, font=ui_font(9, bold=True)).pack(side="left")
+        self._lbl_alerts_cnt = badge_label(
+            al_hdr,
+            str(len(stock_cur.alerts)),
+            tone="amber" if stock_cur.alerts else "neutral",
+            font=mono_font(8, bold=True, master=self),
+            padx=5,
+            pady=0,
+        )
+        self._lbl_alerts_cnt.pack(side="left", padx=(6, 0))
+        ico_add = get_icon("plus", tone="white", size=12, master=self)
+        pill_button(
+            al_hdr,
+            "Add alert",
+            lambda: self._open_alert(None),
+            primary=True,
+            image=ico_add,
+            padx=9,
+            pady=2,
+            font=ui_font(8, bold=True),
+        ).pack(side="right")
+
+        self.f_alerts = tk.Frame(self, bg=SURFACE_CARD)
         self.f_alerts.pack(fill="x", **pad)
         self._build_alerts()
 
-        self.lbl_live = label(self, "", fg=MUTED)
-        self.lbl_live.pack(fill="x", pady=(8, 2), **pad)
-        self.err = label(self, "", fg=RED, wraplength=640, justify="left")
+        # Live price readout well
+        live_well = card_frame(self, inset=True, padx=8, pady=5)
+        live_well.pack(fill="x", pady=(8, 4), **pad)
+        self.lbl_live = label(
+            live_well,
+            "",
+            bg=SURFACE_INSET,
+            fg=MUTED,
+            font=mono_font(8, master=self),
+            wraplength=580,
+            justify="left",
+        )
+        self.lbl_live.pack(fill="x")
+
+        self.err = label(
+            self,
+            "",
+            bg=SURFACE_CARD,
+            fg=RED,
+            font=ui_font(8),
+            wraplength=580,
+            justify="left",
+        )
         self.err.pack(fill="x", **pad)
 
-        bar = tk.Frame(self, bg=BG)
-        bar.pack(fill="x", pady=(4, 10), **pad)
-        button(bar, "Save details", self._save, bg=ACCENT).pack(side="left")
-        button(bar, "Revert", lambda: self._load(self.ctrl.stock(self.symbol))).pack(side="left", padx=6)
-        button(bar, "Remove stock", self._remove, bg="#7F1D1D").pack(side="right")
+        bar = tk.Frame(self, bg=SURFACE_CARD)
+        bar.pack(fill="x", pady=(4, 8), **pad)
+        ico_save = get_icon("check", tone="white", size=12, master=self)
+        pill_button(
+            bar,
+            "Save details",
+            self._save,
+            primary=True,
+            image=ico_save,
+            padx=10,
+            pady=3,
+            font=ui_font(8, bold=True),
+        ).pack(side="left")
+        ico_rev = get_icon("rotate_ccw", tone="secondary", size=12, master=self)
+        pill_button(
+            bar,
+            "Revert",
+            lambda: self._load(self.ctrl.stock(self.symbol)),
+            image=ico_rev,
+            padx=9,
+            pady=3,
+            font=ui_font(8, bold=True),
+        ).pack(side="left", padx=(6, 0))
+        ico_trash = get_icon("trash", tone="red", size=12, master=self)
+        pill_button(
+            bar,
+            "Remove stock",
+            self._remove,
+            danger=True,
+            image=ico_trash,
+            padx=9,
+            pady=3,
+            font=ui_font(8, bold=True),
+        ).pack(side="right")
 
         self._update_live()
+        self._apply_wraplengths()
         self.on_resize()
 
     def _build_alerts(self):
         f = self.f_alerts
         for w in f.winfo_children():
             w.destroy()
+        self._alert_summary_labels = []
         stock = self.ctrl.stock(self.symbol) or self.stock
         tick = (self.ctrl.rows.get(self.symbol) and self.ctrl.rows[self.symbol].tick) or None
         pc = tick.prev_close if tick else None
+        if hasattr(self, "_lbl_alerts_cnt") and self._lbl_alerts_cnt.winfo_exists():
+            self._lbl_alerts_cnt.config(text=str(len(stock.alerts)))
+            if stock.alerts:
+                self._lbl_alerts_cnt.config(
+                    bg=ACCENT_PILL_BG,
+                    fg=ACCENT_FG,
+                    highlightbackground=ACCENT_PILL_BORDER,
+                    highlightcolor=ACCENT_PILL_BORDER,
+                )
+            else:
+                self._lbl_alerts_cnt.config(
+                    bg=SURFACE_CTRL,
+                    fg=MUTED,
+                    highlightbackground=BORDER_CTRL,
+                    highlightcolor=BORDER_CTRL,
+                )
         if not stock.alerts:
-            label(f, "No alerts yet. Click + Create alert.", fg=MUTED).pack(anchor="w", pady=2)
+            empty = card_frame(f, inset=True, padx=8, pady=6)
+            empty.pack(fill="x", pady=2)
+            label(empty, "No alerts yet. Click Add alert to create one.", bg=SURFACE_INSET, fg=MUTED, font=ui_font(8)).pack(anchor="w")
         for a in stock.alerts:
-            row = tk.Frame(f, bg=BG)
-            row.pack(fill="x", pady=1)
+            row = tk.Frame(
+                f,
+                bg=SURFACE_INSET,
+                highlightthickness=1,
+                highlightbackground=BORDER_INSET,
+                highlightcolor=BORDER_INSET,
+            )
+            row.pack(fill="x", pady=2)
+            tk.Frame(row, bg=_prio_rail_color(a.priority), width=3, bd=0, highlightthickness=0).pack(
+                side="left", fill="y"
+            )
             var = tk.BooleanVar(value=a.enabled)
-            check(row, "", var, lambda aid=a.id, v=var: self._toggle_alert(aid, v.get())).pack(side="left")
+            check(
+                row,
+                "",
+                var,
+                lambda aid=a.id, v=var: self._toggle_alert(aid, v.get()),
+                bg=SURFACE_INSET,
+                fg=FG,
+                selectcolor=SURFACE_CARD,
+            ).pack(side="left", padx=(4, 2), pady=3)
             status = self.ctrl.alert_status_label(self.symbol, a)
-            scol = GREEN if status == "Active" else (AMBER if status in ("Waiting", "Cooldown") else MUTED)
-            label(row, f"[{status}]", fg=scol, bold=True).pack(side="left", padx=(0, 6))
-            label(row, alert_summary(a, stock, pc), wraplength=430, justify="left").pack(side="left", fill="x", expand=True)
-            button(row, "Edit", lambda al=a: self._open_alert(al)).pack(side="left", padx=2)
-            button(row, "Delete", lambda aid=a.id: self._delete_alert(aid)).pack(side="left", padx=2)
-        button(f, "+ Create alert", lambda: self._open_alert(None), bg=ACCENT).pack(anchor="w", pady=(6, 0))
+            badge_label(
+                row,
+                status,
+                tone=_status_badge_tone(status),
+                font=ui_font(7, bold=True),
+                padx=5,
+                pady=1,
+            ).pack(side="left", padx=(0, 4))
+            badge_label(
+                row,
+                a.priority,
+                tone=_prio_badge_tone(a.priority),
+                font=ui_font(7, bold=True),
+                padx=4,
+                pady=1,
+            ).pack(side="left", padx=(0, 6))
+            ico_del = get_icon("trash", tone="red", size=12, master=self)
+            button(
+                row,
+                "",
+                lambda aid=a.id: self._delete_alert(aid),
+                bg=SURFACE_INSET,
+                activebackground=RED_PILL_BG,
+                image=ico_del,
+                padx=5,
+                pady=3,
+            ).pack(side="right", padx=(2, 4))
+            ico_edit = get_icon("pencil", tone="secondary", size=12, master=self)
+            button(
+                row,
+                "Edit",
+                lambda al=a: self._open_alert(al),
+                bg=SURFACE_CTRL,
+                fg=FG_SECONDARY,
+                activebackground=SURFACE_HOVER,
+                image=ico_edit,
+                font=ui_font(8, bold=True),
+                padx=6,
+                pady=2,
+            ).pack(side="right", padx=2)
+            s_lbl = label(
+                row,
+                alert_summary(a, stock, pc),
+                bg=SURFACE_INSET,
+                fg=FG_SECONDARY,
+                font=ui_font(8),
+                wraplength=290,
+                justify="left",
+            )
+            s_lbl.pack(side="left", fill="x", expand=True, pady=3)
+            self._alert_summary_labels.append(s_lbl)
         self._alerts_sig = self._alerts_signature()
+        self._apply_wraplengths()
 
     def _alerts_signature(self) -> tuple:
         stock = self.ctrl.stock(self.symbol) or self.stock
@@ -1809,10 +2466,25 @@ class StockEditor(tk.Frame):
             try:
                 if self.winfo_exists() and self.is_dirty() and sym == self.symbol:
                     draft_now = self._collect()
-                    self.ctrl.update_stock(draft_now)
+                    save_combo = getattr(self.ctrl, "save_stock_and_alert", None)
+                    if callable(save_combo):
+                        save_combo(draft_now, saved_alert, choice)
+                    else:
+                        prev = self.ctrl.stock(self.symbol)
+                        self.ctrl.update_stock(draft_now)
+                        try:
+                            self.ctrl.save_alert(sym, saved_alert, choice)
+                        except Exception:
+                            if prev is not None:
+                                try:
+                                    self.ctrl.update_stock(prev)
+                                except Exception:
+                                    pass
+                            raise
                     self.stock = self.ctrl.stock(self.symbol) or self.stock
                     self._clean_snapshot = self._snapshot()
-                self.ctrl.save_alert(sym, saved_alert, choice)
+                else:
+                    self.ctrl.save_alert(sym, saved_alert, choice)
             except (ValidationError, ValueError, OSError, ArithmeticError) as exc:
                 if self._alert_dlg is not None and self._alert_dlg.winfo_exists():
                     self._alert_dlg.err.config(text=str(exc) or "Could not save alert.")
@@ -1860,6 +2532,10 @@ class StockEditor(tk.Frame):
 
     def _save(self):
         self._cancel_saved_timer()
+        if self.ctrl.stock(self.symbol) is None:
+            if callable(self.on_removed):
+                self.on_removed()
+            return
         try:
             new = self._collect()
             self.ctrl.update_stock(new)
@@ -1932,8 +2608,8 @@ _NAV_IGNORE_KEYSYMS = frozenset({
     "Shift_L", "Shift_R", "Control_L", "Control_R", "Alt_L", "Alt_R",
     "Caps_Lock", "Super_L", "Super_R",
 })
-_SUGG_ROW_BG = "#2D2D2D"
-_SUGG_ROW_ACTIVE_BG = "#374151"
+_SUGG_ROW_BG = SURFACE_CARD
+_SUGG_ROW_ACTIVE_BG = ACCENT_ACTIVE_BG
 _HYPHEN_CLASS_RE = re.compile(r"^([A-Za-z0-9]{1,5})-([A-Ca-c])$")
 
 
@@ -1960,7 +2636,7 @@ class AddStockPanel(tk.Frame):
         show_header_back: bool = True,
         on_size_change: Optional[Callable[[], None]] = None,
     ):
-        super().__init__(parent, bg=BG)
+        super().__init__(parent, bg=SURFACE_SHELL)
         self.ctrl, self.on_added = ctrl, on_added
         self._on_close = on_close
         self._show_header_back = bool(show_header_back)
@@ -1978,8 +2654,11 @@ class AddStockPanel(tk.Frame):
         self._sugg_idx: int = -1
         self._sugg_visible: bool = False
         self._search_after_id = None
+        self._focus_out_job = None
         self._search_seq: int = 0
         self._suppress_search: bool = False
+        self._sym_trace_id: Optional[str] = None
+        self._last_sym_val: str = ""
         self.btn_back: Optional[tk.Button] = None
         n, cap = len(ctrl.symbols()), ctrl.cfg.max_symbols
         if n >= cap:
@@ -2002,55 +2681,215 @@ class AddStockPanel(tk.Frame):
         self.v_sell, self.v_fees = tk.StringVar(), tk.StringVar()
 
         if self._show_header_back:
-            hdr = tk.Frame(self, bg=BG)
-            hdr.pack(fill="x", padx=12, pady=(10, 6))
-            self.btn_back = button(hdr, back_label, self._close, bg=BTN)
+            hdr = tk.Frame(self, bg=SURFACE_DOCK, padx=12, pady=8)
+            hdr.pack(fill="x")
+            ico_back = get_icon("arrow_left", tone="secondary", size=12, master=self)
+            self.btn_back = pill_button(
+                hdr,
+                _strip_back_arrow(back_label),
+                self._close,
+                image=ico_back,
+                padx=9,
+                pady=3,
+                font=ui_font(9, bold=True),
+            )
             self.btn_back.pack(side="left")
-            label(hdr, "+ Add stock", bold=True).pack(side="left", padx=(10, 0))
+            ico_plus = get_icon("plus", tone="accent_fg", size=14, master=self)
+            lbl_plus = tk.Label(hdr, image=ico_plus, bg=SURFACE_DOCK, bd=0)
+            lbl_plus._icon_ref = ico_plus
+            lbl_plus.pack(side="left", padx=(10, 5))
+            label(hdr, "Add stock", bg=SURFACE_DOCK, fg=FG, font=ui_font(10, bold=True)).pack(side="left")
+            divider(self, color=BORDER).pack(fill="x")
 
-        g = tk.Frame(self, bg=BG)
-        g.pack(padx=16, pady=(6 if self._show_header_back else 12, 12))
-        label(g, "Ticker or Name").grid(row=0, column=0, sticky="w", pady=2)
-        e = entry(g, self.v_sym, 22)
+        # Footer dock packed bottom-first so it stays pinned
+        divider(self, color=BORDER).pack(side="bottom", fill="x")
+        dock = tk.Frame(self, bg=SURFACE_DOCK, padx=14, pady=9)
+        dock.pack(side="bottom", fill="x")
+        bar = tk.Frame(dock, bg=SURFACE_DOCK)
+        bar.pack(anchor="e")
+        pill_button(
+            bar,
+            "Cancel",
+            self._close,
+            padx=10,
+            pady=4,
+            font=ui_font(9, bold=True),
+        ).pack(side="left", padx=(0, 6))
+        ico_add = get_icon("plus", tone="white", size=12, master=self)
+        self.btn_add = pill_button(
+            bar,
+            "Add Stock",
+            self._add,
+            primary=True,
+            image=ico_add,
+            padx=12,
+            pady=4,
+            font=ui_font(9, bold=True),
+        )
+        self.btn_add.pack(side="left")
+        self.btn_add.config(state="disabled")
+
+        center_host = tk.Frame(self, bg=SURFACE_SHELL)
+        center_host.pack(fill="both", expand=True, padx=16, pady=12)
+
+        self._max_body_h: Optional[int] = None
+        self._scroll_needed = False
+        self._canvas = tk.Canvas(center_host, bg=SURFACE_SHELL, highlightthickness=0, bd=0)
+        self._scrollbar = tk.Scrollbar(
+            center_host,
+            orient="vertical",
+            command=self._canvas.yview,
+            bg=SURFACE_CTRL,
+            troughcolor=SURFACE_SHELL,
+            activebackground=BORDER_CTRL,
+            width=8,
+            relief="flat",
+            bd=0,
+        )
+        self._canvas.configure(yscrollcommand=self._scrollbar.set)
+        self._canvas.pack(side="left", fill="both", expand=True)
+        self._scroll_inner = tk.Frame(self._canvas, bg=SURFACE_SHELL)
+        self._scroll_win_id = self._canvas.create_window((0, 0), window=self._scroll_inner, anchor="nw")
+        self._canvas.bind("<Configure>", self._on_scroll_configure)
+        self._scroll_inner.bind("<Configure>", lambda _e: self.sync_scroll_viewport())
+
+        card = card_frame(self._scroll_inner, bg=SURFACE_CARD, border=BORDER, padx=16, pady=14)
+        self._card = card
+        if self._show_header_back:
+            card.pack(expand=True, anchor="center")
+        else:
+            card.pack(fill="x", anchor="n")
+        # Keep centered card cleanly at ~460 px inside the 680 x 580 shell
+        tk.Frame(card, bg=SURFACE_CARD, width=426, height=0, bd=0, highlightthickness=0).pack()
+
+        label(
+            card,
+            "Add a US stock or ETF",
+            bg=SURFACE_CARD,
+            fg=FG,
+            font=ui_font(11, bold=True),
+        ).pack(anchor="w")
+        label(
+            card,
+            "Search by ticker or company name, verify the live quote, then add.",
+            bg=SURFACE_CARD,
+            fg=MUTED,
+            font=ui_font(8),
+        ).pack(anchor="w", pady=(1, 10))
+
+        # Search input with Lucide search icon + Check price button
+        label(card, "Ticker or Name", bg=SURFACE_CARD, fg=FG_SECONDARY, font=ui_font(8, bold=True)).pack(anchor="w", pady=(0, 3))
+        search_row = tk.Frame(card, bg=SURFACE_CARD)
+        search_row.pack(fill="x")
+        search_box = tk.Frame(
+            search_row,
+            bg=SURFACE_INSET,
+            highlightthickness=1,
+            highlightbackground=BORDER_INSET,
+            highlightcolor=ACCENT,
+        )
+        search_box.pack(side="left", fill="x", expand=True)
+        ico_search = get_icon("search", tone="muted", size=14, master=self)
+        lbl_search = tk.Label(search_box, image=ico_search, bg=SURFACE_INSET, bd=0)
+        lbl_search._icon_ref = ico_search
+        lbl_search.pack(side="left", padx=(7, 4), pady=4)
+        e = tk.Entry(
+            search_box,
+            textvariable=self.v_sym,
+            width=26,
+            bg=SURFACE_INSET,
+            fg=FG,
+            insertbackground=FG,
+            relief="flat",
+            bd=0,
+            highlightthickness=0,
+            font=mono_font(10, master=self),
+        )
         self.ent_sym = e
-        e.grid(row=0, column=1, sticky="ew")
+        e.pack(side="left", fill="x", expand=True, ipady=4, padx=(0, 6))
+        e.bind("<FocusIn>", lambda _e: (self._cancel_focus_out_timer(), search_box.config(highlightbackground=ACCENT, highlightcolor=ACCENT)))
+        e.bind("<FocusOut>", lambda _e: (search_box.config(highlightbackground=BORDER_INSET, highlightcolor=ACCENT), self._schedule_focus_out_hide()))
         e.bind("<Return>", self._on_sym_return)
         e.bind("<KeyRelease>", self._on_sym_key_release)
         e.bind("<Down>", self._on_sugg_down)
         e.bind("<Up>", self._on_sugg_up)
-        button(g, "Check price", self._check).grid(row=0, column=2, padx=(6, 0))
-        self._sugg_frame = tk.Frame(g, bg=BG2, highlightthickness=1, highlightbackground="#3F3F46")
-        self._sugg_frame.grid(row=1, column=1, columnspan=2, sticky="ew", pady=(2, 2))
-        self._sugg_frame.grid_remove()
-        self.lbl_status = label(g, "", fg=MUTED, wraplength=320, justify="left")
-        self.lbl_status.grid(row=2, column=1, columnspan=3, sticky="w")
-        label(g, "Category").grid(row=3, column=0, sticky="w", pady=2)
-        menu(g, self.v_cat, CATEGORIES, width=8).grid(row=3, column=1, sticky="w")
+        self._sym_trace_id = self.v_sym.trace_add("write", self._on_sym_var_write)
 
-        tf = tk.Frame(g, bg=BG)
-        tf.grid(row=4, column=0, columnspan=4, sticky="w", pady=(6, 2))
-        label(tf, "Optional trade figures:", fg=MUTED).grid(row=0, column=0, columnspan=4, sticky="w", pady=(0, 2))
-        for r, (t, v) in enumerate((("Buy Price", self.v_buy), ("Shares", self.v_shares),
-                                    ("Sell Price", self.v_sell), ("Fees", self.v_fees)), start=1):
-            label(tf, t).grid(row=r, column=0, sticky="w", pady=2)
-            entry(tf, v, 10).grid(row=r, column=1, padx=6)
+        pill_button(
+            search_row,
+            "Check price",
+            self._check,
+            padx=10,
+            pady=4,
+            font=ui_font(8, bold=True),
+        ).pack(side="left", padx=(6, 0))
 
-        self.err = label(self, "", fg=RED, wraplength=380, justify="left")
-        self.err.pack(padx=16, anchor="w")
-        bar = tk.Frame(self, bg=BG)
-        bar.pack(pady=10)
-        self.btn_add = button(bar, "Add", self._add, bg=ACCENT)
-        self.btn_add.pack(side="left", padx=4)
-        self.btn_add.config(state="disabled")
-        button(bar, "Cancel", self._close).pack(side="left", padx=4)
+        self._sugg_frame = tk.Frame(
+            card,
+            bg=SURFACE_CARD,
+            highlightthickness=1,
+            highlightbackground=BORDER,
+            highlightcolor=BORDER,
+        )
+        self._sugg_frame.pack(fill="x", pady=(3, 0))
+        self._sugg_frame.pack_forget()
+
+        self.lbl_status = label(
+            card,
+            "",
+            bg=SURFACE_CARD,
+            fg=MUTED,
+            font=mono_font(8, master=self),
+            wraplength=415,
+            justify="left",
+        )
+        self.lbl_status.pack(fill="x", pady=(5, 8))
+
+        # Category segmented selector
+        cat_row = tk.Frame(card, bg=SURFACE_CARD)
+        cat_row.pack(fill="x", pady=(0, 10))
+        label(cat_row, "Category", bg=SURFACE_CARD, fg=FG_SECONDARY, font=ui_font(8, bold=True)).pack(side="left", padx=(0, 10))
+        _make_cat_selector(cat_row, self.v_cat, bg=SURFACE_CARD).pack(side="left")
+
+        # Optional trade figures 2x2 grid
+        tf = card_frame(card, inset=True, padx=10, pady=8)
+        tf.pack(fill="x", pady=(0, 6))
+        label(tf, "Optional trade figures", bg=SURFACE_INSET, fg=MUTED, font=ui_font(8, bold=True)).grid(
+            row=0, column=0, columnspan=4, sticky="w", pady=(0, 6)
+        )
+        tf.grid_columnconfigure(1, weight=1)
+        tf.grid_columnconfigure(3, weight=1)
+        for idx, (t, v) in enumerate((("Buy Price", self.v_buy), ("Shares", self.v_shares),
+                                      ("Sell Price", self.v_sell), ("Fees", self.v_fees))):
+            r = 1 + (idx // 2)
+            c = (idx % 2) * 2
+            label(tf, t, bg=SURFACE_INSET, fg=FG_SECONDARY, font=ui_font(8)).grid(
+                row=r, column=c, sticky="w", padx=(0 if c == 0 else 12, 6), pady=3
+            )
+            te = styled_entry(tf, v, 12, mono=True, font=mono_font(9, master=self))
+            te.grid(row=r, column=c + 1, sticky="ew", pady=3)
+            te.bind("<Return>", self._on_trade_return)
+
+        self.err = label(
+            card,
+            "",
+            bg=SURFACE_CARD,
+            fg=RED,
+            font=ui_font(8),
+            wraplength=415,
+            justify="left",
+        )
+        self.err.pack(fill="x", pady=(2, 0))
         self.bind("<Escape>", self._on_escape)
         self.bind("<Destroy>", self._on_destroy)
+        self._bind_wheel_recursive(self)
         e.focus_set()
         q_init = str(initial_query or "").strip().upper()
         if q_init and not self._closed:
             self._suppress_search = True
             try:
                 self.v_sym.set(q_init)
+                self._last_sym_val = self.v_sym.get()
                 for item in self._local_search(q_init, limit=4):
                     if item.symbol.upper() == q_init:
                         clean_name = (item.name or "").strip()
@@ -2066,6 +2905,46 @@ class AddStockPanel(tk.Frame):
     def cleanup(self) -> None:
         self._closed = True
         self._cancel_search_timer()
+        self._cancel_focus_out_timer()
+        trace_id = getattr(self, "_sym_trace_id", None)
+        if trace_id is not None:
+            self._sym_trace_id = None
+            try:
+                self.v_sym.trace_remove("write", trace_id)
+            except Exception:
+                pass
+
+    def _cancel_focus_out_timer(self) -> None:
+        job = getattr(self, "_focus_out_job", None)
+        if job is not None:
+            self._focus_out_job = None
+            try:
+                self.after_cancel(job)
+            except tk.TclError:
+                pass
+
+    def _schedule_focus_out_hide(self) -> None:
+        self._cancel_focus_out_timer()
+        if self._closed or not self.winfo_exists() or not self._sugg_visible:
+            return
+        try:
+            self._focus_out_job = self.after(150, self._on_focus_out_hide)
+        except tk.TclError:
+            self._focus_out_job = None
+
+    def _on_focus_out_hide(self) -> None:
+        self._focus_out_job = None
+        if self._closed or not self.winfo_exists():
+            return
+        self._hide_suggestions()
+
+    def _on_trade_return(self, _ev=None) -> str:
+        cur_sym = self.v_sym.get().strip().upper()
+        if cur_sym and self._checked == cur_sym:
+            self._add()
+        else:
+            self._check()
+        return "break"
 
     def _close(self) -> None:
         if self._closed:
@@ -2076,7 +2955,70 @@ class AddStockPanel(tk.Frame):
         elif self.winfo_exists():
             self.destroy()
 
+    def _bind_wheel_recursive(self, widget: tk.Misc) -> None:
+        try:
+            widget.bind("<MouseWheel>", self.on_mousewheel, add="+")
+            for ch in widget.winfo_children():
+                self._bind_wheel_recursive(ch)
+        except tk.TclError:
+            pass
+
+    def _on_scroll_configure(self, _ev=None) -> None:
+        self.sync_scroll_viewport()
+
+    def sync_scroll_viewport(self, max_body_h: Optional[int] = None) -> None:
+        if max_body_h is not None:
+            self._max_body_h = max(120, int(max_body_h))
+        if self._closed or not hasattr(self, "_canvas") or not self._canvas.winfo_exists():
+            return
+        try:
+            card = getattr(self, "_card", None)
+            if card is None or not card.winfo_exists():
+                return
+            card.update_idletasks()
+            req_w = max(1, int(card.winfo_reqwidth()))
+            req_h = max(1, int(card.winfo_reqheight()))
+            alloc_w = int(self._canvas.winfo_width() or 0)
+            alloc_h = int(self._canvas.winfo_height() or 0)
+            win_w = alloc_w if alloc_w > 1 else req_w
+            vis_h = alloc_h if alloc_h > 1 else (
+                min(req_h, self._max_body_h) if self._max_body_h is not None else req_h
+            )
+            inner_h = max(vis_h, req_h) if self._show_header_back else req_h
+            self._canvas.itemconfigure(self._scroll_win_id, width=win_w, height=inner_h)
+            self._canvas.configure(scrollregion=(0, 0, win_w, max(inner_h, req_h)))
+            need_sb = (req_h > vis_h + 1) if alloc_h > 1 else (
+                self._max_body_h is not None and req_h > self._max_body_h
+            )
+            if alloc_h <= 1:
+                self._canvas.config(width=win_w, height=vis_h)
+            if need_sb:
+                if not self._scroll_needed:
+                    self._scroll_needed = True
+                    self._scrollbar.pack(side="right", fill="y")
+            else:
+                if self._scroll_needed:
+                    self._scroll_needed = False
+                    self._scrollbar.pack_forget()
+                self._canvas.yview_moveto(0.0)
+        except tk.TclError:
+            pass
+
+    def on_mousewheel(self, e) -> str:
+        delta = int(getattr(e, "delta", 0) or 0)
+        if not delta or self._closed or not hasattr(self, "_canvas") or not self._canvas.winfo_exists():
+            return "break"
+        try:
+            if not self._scroll_needed:
+                return "break"
+            steps = int(-delta / 120) or (-1 if delta > 0 else 1)
+            self._canvas.yview_scroll(steps * 2, "units")
+        except tk.TclError:
+            pass
+        return "break"
+
     def _notify_size_change(self) -> None:
+        self.sync_scroll_viewport()
         if not self._closed and callable(self._on_size_change):
             self._on_size_change()
 
@@ -2107,10 +3049,24 @@ class AddStockPanel(tk.Frame):
         self.handle_escape()
         return "break"
 
+    def _on_sym_var_write(self, *_a) -> None:
+        if self._closed or self._suppress_search or not self.winfo_exists():
+            return
+        val = self.v_sym.get()
+        if val == self._last_sym_val:
+            return
+        self._last_sym_val = val
+        self._invalidate()
+        self._on_query_changed()
+
     def _on_sym_key_release(self, ev=None):
         keysym = getattr(ev, "keysym", "") if ev is not None else ""
         if keysym in _NAV_IGNORE_KEYSYMS:
             return
+        val = self.v_sym.get()
+        if val == self._last_sym_val:
+            return
+        self._last_sym_val = val
         self._invalidate()
         self._on_query_changed()
 
@@ -2206,6 +3162,7 @@ class AddStockPanel(tk.Frame):
         self._render_suggestions(list(items), preserve_symbol=prev_sym)
 
     def _hide_suggestions(self) -> None:
+        self._cancel_focus_out_timer()
         was_visible = self._sugg_visible
         self._suggestions = []
         self._sugg_rows = []
@@ -2213,7 +3170,7 @@ class AddStockPanel(tk.Frame):
         self._sugg_visible = False
         try:
             if hasattr(self, "_sugg_frame") and self._sugg_frame.winfo_exists():
-                self._sugg_frame.grid_remove()
+                self._sugg_frame.pack_forget()
         except tk.TclError:
             pass
         if was_visible:
@@ -2264,7 +3221,7 @@ class AddStockPanel(tk.Frame):
                 anchor="w",
                 bg=_SUGG_ROW_BG,
                 fg=MUTED if exists else FG,
-                font=("Consolas", 9, "bold"),
+                font=mono_font(9, bold=True, master=self),
                 cursor="hand2",
             )
             lbl_sym.pack(side="left")
@@ -2273,8 +3230,8 @@ class AddStockPanel(tk.Frame):
                 text=_truncate_text(item.name or item.symbol, 26),
                 anchor="w",
                 bg=_SUGG_ROW_BG,
-                fg=MUTED if exists else FG,
-                font=("Segoe UI", 9),
+                fg=MUTED if exists else FG_SECONDARY,
+                font=ui_font(9),
                 cursor="hand2",
             )
             lbl_name.pack(side="left", fill="x", expand=True, padx=(4, 6))
@@ -2285,7 +3242,7 @@ class AddStockPanel(tk.Frame):
                 anchor="e",
                 bg=_SUGG_ROW_BG,
                 fg=AMBER if exists else MUTED,
-                font=("Segoe UI", 8),
+                font=ui_font(8),
                 cursor="hand2",
             )
             lbl_right.pack(side="right")
@@ -2294,10 +3251,11 @@ class AddStockPanel(tk.Frame):
             for target in (row, *widgets):
                 target.bind("<Enter>", lambda _e, idx=i: self._set_sugg_highlight(idx))
                 target.bind("<Button-1>", lambda _e, it=item: self._select_suggestion_click(it))
+                target.bind("<MouseWheel>", self.on_mousewheel, add="+")
             self._sugg_rows.append((row, widgets, item))
 
         self._sugg_visible = True
-        self._sugg_frame.grid()
+        self._sugg_frame.pack(fill="x", pady=(3, 0), before=self.lbl_status)
         if highlight_idx >= 0:
             self._set_sugg_highlight(highlight_idx)
         else:
@@ -2305,16 +3263,19 @@ class AddStockPanel(tk.Frame):
         self._notify_size_change()
 
     def _select_suggestion_click(self, item: SymbolSuggestion):
+        self._cancel_focus_out_timer()
         self._select_suggestion(item)
         return "break"
 
     def _select_suggestion(self, item: SymbolSuggestion) -> None:
         self._cancel_search_timer()
+        self._cancel_focus_out_timer()
         self._search_seq += 1
         self._hide_suggestions()
         self._suppress_search = True
         try:
             self.v_sym.set(item.symbol)
+            self._last_sym_val = self.v_sym.get()
             self._invalidate()
             cur_nick = self.v_nick.get().strip()
             clean_name = (item.name or "").strip()
@@ -2328,6 +3289,13 @@ class AddStockPanel(tk.Frame):
 
     def _invalidate(self):
         cur_sym = self.v_sym.get().strip().upper()
+        if (self._checking or self._resolving_name) and cur_sym != self._checking_sym:
+            self._check_seq += 1
+            self._checking = False
+            self._resolving_name = False
+            self._checking_sym = ""
+            if self.lbl_status.cget("text") in ("Checking…", "Searching…"):
+                self.lbl_status.config(text="", fg=MUTED)
         if self._auto_nick and cur_sym != self._auto_nick_sym:
             if self.v_nick.get().strip() == self._auto_nick:
                 self.v_nick.set("")
@@ -2363,6 +3331,7 @@ class AddStockPanel(tk.Frame):
         self._suppress_search = True
         try:
             self.v_sym.set(item.symbol)
+            self._last_sym_val = self.v_sym.get()
             self._invalidate()
             cur_nick = self.v_nick.get().strip()
             clean_name = (item.name or "").strip()
@@ -2387,7 +3356,11 @@ class AddStockPanel(tk.Frame):
             norm = normalize_us_symbol(raw)
             if norm:
                 raw = norm
-                self.v_sym.set(raw)
+                self._suppress_search = True
+                try:
+                    self.v_sym.set(raw)
+                finally:
+                    self._suppress_search = False
 
         target_key = raw.upper()
         if (self._checking or self._resolving_name) and self._checking_sym == target_key:
@@ -2421,7 +3394,11 @@ class AddStockPanel(tk.Frame):
                 return
 
         sym = raw.upper()
-        self.v_sym.set(sym)
+        self._suppress_search = True
+        try:
+            self.v_sym.set(sym)
+        finally:
+            self._suppress_search = False
         self._check_resolved_symbol(sym)
 
     def _on_name_resolved(self, raw: str, items, exc, seq: Optional[int] = None) -> None:
@@ -2518,8 +3495,11 @@ class AddStockPanel(tk.Frame):
         except ArithmeticError:
             self.err.config(text="Check the numbers you entered.")
             return
-        self._close()
+        self.cleanup()
         self.on_added(sym)
+        if self.winfo_exists():
+            self._closed = False
+            self._close()
 
 
 _ADD_PANEL_MUTABLE = frozenset({
@@ -2534,8 +3514,9 @@ class AddStockDialog(tk.Toplevel):
     """Thin backwards-compatible Toplevel wrapper around AddStockPanel."""
 
     def __init__(self, master, ctrl, on_added: Callable[[str], None], initial_query: str = ""):
-        super().__init__(master, bg=BG)
+        super().__init__(master, bg=SURFACE_SHELL)
         self._closed = False
+        self.configure(highlightthickness=1, highlightbackground=BORDER, highlightcolor=BORDER)
         self._panel = AddStockPanel(
             self,
             ctrl,

@@ -3,6 +3,7 @@ interactive panel). Everything it shows comes from AppController."""
 from __future__ import annotations
 
 import math
+import re
 import time
 import tkinter as tk
 import tkinter.font as tkfont
@@ -10,8 +11,62 @@ from tkinter import messagebox
 from typing import Callable, Optional
 
 from ui.calendar_panel import CalendarPanel, CalendarPopoutWindow
-from ui.common import (ACCENT, AMBER, BG, BG2, BTN, DIM, FG, GREEN, GREY,
-                       MUTED, RED, TRANSPARENT_KEY, StockRowPopover, button, label)
+from ui.common import (
+    ACCENT,
+    ACCENT_ACTIVE_BG,
+    ACCENT_BTN,
+    ACCENT_BTN_HOVER,
+    ACCENT_FG,
+    ACCENT_PILL_BG,
+    ACCENT_PILL_BORDER,
+    AMBER,
+    AMBER_PILL_BG,
+    AMBER_PILL_BORDER,
+    AMBER_SOLID,
+    BG,
+    BG2,
+    BORDER,
+    BORDER_CTRL,
+    BORDER_INSET,
+    BORDER_QUIET,
+    CLOSED_SILVER,
+    DIM,
+    FG,
+    FG_SECONDARY,
+    FG_SUBTLE,
+    FG_WHITE,
+    GREEN,
+    GREEN_PILL_BG,
+    GREEN_PILL_BORDER,
+    GREEN_SOLID,
+    GREEN_TICK_BG,
+    GREY,
+    MUTED,
+    RED,
+    RED_PILL_BG,
+    RED_PILL_BORDER,
+    RED_SOLID,
+    SURFACE_CARD,
+    SURFACE_CTRL,
+    SURFACE_DOCK,
+    SURFACE_HOVER,
+    SURFACE_INSET,
+    SURFACE_QUIET,
+    SURFACE_SHELL,
+    TRANSPARENT_KEY,
+    UI_FONT,
+    StockRowPopover,
+    badge_label,
+    button,
+    divider,
+    format_day_range_info,
+    label,
+    mono_font,
+    pill_button,
+    resolve_mono_family,
+    ui_font,
+)
+from ui.icons import get_icon
 from ui.editor import (AddStockDialog, AddStockPanel, AlertDialog, AlertEditorPanel,
                        ChoiceDialog, StockEditor)
 from ui.help import HelpDialog, HelpPanel
@@ -27,21 +82,50 @@ except ImportError:
 
 # "monitor" is optional: None = stay on the monitor the widget is on, "primary", or a 0-based index
 # (0 = primary, then left-to-right). It is ignored when pos_x/pos_y are set.
+def _ctrl_header(ctrl, now, strip):
+    try:
+        return ctrl.header(now, strip=strip)
+    except TypeError:
+        return ctrl.header(now)
+
+
 DEFAULT_LOOK = {"anchor": "top-right", "margin_x": 24, "margin_y": 24, "pos_x": None, "pos_y": None,
                 "monitor": None, "click_through": False,
-                "font": "Segoe UI", "size": 11, "text_color": "#FFFFFF", "shadow_color": "#000000",
-                "shadow_offset": 0, "background_mode": "panel", "panel_color": "#202020",
-                "opacity": 0.92, "padding": 10}
-COLORS = {"up": GREEN, "down": RED, "neutral": GREY, "amber": AMBER, "dim": DIM}
-CLOSED_FG = "#B8BFC9"                           # uniform crisp silver for closed PH/RH/AH & tickers
+                "font": UI_FONT, "size": 11, "text_color": "#FFFFFF", "shadow_color": "#000000",
+                "shadow_offset": 0, "background_mode": "panel", "panel_color": SURFACE_SHELL,
+                "opacity": 0.92, "padding": 12}
+TRANSPARENT_HIT_BG = "#0D1017"                  # non-colorkey dark hit surface for clickable transparent mode
+CLOSED_FG = CLOSED_SILVER                       # uniform crisp silver for closed PH/RH/AH & tickers
 CLOSED_GREEN = "#5A9E74"                        # muted off-hours gain color when market is closed
 CLOSED_RED = "#B56A6A"                          # muted off-hours loss color when market is closed
 DIM_DOT_COLORS = {"green": "#1E5631", "amber": "#785116", "red": "#6E1D1D"}
-FLASH_BG = "#4B5563"
+FLASH_BG = AMBER_PILL_BG
 TICK_FLASH_MS = 700
-TICK_FLASH_UP = "#4ADE80"
-TICK_FLASH_DOWN = "#F87171"
-ROW_HOVER_BG = "#343438"
+TICK_FLASH_UP = GREEN
+TICK_FLASH_DOWN = RED
+TICK_DOWN_BG = "#231216"
+TICK_UP_INSET_BG = "#0C1511"
+TICK_UP_INSET_BORDER = "#1B3A2B"
+TICK_DOWN_INSET_BG = "#1A0D10"
+TICK_DOWN_INSET_BORDER = "#4C1D24"
+HUD_WIDTH = 680
+HUD_PAD = 12
+HUD_GRID_GAP = 10
+HUD_CARD_H = 76
+HUD_DOCK_H = 40
+BENTO_RAIL_COLORS = {"HOLD": ACCENT, "BUY": GREEN_SOLID, "SELL": RED_SOLID, "WATCH": "#2D3340"}
+BENTO_CAT_PILLS = {
+    "HOLD": (ACCENT_PILL_BG, ACCENT_FG, ACCENT_PILL_BORDER),
+    "BUY": (GREEN_PILL_BG, GREEN, GREEN_PILL_BORDER),
+    "SELL": (RED_PILL_BG, RED, RED_PILL_BORDER),
+}
+PROBLEM_ICON_MAP = {
+    "offline": "wifi_off",
+    "server_down": "cloud_off",
+    "key_invalid": "key",
+    "rate_limited": "clock",
+}
+ROW_HOVER_BG = SURFACE_HOVER
 DRAG_CARD_BG = "#253042"
 DRAG_SLOT_BG = "#14161A"
 DRAG_SLOT_BORDER = "#334155"
@@ -51,9 +135,13 @@ GRIP_DOT_HOVER = "#D1D5DB"
 GRIP_DOT_ACTIVE = "#60A5FA"
 DRAG_THRESHOLD_GRIP_PX = 3
 DRAG_THRESHOLD_ROW_PX = 6
-TOGGLE_W, TOGGLE_H, TOGGLE_GAP = 32, 16, 12      # Mini Tracker switch (far right of the header)
-TOGGLE_OFF = {"track": BG2, "outline": MUTED, "thumb": FG, "thumb_outline": ""}
+TOGGLE_W, TOGGLE_H = 28, 14                     # Mini Tracker switch (bottom utility dock)
+TOGGLE_OFF = {"track": BG2, "outline": BORDER_CTRL, "thumb": MUTED, "thumb_outline": ""}
 TOGGLE_ON = {"track": ACCENT, "outline": ACCENT, "thumb": "#FFFFFF", "thumb_outline": ""}
+WORKSPACE_W = 680
+WORKSPACE_H = 580
+WORKSPACE_MAX_W_RATIO = 0.92
+WORKSPACE_MAX_H_RATIO = 0.88
 IDLE_EDIT_S = 60
 HEARTBEAT_MIN_PULSE_GAP_S = 4.0
 # Intentional: AlertInboxDialog is excluded from _EDIT_DIALOG_TYPES so exiting Edit Mode
@@ -85,6 +173,8 @@ def merged_look(cfg_look: dict) -> dict:
     if "time_font" in raw or "time_format" in raw:
         for k in ("background_mode", "panel_color", "shadow_offset", "padding"):
             look[k] = DEFAULT_LOOK[k]
+    if str(look.get("panel_color", "")).upper() == "#202020":
+        look["panel_color"] = SURFACE_SHELL
     return look
 
 
@@ -105,11 +195,46 @@ def _style_grip_canvas(grip: tk.Canvas, bg: str, dot_color: str) -> None:
         pass
 
 
+def _fit_text(font_obj: tkfont.Font, text: str, max_px: int) -> str:
+    """Truncate `text` with ellipsis so its measured pixel width fits within `max_px`."""
+    s = " ".join(str(text or "").split())
+    if not s or max_px < 18:
+        return ""
+    if font_obj.measure(s) <= max_px:
+        return s
+    ell = "…"
+    lo, hi = 1, len(s)
+    best = ""
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        cand = s[:mid].rstrip() + ell
+        if font_obj.measure(cand) <= max_px:
+            best = cand
+            lo = mid + 1
+        else:
+            hi = mid - 1
+    return best
+
+
+def _fmt_price_cell(raw: str) -> str:
+    s = str(raw or "—").strip()
+    if not s or s in ("—", "--"):
+        return "—"
+    return s if s.startswith("$") else (f"${s}" if s[0].isdigit() else s)
+
+
 class EditPanel(tk.Frame):
-    """Header buttons, the stock list (one row open at a time) and the expanded section."""
+    """Command Bento edit workspace: dock toolbar, session strip, compact stock rows, utility footer."""
+
+    _COL_SYM_W = 6
+    _COL_PRICE_W = 11
+    _COL_SESS_W = 2
+    _COL_CHG_W = 18
+    _CAT_WRAP_W = 48
+    _ALERT_WRAP_W = 62
 
     def __init__(self, view: "WidgetView"):
-        super().__init__(view.root, bg=BG)
+        super().__init__(view.root, bg=SURFACE_SHELL)
         self.view, self.ctrl = view, view.ctrl
         self.open_symbol = None
         self.editor = None
@@ -118,7 +243,10 @@ class EditPanel(tk.Frame):
         self._help_dlg = None
         self._rows: dict = {}
         self._row_bars: dict[str, tuple[tk.Frame, tk.Canvas]] = {}
+        self._row_widgets: dict[str, dict] = {}
         self._row_order: list[str] = []
+        self._icon_refs: list[tk.PhotoImage] = []
+        self._prob_icon_refs: list[tk.PhotoImage] = []
         self._hover_symbol: str | None = None
         self._press_symbol: str | None = None
         self._press_y_root: float = 0.0
@@ -129,11 +257,11 @@ class EditPanel(tk.Frame):
         self._drag_start_idx: int = -1
         self._drag_target_idx: int = -1
         self._live_order: list[str] = []
-        self._drag_row_h: int = 28
-        self._drag_step: int = 30
-        self._drag_inner_w: int = 660
+        self._drag_row_h: int = 34
+        self._drag_step: int = 38
+        self._drag_inner_w: int = 636
         self._drag_total_h: int = 0
-        self._drag_grab_offset_y: float = 14.0
+        self._drag_grab_offset_y: float = 17.0
         self._drag_last_y_root: float = 0.0
         self._row_cur_y: dict[str, float] = {}
         self._row_target_y: dict[str, float] = {}
@@ -142,58 +270,234 @@ class EditPanel(tk.Frame):
         self._drag_ghost: tk.Frame | None = None
         self._anim_job: str | None = None
         self._resize_job = None
-        top = tk.Frame(self, bg=BG)
-        top.pack(fill="x", padx=10, pady=(10, 4))
-        button(top, "+ Add stock", self._add, bg="#3B82F6").pack(side="left")
-        self.btn_mute = button(top, "", self._mute)
-        self.btn_mute.pack(side="left", padx=6)
-        self.btn_mini = button(top, "Mini Tracker", view.toggle_mini, bg=ACCENT if view.mini_open else BTN)
-        self.btn_mini.pack(side="left", padx=6)
+        self._warns_text: str = ""
+
+        self._f_sym = tkfont.Font(self, family=UI_FONT, size=9, weight="bold")
+        self._f_name = tkfont.Font(self, family=UI_FONT, size=8)
+        self._f_price = tkfont.Font(self, family=resolve_mono_family(self), size=9, weight="bold")
+        self._f_sess = tkfont.Font(self, family=resolve_mono_family(self), size=7, weight="bold")
+        self._f_chg = tkfont.Font(self, family=resolve_mono_family(self), size=8)
+        self._f_pill = tkfont.Font(self, family=UI_FONT, size=7, weight="bold")
+        self._f_btn = ui_font(9, bold=True)
+        self._f_clock = mono_font(9, master=self)
+
+        self._ico_plus = get_icon("plus", tone="white", size=12, master=self)
+        self._ico_vol_on = get_icon("volume_2", tone="secondary", size=12, master=self)
+        self._ico_vol_off = get_icon("volume_x", tone="amber", size=12, master=self)
+        self._ico_layers = get_icon("layers", tone="secondary", size=12, master=self)
+        self._ico_layers_on = get_icon("layers", tone="accent_fg", size=12, master=self)
+        self._ico_eye_off = get_icon("eye_off", tone="secondary", size=12, master=self)
+        self._ico_bell = get_icon("bell", tone="secondary", size=12, master=self)
+        self._ico_bell_amber = get_icon("bell", tone="amber", size=12, master=self)
+        self._ico_x = get_icon("x", tone="red", size=12, master=self)
+        self._ico_settings = get_icon("settings", tone="secondary", size=12, master=self)
+        self._ico_move = get_icon("move", tone="secondary", size=12, master=self)
+        self._ico_rotate = get_icon("rotate_ccw", tone="secondary", size=12, master=self)
+        self._ico_help = get_icon("help", tone="secondary", size=12, master=self)
+        self._ico_refresh = get_icon("refresh", tone="secondary", size=12, master=self)
+        self._ico_sun = get_icon("sun", tone="amber", size=14, master=self)
+        self._ico_sun_ext = get_icon("sun", tone="accent_fg", size=14, master=self)
+        self._ico_moon = get_icon("moon", tone="muted", size=14, master=self)
+        self._ico_chev = get_icon("chevron_right", tone="muted", size=12, master=self)
+        self._ico_chev_active = get_icon("chevron_right", tone="accent_fg", size=12, master=self)
+        self._icon_refs.extend((
+            self._ico_plus, self._ico_vol_on, self._ico_vol_off, self._ico_layers,
+            self._ico_layers_on, self._ico_eye_off, self._ico_bell, self._ico_bell_amber,
+            self._ico_x, self._ico_settings, self._ico_move, self._ico_rotate,
+            self._ico_help, self._ico_refresh, self._ico_sun, self._ico_sun_ext,
+            self._ico_moon, self._ico_chev, self._ico_chev_active,
+        ))
+
+        # 1. Top Command Bento toolbar (SURFACE_DOCK + 1px BORDER divider)
+        # Keep `top` as winfo_children()[0] and `Exit edit mode` as top.winfo_children()[-1].
+        top = tk.Frame(self, bg=SURFACE_DOCK, padx=10, pady=8)
+        top.pack(fill="x")
+        self.btn_add = pill_button(
+            top, "Add stock", self._add, primary=True, image=self._ico_plus,
+            padx=9, pady=4, font=self._f_btn,
+        )
+        self.btn_add.pack(side="left")
+        self.btn_mute = self._make_toned_btn(
+            top, "Mute", self._mute, self._ico_vol_on, padx=8, pady=4,
+        )
+        self.btn_mute.pack(side="left", padx=(5, 0))
+        self.btn_mini = pill_button(
+            top, "Mini", view.toggle_mini, active=view.mini_open,
+            image=self._ico_layers_on if view.mini_open else self._ico_layers,
+            padx=8, pady=4, font=self._f_btn,
+        )
+        self.btn_mini.pack(side="left", padx=(5, 0))
         # Intentional: EditPanel Hide shares instant panic Privacy Hide (no unsaved-edits prompt).
-        self.btn_hide = button(top, "Hide", view.toggle_hidden)
-        self.btn_hide.pack(side="left", padx=6)
+        self.btn_hide = pill_button(
+            top, "Hide", view.toggle_hidden, image=self._ico_eye_off,
+            padx=8, pady=4, font=self._f_btn,
+        )
+        self.btn_hide.pack(side="left", padx=(5, 0))
         self._hide_tip_win: tk.Toplevel | None = None
         self._hide_tip_lbl: tk.Label | None = None
-        self.btn_hide.bind("<Enter>", self._show_hide_tip)
-        self.btn_hide.bind("<Leave>", self._hide_hide_tip)
-        self.btn_hide.bind("<ButtonPress>", self._hide_hide_tip)
-        self.btn_alerts = button(top, "Alerts", view.open_alert_inbox)
-        self.btn_alerts.pack(side="left", padx=6)
-        button(top, "Quit", view._on_quit_click, bg="#7F1D1D").pack(side="right")
-        button(top, "Exit edit mode", view.exit_edit).pack(side="right", padx=6)
-        self.lbl_head = label(self, "", fg=MUTED)
-        self.lbl_head.pack(fill="x", padx=12)
-        self.lbl_warn = label(self, "", fg=AMBER, wraplength=640, justify="left")
-        self.lbl_warn.pack(fill="x", padx=12)
-        bottom = tk.Frame(self, bg=BG)
-        bottom.pack(side="bottom", fill="x", padx=10, pady=(0, 8))
-        self.btn_settings = button(bottom, "⚙ Settings", self._open_settings)
+        self.btn_hide.bind("<Enter>", self._show_hide_tip, add="+")
+        self.btn_hide.bind("<Leave>", self._hide_hide_tip, add="+")
+        self.btn_hide.bind("<ButtonPress>", self._hide_hide_tip, add="+")
+        self.btn_alerts = self._make_toned_btn(
+            top, "Alerts", view.open_alert_inbox, self._ico_bell, padx=8, pady=4,
+        )
+        self.btn_alerts.pack(side="left", padx=(5, 0))
+        # Pack Quit first (far right), Exit edit mode last (just left of Quit & top.winfo_children()[-1]).
+        self.btn_quit = pill_button(
+            top, "Quit", view._on_quit_click, danger=True, image=self._ico_x,
+            padx=8, pady=4, font=self._f_btn,
+        )
+        self.btn_quit.pack(side="right")
+        self.btn_exit = pill_button(
+            top, "Exit edit mode", view.exit_edit,
+            padx=9, pady=3, font=self._f_btn,
+        )
+        self.btn_exit.pack(side="right", padx=(0, 5))
+        divider(self, color=BORDER).pack(fill="x")
+
+        # 2. Session / clock sub-header strip (SURFACE_INSET + BORDER_INSET)
+        self._sub_bar = tk.Frame(
+            self,
+            bg=SURFACE_INSET,
+            highlightthickness=1,
+            highlightbackground=BORDER_INSET,
+            highlightcolor=BORDER_INSET,
+            padx=10,
+            pady=5,
+        )
+        self._sub_bar.pack(fill="x", padx=10, pady=(7, 3))
+        self.lbl_session_ico = tk.Label(self._sub_bar, image=self._ico_sun, bg=SURFACE_INSET, bd=0)
+        self.lbl_session_ico.pack(side="left", padx=(0, 6))
+        self.lbl_head = label(
+            self._sub_bar, "", fg=FG_SECONDARY, bg=SURFACE_INSET, font=ui_font(9, bold=True),
+        )
+        self.lbl_head.pack(side="left")
+        self._head_prob_frame = tk.Frame(self._sub_bar, bg=SURFACE_INSET)
+        self._head_prob_frame.pack(side="left", padx=(8, 0))
+        self.lbl_clocks = label(
+            self._sub_bar, "", fg=MUTED, bg=SURFACE_INSET, font=self._f_clock, anchor="e",
+        )
+        self.lbl_clocks.pack(side="right")
+
+        self.lbl_warn = label(
+            self, "", fg=AMBER, bg=SURFACE_SHELL, font=ui_font(8), wraplength=640, justify="left",
+        )
+
+        # 4. Bottom utility footer (pack before expanding wrap so it stays pinned)
+        bottom = tk.Frame(self, bg=SURFACE_DOCK, padx=10, pady=7)
+        bottom.pack(side="bottom", fill="x")
+        divider(self, color=BORDER).pack(side="bottom", fill="x")
+        self.btn_settings = pill_button(
+            bottom, "Settings", self._open_settings, image=self._ico_settings,
+            padx=9, pady=4, font=self._f_btn,
+        )
         self.btn_settings.pack(side="left")
-        self.btn_move = button(bottom, "✥ Move", view.enter_move_mode)
+        self.btn_move = pill_button(
+            bottom, "Move", view.enter_move_mode, image=self._ico_move,
+            padx=9, pady=4, font=self._f_btn,
+        )
         self.btn_move.pack(side="left", padx=(6, 0))
-        self.btn_reset_pos = button(bottom, "Reset position", view.reset_position)
+        self.btn_reset_pos = pill_button(
+            bottom, "Reset position", view.reset_position, image=self._ico_rotate,
+            padx=9, pady=4, font=self._f_btn,
+        )
         self.btn_reset_pos.pack(side="left", padx=(6, 0))
         self._restart_tip_win: tk.Toplevel | None = None
         self._restart_tip_lbl: tk.Label | None = None
-        self.btn_restart = button(bottom, "↻", view._on_restart_click)
-        self.btn_restart.config(padx=8)
+        self.btn_restart = pill_button(
+            bottom, "Restart", view._on_restart_click, image=self._ico_refresh,
+            padx=9, pady=4, font=self._f_btn,
+        )
         self.btn_restart.pack(side="right")
-        self.btn_restart.bind("<Enter>", self._show_restart_tip)
-        self.btn_restart.bind("<Leave>", self._hide_restart_tip)
-        self.btn_help = button(bottom, "? Help", self._open_help)
+        self.btn_restart.bind("<Enter>", self._show_restart_tip, add="+")
+        self.btn_restart.bind("<Leave>", self._hide_restart_tip, add="+")
+        self.btn_help = pill_button(
+            bottom, "Help", self._open_help, image=self._ico_help,
+            padx=9, pady=4, font=self._f_btn,
+        )
         self.btn_help.pack(side="right", padx=(0, 6))
-        wrap = tk.Frame(self, bg=BG)
-        wrap.pack(fill="both", expand=True, padx=6, pady=6)
-        self.canvas = tk.Canvas(wrap, bg=BG, highlightthickness=0, width=660, height=100)
+
+        # 3. Scrollable stock list canvas
+        wrap = tk.Frame(self, bg=SURFACE_SHELL)
+        wrap.pack(fill="both", expand=True, padx=10, pady=(2, 6))
+        self.canvas = tk.Canvas(wrap, bg=SURFACE_SHELL, highlightthickness=0, bd=0, width=636, height=100)
         self.sb = tk.Scrollbar(wrap, orient="vertical", command=self.canvas.yview)
         self.canvas.configure(yscrollcommand=self.sb.set)
-        self.inner = tk.Frame(self.canvas, bg=BG)
+        self.inner = tk.Frame(self.canvas, bg=SURFACE_SHELL)
         self._inner_win_id = self.canvas.create_window((0, 0), window=self.inner, anchor="nw")
         self.canvas.pack(side="left", fill="both", expand=True)
         self.sb.pack(side="right", fill="y")
-        self.inner.bind("<Configure>", lambda e: self.canvas.configure(scrollregion=self.canvas.bbox("all")))
+        self.inner.bind("<Configure>", lambda _e: self.canvas.configure(scrollregion=self.canvas.bbox("all")))
+        self.canvas.bind("<Configure>", self._on_canvas_configure, add="+")
         self._wheel_bind_id = self.view.root.bind("<MouseWheel>", self._wheel, add="+")
         self.rebuild()
+
+    def _make_toned_btn(self, parent, text: str, cmd: Callable, image, *, padx: int = 8, pady: int = 4) -> tk.Button:
+        btn = tk.Button(
+            parent,
+            text=text,
+            image=image,
+            compound="left",
+            command=cmd,
+            bg=SURFACE_CTRL,
+            fg=FG_SECONDARY,
+            activebackground=SURFACE_HOVER,
+            activeforeground=FG_WHITE,
+            relief="flat",
+            bd=0,
+            highlightthickness=1,
+            highlightbackground=BORDER_CTRL,
+            highlightcolor=BORDER_CTRL,
+            padx=padx,
+            pady=pady,
+            font=self._f_btn,
+            cursor="hand2",
+        )
+        btn._icon_ref = image
+        btn._tone_spec = (SURFACE_CTRL, FG_SECONDARY, SURFACE_HOVER, BORDER_CTRL)
+
+        def _on_enter(_e=None):
+            try:
+                _b, _f, h_bg, _br = btn._tone_spec
+                btn.config(bg=h_bg, fg=FG_WHITE)
+            except tk.TclError:
+                pass
+
+        def _on_leave(_e=None):
+            try:
+                b_bg, b_fg, _h, b_br = btn._tone_spec
+                btn.config(bg=b_bg, fg=b_fg, highlightbackground=b_br, highlightcolor=b_br)
+            except tk.TclError:
+                pass
+
+        btn.bind("<Enter>", _on_enter, add="+")
+        btn.bind("<Leave>", _on_leave, add="+")
+        return btn
+
+    @staticmethod
+    def _set_btn_tone(btn: tk.Button, *, text: str, image, bg: str, fg: str, hover_bg: str, border: str) -> None:
+        btn._tone_spec = (bg, fg, hover_bg, border)
+        btn._icon_ref = image
+        try:
+            btn.config(
+                text=text,
+                image=image,
+                bg=bg,
+                fg=fg,
+                activebackground=hover_bg,
+                highlightbackground=border,
+                highlightcolor=border,
+            )
+        except tk.TclError:
+            pass
+
+    def _on_canvas_configure(self, event) -> None:
+        try:
+            w = max(240, int(getattr(event, "width", 0) or 0))
+            if w > 0:
+                self.canvas.itemconfigure(self._inner_win_id, width=w)
+        except tk.TclError:
+            pass
 
     def destroy(self):
         self._cleanup_reorder(restore_pack=False)
@@ -238,6 +542,8 @@ class EditPanel(tk.Frame):
                 except tk.TclError:
                     pass
                 setattr(self, attr, None)
+        self._prob_icon_refs.clear()
+        self._icon_refs.clear()
         super().destroy()
 
     def _show_button_tip(self, btn: tk.Misc, win_attr: str, lbl_attr: str, text: str, event=None) -> None:
@@ -248,6 +554,7 @@ class EditPanel(tk.Frame):
             tip_lbl = getattr(self, lbl_attr, None)
             if tip_win is None or not tip_win.winfo_exists():
                 tip_win = tk.Toplevel(self.view.root, bg="#111827", bd=1, relief="solid")
+                tip_win.withdraw()
                 tip_win.overrideredirect(True)
                 try:
                     tip_win.attributes("-topmost", True)
@@ -339,18 +646,45 @@ class EditPanel(tk.Frame):
     def _style_row(self, symbol: str, flashing: set | None = None) -> None:
         if symbol not in self._rows or symbol not in self._row_bars:
             return
-        if flashing and symbol in flashing:
-            row_bg, dot_col = FLASH_BG, FG
+        rw = self._row_widgets.get(symbol, {})
+        cat = str(rw.get("cat", "WATCH") or "WATCH").upper()
+        is_quiet = (cat == "WATCH")
+        is_open = (symbol == self.open_symbol)
+        is_flash = bool(flashing and symbol in flashing)
+        if is_flash:
+            row_bg, row_border, dot_col = FLASH_BG, AMBER_SOLID, FG
+            rail_col = AMBER_SOLID
+        elif is_open and not self._reordering:
+            row_bg, row_border, dot_col = ACCENT_ACTIVE_BG, ACCENT, GRIP_DOT_HOVER
+            rail_col = ACCENT
         elif symbol == self._hover_symbol and not self._reordering:
-            row_bg, dot_col = ROW_HOVER_BG, GRIP_DOT_HOVER
+            row_bg, row_border, dot_col = ROW_HOVER_BG, BORDER_CTRL, GRIP_DOT_HOVER
+            rail_col = BENTO_RAIL_COLORS.get(cat, ACCENT)
+        elif is_quiet:
+            row_bg, row_border, dot_col = SURFACE_QUIET, BORDER_QUIET, GRIP_DOT_IDLE
+            rail_col = BENTO_RAIL_COLORS["WATCH"]
         else:
-            row_bg, dot_col = BG2, GRIP_DOT_IDLE
+            row_bg, row_border, dot_col = SURFACE_CARD, BORDER, BENTO_RAIL_COLORS.get(cat, ACCENT)
+            rail_col = BENTO_RAIL_COLORS.get(cat, ACCENT)
         _, head = self._rows[symbol]
         row_hdr, grip = self._row_bars[symbol]
         try:
-            row_hdr.config(bg=row_bg)
+            row_hdr.config(bg=row_bg, highlightbackground=row_border, highlightcolor=row_border)
             head.config(bg=row_bg)
             _style_grip_canvas(grip, row_bg, dot_col)
+            rail = rw.get("rail")
+            if rail is not None:
+                rail.config(bg=rail_col)
+            for key in ("chev_wrap", "chev", "lbl_name", "lbl_price", "lbl_sess", "lbl_chg", "cat_wrap", "alert_wrap"):
+                w = rw.get(key)
+                if w is not None:
+                    w.config(bg=row_bg)
+            chev = rw.get("chev")
+            if chev is not None:
+                if is_open:
+                    chev.config(image="", text="▼", fg=ACCENT_FG, width=0)
+                else:
+                    chev.config(image=self._ico_chev, text="", width=0)
         except tk.TclError:
             pass
 
@@ -405,14 +739,16 @@ class EditPanel(tk.Frame):
             self._close()
             self.update_idletasks()
         self.update_idletasks()
-        inner_w = max(self.inner.winfo_width(), self.inner.winfo_reqwidth(), 660)
+        canvas_w = int(self.canvas.winfo_width() or 0)
+        inner_w = max(240, canvas_w if canvas_w > 100 else max(self.inner.winfo_width(), 636))
         box0, _ = self._rows[self._row_order[0]]
-        row_h = max(24, int(box0.winfo_height() or box0.winfo_reqheight() or 28))
-        step = row_h + 2
+        row_h = max(30, int(box0.winfo_height() or box0.winfo_reqheight() or 34))
+        step = row_h + 4
         total_h = len(self._row_order) * step
 
         drag_idx = self._row_order.index(symbol)
         drag_box, drag_head = self._rows[symbol]
+        drag_rw = self._row_widgets.get(symbol, {})
         if collapsed_open:
             grab_offset = row_h / 2.0
         else:
@@ -441,7 +777,7 @@ class EditPanel(tk.Frame):
         flashing = self.view.flashing()
         for idx, sym in enumerate(self._row_order):
             b, _ = self._rows[sym]
-            y = float(idx * step + 1)
+            y = float(idx * step + 2)
             self._row_cur_y[sym] = y
             self._row_target_y[sym] = y
             b.pack_forget()
@@ -456,7 +792,7 @@ class EditPanel(tk.Frame):
             highlightbackground=DRAG_SLOT_BORDER,
             highlightcolor=DRAG_SLOT_BORDER,
         )
-        self._drag_slot.place(x=2, y=drag_idx * step + 1, width=max(10, inner_w - 4), height=row_h)
+        self._drag_slot.place(x=2, y=drag_idx * step + 2, width=max(10, inner_w - 4), height=row_h)
         self._drag_slot.lower()
 
         self._drag_shadow = tk.Frame(self.inner, bg=DRAG_SHADOW_BG)
@@ -467,19 +803,32 @@ class EditPanel(tk.Frame):
             highlightbackground=ACCENT,
             highlightcolor=ACCENT,
         )
+        cat = str(drag_rw.get("cat", "WATCH") or "WATCH").upper()
+        tk.Frame(ghost, bg=BENTO_RAIL_COLORS.get(cat, ACCENT), width=3).pack(side="left", fill="y")
         ghost_grip = _create_grip_canvas(ghost, DRAG_CARD_BG, GRIP_DOT_ACTIVE)
         ghost_grip.pack(side="left", padx=(4, 2))
         tk.Label(
             ghost,
             text=drag_head.cget("text"),
             bg=DRAG_CARD_BG,
-            fg=drag_head.cget("fg"),
+            fg=FG_WHITE,
             anchor="w",
-            font=("Consolas", 10),
-            padx=4,
-            pady=4,
+            font=self._f_sym,
+            width=self._COL_SYM_W,
             cursor="fleur",
-        ).pack(side="left", fill="x", expand=True)
+        ).pack(side="left", padx=(4, 4))
+        name_lbl = drag_rw.get("lbl_name")
+        if name_lbl is not None:
+            tk.Label(
+                ghost, text=name_lbl.cget("text"), bg=DRAG_CARD_BG, fg=FG_SUBTLE,
+                anchor="w", font=self._f_name, cursor="fleur",
+            ).pack(side="left", fill="x", expand=True)
+        price_lbl = drag_rw.get("lbl_price")
+        if price_lbl is not None:
+            tk.Label(
+                ghost, text=price_lbl.cget("text"), bg=DRAG_CARD_BG, fg=FG_WHITE,
+                anchor="e", font=self._f_price, width=self._COL_PRICE_W, cursor="fleur",
+            ).pack(side="left", padx=(6, 8))
         self._drag_ghost = ghost
 
         self._update_reorder_drag(cur_y_root)
@@ -523,11 +872,11 @@ class EditPanel(tk.Frame):
             live.insert(new_idx, self._drag_symbol)
             self._live_order = live
             for idx, sym in enumerate(live):
-                self._row_target_y[sym] = float(idx * self._drag_step + 1)
+                self._row_target_y[sym] = float(idx * self._drag_step + 2)
             if self._drag_slot is not None and self._drag_slot.winfo_exists():
                 self._drag_slot.place(
                     x=2,
-                    y=new_idx * self._drag_step + 1,
+                    y=new_idx * self._drag_step + 2,
                     width=max(10, self._drag_inner_w - 4),
                     height=self._drag_row_h,
                 )
@@ -627,7 +976,7 @@ class EditPanel(tk.Frame):
                     pass
             for sym in order:
                 if sym in self._rows:
-                    self._rows[sym][0].pack(fill="x", pady=1)
+                    self._rows[sym][0].pack(fill="x", pady=2)
             self._row_order = [s for s in order if s in self._rows]
             self.update_idletasks()
             try:
@@ -670,38 +1019,119 @@ class EditPanel(tk.Frame):
         self._cleanup_reorder(restore_pack=False)
         for w in self.inner.winfo_children():
             w.destroy()
-        self._rows, self._row_bars, self._row_order, self.editor = {}, {}, [], None
+        self._rows, self._row_bars, self._row_widgets, self._row_order, self.editor = {}, {}, {}, [], None
         for symbol in self.ctrl.symbols():
-            box = tk.Frame(self.inner, bg=BG)
-            box.pack(fill="x", pady=1)
-            row_hdr = tk.Frame(box, bg=BG2)
-            row_hdr.pack(fill="x")
-            grip = _create_grip_canvas(row_hdr, BG2, GRIP_DOT_IDLE)
-            grip.pack(side="left", padx=(4, 2))
-            head = tk.Label(
-                row_hdr,
-                text="",
-                bg=BG2,
-                anchor="w",
-                font=("Consolas", 10),
-                padx=4,
-                pady=4,
-                cursor="hand2",
+            stk = self.ctrl.stock(symbol)
+            cat = str(getattr(stk, "category", "WATCH") or "WATCH").upper() if stk is not None else "WATCH"
+            is_quiet = (cat == "WATCH")
+            row_bg = SURFACE_QUIET if is_quiet else SURFACE_CARD
+            row_border = BORDER_QUIET if is_quiet else BORDER
+            rail_col = BENTO_RAIL_COLORS.get(cat, ACCENT)
+
+            cat_wrap_w = max(self._CAT_WRAP_W, self._f_pill.measure("WATCH") + 16)
+            alert_wrap_w = max(self._ALERT_WRAP_W, self._f_pill.measure("99 alerts") + 16)
+            chev_wrap_w = max(16, self._f_pill.measure("▼") + 8)
+            wrap_h = max(22, self._f_pill.metrics("linespace") + 8)
+
+            box = tk.Frame(self.inner, bg=SURFACE_SHELL)
+            box.pack(fill="x", pady=2)
+            row_hdr = tk.Frame(
+                box,
+                bg=row_bg,
+                highlightthickness=1,
+                highlightbackground=row_border,
+                highlightcolor=row_border,
             )
-            head.pack(side="left", fill="x", expand=True)
-            for w in (row_hdr, grip, head):
+            row_hdr.pack(fill="x")
+            rail = tk.Frame(row_hdr, bg=rail_col, width=3, bd=0, highlightthickness=0)
+            rail.pack(side="left", fill="y")
+            grip = _create_grip_canvas(row_hdr, row_bg, GRIP_DOT_IDLE)
+            grip.pack(side="left", padx=(3, 1), pady=5)
+            chev_wrap = tk.Frame(row_hdr, bg=row_bg, width=chev_wrap_w, height=wrap_h, cursor="hand2")
+            chev_wrap.pack_propagate(False)
+            chev_wrap.pack(side="left", padx=(0, 3))
+            chev = tk.Label(
+                chev_wrap, image=self._ico_chev, bg=row_bg, fg=MUTED,
+                font=self._f_pill, anchor="center", cursor="hand2",
+            )
+            chev.pack(expand=True)
+            lbl_sym = tk.Label(
+                row_hdr, text=symbol, bg=row_bg, fg=FG_SUBTLE if is_quiet else FG,
+                font=self._f_sym, anchor="w", width=self._COL_SYM_W, cursor="hand2",
+            )
+            lbl_sym.pack(side="left", padx=(0, 4))
+            lbl_name = tk.Label(
+                row_hdr, text="", bg=row_bg, fg=MUTED,
+                font=self._f_name, anchor="w", cursor="hand2",
+            )
+            lbl_name.pack(side="left", fill="x", expand=True)
+
+            # Right-aligned fixed columns (packed right-to-left) so 6-digit BRK.A prices stay aligned.
+            alert_wrap = tk.Frame(row_hdr, bg=row_bg, width=alert_wrap_w, height=wrap_h)
+            alert_wrap.pack_propagate(False)
+            alert_wrap.pack(side="right", padx=(4, 6))
+            lbl_alerts = badge_label(
+                alert_wrap, "", tone="amber", font=self._f_pill, padx=5, pady=1, cursor="hand2",
+            )
+
+            cat_wrap = tk.Frame(row_hdr, bg=row_bg, width=cat_wrap_w, height=wrap_h)
+            cat_wrap.pack_propagate(False)
+            cat_wrap.pack(side="right", padx=(4, 0))
+            cat_tone = cat.lower() if cat in ("HOLD", "BUY", "SELL") else "watch"
+            lbl_cat = badge_label(
+                cat_wrap, cat, tone=cat_tone, font=self._f_pill, padx=5, pady=1, cursor="hand2",
+            )
+            lbl_cat.pack(expand=True)
+
+            lbl_chg = tk.Label(
+                row_hdr, text="", bg=row_bg, fg=MUTED,
+                font=self._f_chg, anchor="e", width=self._COL_CHG_W, cursor="hand2",
+            )
+            lbl_chg.pack(side="right", padx=(4, 4))
+
+            lbl_sess = tk.Label(
+                row_hdr, text="", bg=row_bg, fg=DIM if is_quiet else ACCENT_FG,
+                font=self._f_sess, anchor="w", width=self._COL_SESS_W, cursor="hand2",
+            )
+            lbl_sess.pack(side="right", padx=(2, 2))
+
+            lbl_price = tk.Label(
+                row_hdr, text="—", bg=row_bg, fg=FG_SECONDARY if is_quiet else FG_WHITE,
+                font=self._f_price, anchor="e", width=self._COL_PRICE_W, cursor="hand2",
+            )
+            lbl_price.pack(side="right", padx=(6, 0))
+
+            interactive = (row_hdr, rail, grip, chev_wrap, chev, lbl_sym, lbl_name, lbl_price, lbl_sess, lbl_chg,
+                           cat_wrap, lbl_cat, alert_wrap, lbl_alerts)
+            for w in interactive:
                 w.bind("<Enter>", lambda _e, s=symbol: self._on_row_hover(s, True))
                 w.bind("<Leave>", lambda _e, s=symbol: self._on_row_hover(s, False))
                 w.bind("<B1-Motion>", self._on_row_motion)
                 w.bind("<ButtonRelease-1>", self._on_row_release)
-            grip.bind("<ButtonPress-1>", lambda e, s=symbol: self._on_row_press(s, e, from_grip=True))
-            row_hdr.bind("<ButtonPress-1>", lambda e, s=symbol: self._on_row_press(s, e, from_grip=False))
-            head.bind("<ButtonPress-1>", lambda e, s=symbol: self._on_row_press(s, e, from_grip=False))
-            self._rows[symbol] = (box, head)
+                w.bind("<ButtonPress-1>", lambda e, s=symbol, fg=(w is grip): self._on_row_press(s, e, from_grip=fg))
+            self._rows[symbol] = (box, lbl_sym)
             self._row_bars[symbol] = (row_hdr, grip)
+            self._row_widgets[symbol] = {
+                "cat": cat,
+                "rail": rail,
+                "chev_wrap": chev_wrap,
+                "chev": chev,
+                "lbl_sym": lbl_sym,
+                "lbl_name": lbl_name,
+                "lbl_price": lbl_price,
+                "lbl_sess": lbl_sess,
+                "lbl_chg": lbl_chg,
+                "cat_wrap": cat_wrap,
+                "lbl_cat": lbl_cat,
+                "alert_wrap": alert_wrap,
+                "lbl_alerts": lbl_alerts,
+            }
             self._row_order.append(symbol)
         if not self._rows:
-            label(self.inner, "No stocks yet. Use + Add stock.", fg=MUTED).pack(padx=10, pady=10)
+            label(
+                self.inner, "No stocks yet. Click Add stock above to get started.",
+                fg=MUTED, bg=SURFACE_SHELL, font=ui_font(9),
+            ).pack(padx=12, pady=16)
         if self.open_symbol in self._rows:
             self._open(self.open_symbol)
         else:
@@ -709,14 +1139,14 @@ class EditPanel(tk.Frame):
         self.refresh()
         self.schedule_resize()
 
-    def toggle(self, symbol):
+    def toggle(self, symbol, *, force: bool = False):
         if self.open_symbol == symbol:
-            if not self.view._confirm_discard_unsaved():
+            if not force and not self.view._confirm_discard_unsaved():
                 self.view._touch()
                 return
             self._close()
         else:
-            if self.open_symbol is not None and not self.view._confirm_discard_unsaved():
+            if not force and self.open_symbol is not None and not self.view._confirm_discard_unsaved():
                 self.view._touch()
                 return
             self._close()
@@ -743,7 +1173,7 @@ class EditPanel(tk.Frame):
         ed = self.editor
 
         def _fit(p):
-            self.view._fit_panel(p, min_w=460, min_h=240, max_w_ratio=0.92, max_h_ratio=0.88)
+            self.view._fit_workspace_view(p)
 
         def _on_size():
             top = self.view._top_view()
@@ -808,7 +1238,7 @@ class EditPanel(tk.Frame):
         holder: list[AddStockPanel] = []
 
         def _fit(p):
-            self.view._fit_panel(p, min_w=460, min_h=200, max_w_ratio=0.92, max_h_ratio=0.88)
+            self.view._fit_workspace_view(p)
 
         def _on_size():
             if not holder:
@@ -850,6 +1280,7 @@ class EditPanel(tk.Frame):
             fit_fn=lambda: _fit(panel),
             cleanup_fn=_cleanup,
             escape_fn=panel.handle_escape,
+            wheel_fn=panel.on_mousewheel,
             auto_focus=False,
         )
         self.view._touch()
@@ -915,7 +1346,7 @@ class EditPanel(tk.Frame):
         holder: list[SettingsPanel] = []
 
         def _fit(p):
-            self.view._fit_panel(p, min_w=520, min_h=300, max_w_ratio=0.92, max_h_ratio=0.88, cap_h=720)
+            self.view._fit_workspace_view(p)
 
         def _on_size():
             if not holder:
@@ -971,7 +1402,7 @@ class EditPanel(tk.Frame):
         holder: list[HelpPanel] = []
 
         def _fit(p):
-            self.view._fit_panel(p, min_w=560, min_h=300, max_w_ratio=0.92, max_h_ratio=0.88, cap_h=640)
+            self.view._fit_workspace_view(p)
 
         def _on_size():
             if not holder:
@@ -1023,47 +1454,158 @@ class EditPanel(tk.Frame):
             self._pending_refresh = True
             return
         now = self.view.now_fn()
-        hv = self.ctrl.header(now)
         strip = self.ctrl.status_strip(now)
-        prob_txt = "  ".join(f"{p.glyph}{(' ' + p.badge) if p.badge else ''}" for p in strip.problems)
+        hv = _ctrl_header(self.ctrl, now, strip)
+        raw_sess = getattr(strip, "session", "REGULAR")
+        active_sess = getattr(raw_sess, "name", getattr(raw_sess, "value", raw_sess))
+        if active_sess == "OPEN":
+            active_sess = "REGULAR"
+
+        if active_sess == "CLOSED" or (active_sess in ("PRE", "AFTER") and bool(strip.heartbeat_dim)):
+            self.lbl_session_ico.config(image=self._ico_moon)
+        elif active_sess == "REGULAR":
+            self.lbl_session_ico.config(image=self._ico_sun)
+        else:
+            self.lbl_session_ico.config(image=self._ico_sun_ext)
+
+        self.lbl_head.config(text=f"{hv.market} · {strip.heartbeat_tooltip}")
+        self.lbl_clocks.config(text=f"{hv.ist} · {hv.ny}")
+
+        # Rebuild Lucide problem & muted pills (zero raw Unicode emojis)
+        for ch in self._head_prob_frame.winfo_children():
+            ch.destroy()
+        self._prob_icon_refs.clear()
+        for prob in strip.problems:
+            p_tone = "red" if prob.color == "red" else "amber"
+            p_fg = RED if prob.color == "red" else AMBER
+            p_ico = get_icon(PROBLEM_ICON_MAP.get(prob.kind, "alert_triangle"), tone=p_tone, size=12, master=self)
+            self._prob_icon_refs.append(p_ico)
+            plbl = tk.Label(
+                self._head_prob_frame,
+                text=(f" {prob.badge}" if prob.badge else ""),
+                image=p_ico,
+                compound="left" if prob.badge else "none",
+                bg=SURFACE_INSET,
+                fg=p_fg,
+                font=self._f_pill,
+            )
+            plbl.pack(side="left", padx=(0, 5))
         if strip.overflow_count > 0:
-            prob_txt += f" +{strip.overflow_count}"
-        self.lbl_head.config(
-            text=f"{strip.session_icon} {hv.market} · {hv.ist} · {hv.ny} · {strip.heartbeat_tooltip}"
-                 + (f" · {prob_txt}" if prob_txt else "")
-                 + ("  · MUTED" if hv.muted else "")
-        )
-        self.lbl_warn.config(text="\n".join(self.ctrl.all_warnings()))
-        self.btn_mute.config(text="Unmute" if hv.muted else "Mute")
-        self.btn_mini.config(bg=ACCENT if self.view.mini_open else BTN)
+            tk.Label(
+                self._head_prob_frame,
+                text=f"+{strip.overflow_count}",
+                bg=SURFACE_INSET,
+                fg=AMBER,
+                font=self._f_pill,
+            ).pack(side="left", padx=(0, 5))
+        if hv.muted:
+            badge_label(
+                self._head_prob_frame, "MUTED", tone="amber", font=self._f_pill, padx=5, pady=0,
+            ).pack(side="left", padx=(2, 0))
+
+        warns = self.ctrl.all_warnings()
+        warns_text = "\n".join(warns) if warns else ""
+        if warns_text:
+            self.lbl_warn.config(text=warns_text)
+            if not self.lbl_warn.winfo_manager():
+                self.lbl_warn.pack(fill="x", padx=12, pady=(0, 3), after=self._sub_bar)
+        else:
+            self.lbl_warn.config(text="")
+            if self.lbl_warn.winfo_manager():
+                self.lbl_warn.pack_forget()
+        if warns_text != self._warns_text:
+            self._warns_text = warns_text
+            self.schedule_resize()
+
+        if hv.muted:
+            self._set_btn_tone(
+                self.btn_mute, text="Unmute", image=self._ico_vol_off,
+                bg=AMBER_PILL_BG, fg=AMBER, hover_bg="#3F2D0D", border=AMBER_PILL_BORDER,
+            )
+        else:
+            self._set_btn_tone(
+                self.btn_mute, text="Mute", image=self._ico_vol_on,
+                bg=SURFACE_CTRL, fg=FG_SECONDARY, hover_bg=SURFACE_HOVER, border=BORDER_CTRL,
+            )
+        self.btn_mini.set_active(self.view.mini_open)
+        self.btn_mini._icon_ref = self._ico_layers_on if self.view.mini_open else self._ico_layers
+        self.btn_mini.config(image=self.btn_mini._icon_ref)
+
         unacked_n = self.view._unacked_count()
-        self.btn_alerts.config(
-            text=f"Alerts ({unacked_n})" if unacked_n > 0 else "Alerts",
-            bg="#92400E" if unacked_n > 0 else BTN,
-        )
+        if unacked_n > 0:
+            self._set_btn_tone(
+                self.btn_alerts, text=f"Alerts ({unacked_n})", image=self._ico_bell_amber,
+                bg=AMBER_PILL_BG, fg=AMBER, hover_bg="#3F2D0D", border=AMBER_PILL_BORDER,
+            )
+        else:
+            self._set_btn_tone(
+                self.btn_alerts, text="Alerts", image=self._ico_bell,
+                bg=SURFACE_CTRL, fg=FG_SECONDARY, hover_bg=SURFACE_HOVER, border=BORDER_CTRL,
+            )
+
         flashing = self.view.flashing()
         rvs = list(self.ctrl.row_views(now))
-        px_w = max(
-            [7] + [
-                len(str(getattr(rv, k, "—")))
-                for rv in rvs
-                for k in ("ph_price_text", "rh_price_text", "ah_price_text")
-            ]
-        )
         for rv in rvs:
             if rv.symbol not in self._rows:
                 continue
-            _, head = self._rows[rv.symbol]
-            sel = "▾" if rv.symbol == self.open_symbol else "▸"
-            ph = getattr(rv, "ph_price_text", "—")
-            rh = getattr(rv, "rh_price_text", "—")
-            ah = getattr(rv, "ah_price_text", "—")
-            disp_name = (getattr(rv, "company_name", "") or rv.nickname)[:12]
-            warn_part = f" {rv.warning[:18]:<18}" if rv.warning else ""
-            text = (f"{sel} {rv.symbol:<6} {disp_name:<12} "
-                    f"PH {ph:>{px_w}}  RH {rh:>{px_w}}  AH {ah:>{px_w}}  {rv.arrow} {rv.change_text:<17} "
-                    f"{rv.category:<5}{warn_part}  {rv.alerts} alert{'s' if rv.alerts != 1 else ''}")
-            head.config(text=text, fg=COLORS.get(rv.color, FG))
+            rw = self._row_widgets.get(rv.symbol)
+            if not rw:
+                continue
+            cat = str(getattr(rv, "category", "WATCH") or "WATCH").upper()
+            rw["cat"] = cat
+            is_quiet = (cat == "WATCH")
+            is_warn = (rv.color == "amber")
+            is_closed = (rv.color == "dim") or (active_sess not in ("PRE", "REGULAR", "AFTER"))
+
+            if active_sess == "PRE":
+                act_lbl, act_raw = "PH", getattr(rv, "ph_price_text", "—")
+            elif active_sess == "AFTER":
+                act_lbl, act_raw = "AH", getattr(rv, "ah_price_text", "—")
+            else:
+                act_lbl, act_raw = "RH", getattr(rv, "rh_price_text", "—")
+
+            sym_col = AMBER if is_warn else (CLOSED_FG if is_closed else (FG_SUBTLE if is_quiet else FG))
+            rw["lbl_sym"].config(text=rv.symbol, fg=sym_col)
+
+            cname = " ".join(str(getattr(rv, "company_name", "") or rv.nickname or "").split())
+            if cname and cname.upper() != rv.symbol.upper():
+                rw["lbl_name"].config(text=_fit_text(self._f_name, cname, 130))
+            else:
+                rw["lbl_name"].config(text="")
+
+            px_txt = _fmt_price_cell(act_raw)
+            px_col = AMBER if is_warn else (CLOSED_FG if is_closed else (FG_SECONDARY if is_quiet else FG_WHITE))
+            rw["lbl_price"].config(text=px_txt, fg=px_col)
+
+            sess_col = AMBER if is_warn else (CLOSED_FG if is_closed else (DIM if is_quiet else ACCENT_FG))
+            rw["lbl_sess"].config(text=act_lbl, fg=sess_col)
+
+            chg_cap = max(130, self._f_chg.measure("0" * self._COL_CHG_W))
+            if rv.warning:
+                chg_txt = _fit_text(self._f_chg, rv.warning, chg_cap)
+                chg_col = AMBER
+            else:
+                chg_txt = _fit_text(self._f_chg, f"{rv.arrow} {rv.change_text}".strip(), chg_cap)
+                if is_closed:
+                    chg_col = CLOSED_GREEN if rv.arrow == "▲" else (CLOSED_RED if rv.arrow == "▼" else MUTED)
+                else:
+                    chg_col = GREEN if rv.arrow == "▲" else (RED if rv.arrow == "▼" else MUTED)
+            rw["lbl_chg"].config(text=chg_txt, fg=chg_col)
+
+            cat_bg, cat_fg, cat_border = BENTO_CAT_PILLS.get(cat, (SURFACE_CTRL, MUTED, BORDER_CTRL))
+            rw["lbl_cat"].config(
+                text=cat, bg=cat_bg, fg=cat_fg,
+                highlightbackground=cat_border, highlightcolor=cat_border,
+            )
+
+            if rv.alerts > 0:
+                rw["lbl_alerts"].config(text=f"{rv.alerts} alert{'s' if rv.alerts != 1 else ''}")
+                if not rw["lbl_alerts"].winfo_manager():
+                    rw["lbl_alerts"].pack(expand=True)
+            else:
+                if rw["lbl_alerts"].winfo_manager():
+                    rw["lbl_alerts"].pack_forget()
+
             self._style_row(rv.symbol, flashing)
         if self.editor is not None and self.editor.winfo_exists():
             self.editor._update_live()
@@ -1073,6 +1615,32 @@ class EditPanel(tk.Frame):
         if self._resize_job is None:
             self._resize_job = self.after_idle(self._resize)
 
+    def sync_scroll_viewport(self, max_body_h: Optional[int] = None) -> None:
+        if not self.winfo_exists():
+            return
+        try:
+            target_w, target_h = self.view._workspace_target_size()
+            self.update_idletasks()
+            chrome_h = max(0, int(self.winfo_reqheight()) - int(self.canvas.winfo_reqheight()))
+            fit_h = max(60, target_h - chrome_h - 4)
+            body_h = fit_h if max_body_h is None else min(fit_h, max(60, int(max_body_h)))
+            inner_h = int(self.inner.winfo_reqheight() or 0)
+            need_sb = inner_h > body_h
+            if need_sb and not self.sb.winfo_manager():
+                self.sb.pack(side="right", fill="y")
+            elif not need_sb and self.sb.winfo_manager():
+                self.sb.pack_forget()
+            sb_w = int(self.sb.winfo_reqwidth() or 18) if need_sb else 0
+            body_w = max(240, target_w - sb_w - 24)
+            self.canvas.config(width=body_w, height=body_h)
+            self.canvas.itemconfigure(self._inner_win_id, width=body_w)
+            bbox = self.canvas.bbox("all")
+            self.canvas.configure(scrollregion=bbox if bbox else (0, 0, body_w, max(body_h, inner_h)))
+            if not need_sb:
+                self.canvas.yview_moveto(0)
+        except tk.TclError:
+            pass
+
     def _resize(self):
         self._resize_job = None
         if not self.winfo_exists():
@@ -1080,16 +1648,7 @@ class EditPanel(tk.Frame):
         top = self.view._top_view()
         if top is not None and top["frame"] is not self:
             return
-        self.update_idletasks()
-        try:                                       # height of the monitor the widget is actually on
-            max_h = int(self.view.layer.work_area_size()[1] * 0.85)
-        except Exception:
-            max_h = int(self.winfo_screenheight() * 0.85)
-        chrome = self.winfo_reqheight() - self.canvas.winfo_reqheight()
-        inner_h = self.inner.winfo_reqheight()
-        self.canvas.config(height=max(60, min(inner_h, max_h - chrome)), width=max(660, self.inner.winfo_reqwidth()))
-        self.update_idletasks()
-        self.view.layer.fit(self.winfo_reqwidth() + 8, self.winfo_reqheight() + 8)
+        self.view._fit_workspace_view(self)
 
 
 class WidgetView:
@@ -1116,16 +1675,35 @@ class WidgetView:
                 root.attributes("-transparentcolor", TRANSPARENT_KEY)     # Windows only
             except tk.TclError:
                 pass
-        self.f = tkfont.Font(root, family=lk["font"], size=lk["size"])
-        self.fb = tkfont.Font(root, family=lk["font"], size=lk["size"], weight="bold")
-        self.fs = tkfont.Font(root, family=lk["font"], size=max(8, lk["size"] - 2))
-        self.fbadge = tkfont.Font(root, family=lk["font"], size=max(7, lk["size"] - 3), weight="bold")
+        sz = int(lk["size"])
+        fam = lk["font"]
+        mono_fam = resolve_mono_family(root)
+        self.f = tkfont.Font(root, family=fam, size=sz)
+        self.fb = tkfont.Font(root, family=fam, size=sz, weight="bold")
+        self.fs = tkfont.Font(root, family=fam, size=max(8, sz - 2))
+        self.fbadge = tkfont.Font(root, family=mono_fam, size=max(7, sz - 3), weight="bold")
+        self.f_sym = tkfont.Font(root, family=fam, size=max(9, sz - 1), weight="bold")
+        self.f_comp = tkfont.Font(root, family=fam, size=max(8, sz - 3))
+        self.f_price = tkfont.Font(root, family=mono_fam, size=max(11, sz + 2), weight="bold")
+        self.f_price_quiet = tkfont.Font(root, family=mono_fam, size=max(10, sz + 1), weight="bold")
+        self.f_delta = tkfont.Font(root, family=mono_fam, size=max(8, sz - 3))
+        self.f_micro = tkfont.Font(root, family=mono_fam, size=max(7, sz - 3))
+        self.f_pill = tkfont.Font(root, family=fam, size=max(7, sz - 4), weight="bold")
+        self.f_dock = tkfont.Font(root, family=fam, size=max(7, min(8, sz - 3)), weight="bold")
+        self.f_dock_clock = tkfont.Font(root, family=mono_fam, size=max(7, min(9, sz - 3)))
+        self.f_dock_badge = tkfont.Font(root, family=mono_fam, size=max(7, min(8, sz - 3)), weight="bold")
+        self.f_dock_pill = tkfont.Font(root, family=fam, size=max(7, min(8, sz - 4)), weight="bold")
+        self._canvas_icon_refs: list[tk.PhotoImage] = []
+        self._price_fit_fonts: dict[tuple[str, int], tkfont.Font] = {}
+        self._refresh_seq: int = 0
+        self._quote_scheduled_at_seq: int = -1
+        self._suppress_inbox_refresh: bool = False
         if self.transparent:
             self.canvas = tk.Canvas(root, bg=self.bg, highlightthickness=0, bd=0, width=10, height=10)
         else:
             self.canvas = tk.Canvas(
                 root, bg=self.bg, highlightthickness=1,
-                highlightbackground="#444444", highlightcolor="#444444", bd=0,
+                highlightbackground=BORDER, highlightcolor=BORDER, bd=0,
                 width=10, height=10,
             )
         self.canvas.pack()
@@ -1149,6 +1727,7 @@ class WidgetView:
         self._hb_ring_id = None
         self._hb_center = (0, 0)
         self._hb_base_r = 4.5
+        self._hb_max_ring_r = 19.0
         self._hb_color = "green"
         self._hb_dim = False
         self.tooltips: dict[str, str] = {}         # canvas tag -> tooltip text
@@ -1157,7 +1736,7 @@ class WidgetView:
         self._calendar_items: dict | None = None
         self._inbox_items: dict | None = None
         self._gear_items: dict | None = None
-        self._row_hitboxes: list[tuple[float, float, str]] = []
+        self._row_hitboxes: list[tuple[float, float, float, float, str]] = []
         self._last_live_prices: dict[str, object] = {}
         self._tick_flash: dict[str, tuple[str, float]] = {}
         self._tick_flash_job: str | None = None
@@ -1233,6 +1812,7 @@ class WidgetView:
         if self._quote_refresh_pending or self._cleaned_up or not self._root_exists():
             return
         self._quote_refresh_pending = True
+        self._quote_scheduled_at_seq = self._refresh_seq
         try:
             self.root.after(0, self._on_quote_changed)
         except tk.TclError:
@@ -1306,6 +1886,8 @@ class WidgetView:
         self._quote_refresh_pending = False
         if self._cleaned_up or not self._root_exists():
             return
+        if self._refresh_seq != self._quote_scheduled_at_seq:
+            return
         self._sync_filter_dialog()
         self._refresh_mini()
         self._refresh_inbox_prices()
@@ -1359,6 +1941,11 @@ class WidgetView:
             except tk.TclError:
                 pass
         self._flash_jobs.clear()
+        self._canvas_icon_refs.clear()
+        self._calendar_items = None
+        self._filter_items = None
+        self._inbox_items = None
+        self._gear_items = None
         self._hide_row_popover()
         self._close_main_filter()
         if getattr(self, "_row_popover", None) is not None:
@@ -1393,8 +1980,11 @@ class WidgetView:
             self._tip_win = None
         for seq, funcid in getattr(self, "_bind_all_ids", ()):
             try:
-                self.root.unbind_all(seq)
-            except tk.TclError:
+                if funcid:
+                    self.root._unbind(("bind", "all", seq), funcid)
+                else:
+                    self.root.unbind_all(seq)
+            except (tk.TclError, AttributeError):
                 pass
         self._bind_all_ids = []
         if getattr(self, "mini", None) is not None:
@@ -1482,72 +2072,71 @@ class WidgetView:
         self._prune_dead_views()
         return any(v["kind"] == kind for v in self._view_stack)
 
-    def _find_view(self, kind: str) -> Optional[dict]:
-        self._prune_dead_views()
-        for v in reversed(self._view_stack):
-            if v["kind"] == kind:
-                return v
-        return None
+    def _clear_tick_flash_state(self) -> None:
+        if self._tick_flash_job is not None:
+            try:
+                self.root.after_cancel(self._tick_flash_job)
+            except tk.TclError:
+                pass
+            self._tick_flash_job = None
+        self._tick_flash.clear()
+        self._last_live_prices.clear()
 
     def _restore_canvas(self, *, hide_after: bool = False) -> None:
         if not self._root_exists():
             return
+        self._clear_tick_flash_state()
         self.root.configure(bg=self.bg)
         self.canvas.pack()
-        if not hide_after:
+        if not hide_after and not self._view_stack:
             self.layer.set_interactive(False)
             self.render()
+            self._maybe_open_pending_onboarding()
 
-    def _fit_panel(
-        self,
-        frame: tk.Widget,
-        *,
-        min_w: int = 440,
-        min_h: int = 160,
-        max_w_ratio: float = 0.92,
-        max_h_ratio: float = 0.88,
-        pad_w: int = 8,
-        pad_h: int = 8,
-        cap_h: int | None = None,
-    ) -> None:
+    def _workspace_target_size(self) -> tuple[int, int]:
+        wl, wt, wr, wb = self._widget_work_area()
+        avail_w = max(360, int((wr - wl) * WORKSPACE_MAX_W_RATIO))
+        avail_h = max(240, int((wb - wt) * WORKSPACE_MAX_H_RATIO))
+        try:
+            scaling = float(self.root.tk.call("tk", "scaling"))
+            dpi_scale = max(1.0, scaling / (96.0 / 72.0))
+        except Exception:
+            dpi_scale = 1.0
+        soft = 1.0 + (dpi_scale - 1.0) * 0.7
+        tgt_w = int(round(WORKSPACE_W * soft))
+        tgt_h = int(round(WORKSPACE_H * soft))
+        return min(tgt_w, avail_w), min(tgt_h, avail_h)
+
+    def _fit_workspace_view(self, frame: tk.Widget) -> tuple[int, int]:
         if not self._root_exists() or frame is None:
-            return
+            return (0, 0)
         try:
             if not frame.winfo_exists():
-                return
+                return (0, 0)
             top = self._top_view()
             if top is not None and top["frame"] is not frame:
-                return
-            wl, wt, wr, wb = self._widget_work_area()
-            max_w = max(360, int((wr - wl) * max_w_ratio))
-            max_h = max(240, int((wb - wt) * max_h_ratio))
-            if cap_h is not None:
-                max_h = min(max_h, int(cap_h))
+                return (0, 0)
+            target_w, target_h = self._workspace_target_size()
             sync_fn = getattr(frame, "sync_scroll_viewport", None)
             if callable(sync_fn):
-                sync_fn(max(120, max_h - 140))
-            self.root.update_idletasks()
-            pref_fn = getattr(frame, "preferred_size", None)
-            if callable(pref_fn):
-                try:
-                    req_w, req_h = pref_fn()
-                except Exception:
-                    req_w = int(frame.winfo_reqwidth() or min_w)
-                    req_h = int(frame.winfo_reqheight() or min_h)
+                if isinstance(frame, EditPanel):
+                    sync_fn()
+                    self.root.update_idletasks()
+                else:
+                    body_h = max(80, target_h - 140)
+                    sync_fn(body_h)
+                    self.root.update_idletasks()
+                    req_h = int(frame.winfo_reqheight() or 0)
+                    if req_h > target_h:
+                        excess = req_h - target_h
+                        sync_fn(max(80, body_h - excess))
+                        self.root.update_idletasks()
             else:
-                req_w = int(frame.winfo_reqwidth() or min_w)
-                req_h = int(frame.winfo_reqheight() or min_h)
-            if callable(sync_fn) and req_h + pad_h > max_h:
-                chrome = max(140, 140 + (req_h + pad_h - max_h))
-                sync_fn(max(100, max_h - chrome))
                 self.root.update_idletasks()
-                req_w = int(frame.winfo_reqwidth() or min_w)
-                req_h = int(frame.winfo_reqheight() or min_h)
-            w = min(max_w, max(min(min_w, max_w), int(req_w) + pad_w))
-            h = min(max_h, max(min(min_h, max_h), int(req_h) + pad_h))
-            self.layer.fit(w, h)
+            self.layer.fit(target_w, target_h)
+            return (target_w, target_h)
         except tk.TclError:
-            pass
+            return (0, 0)
 
     def _push_view(
         self,
@@ -1566,6 +2155,7 @@ class WidgetView:
             self.hide_tooltip()
             self._hide_row_popover()
             self._close_main_filter()
+            self._clear_tick_flash_state()
             self.layer.set_interactive(True)
             self.canvas.pack_forget()
             self.root.configure(bg=BG)
@@ -1575,6 +2165,15 @@ class WidgetView:
                 prev["frame"].pack_forget()
             except tk.TclError:
                 pass
+        try:
+            frame.configure(
+                bg=BG,
+                highlightthickness=1,
+                highlightbackground=BORDER,
+                highlightcolor=BORDER,
+            )
+        except tk.TclError:
+            pass
         entry = {
             "kind": kind,
             "frame": frame,
@@ -1724,6 +2323,8 @@ class WidgetView:
             self.canvas.pack()
 
     def _on_root_wheel(self, e) -> None:
+        if not getattr(e, "delta", 0):
+            return
         top = self._top_view()
         if top is None or top["kind"] == "edit":
             return
@@ -1816,7 +2417,6 @@ class WidgetView:
             return
         self._flash[symbol] = time.monotonic() + ms / 1000
         self.refresh(force=False)
-        self._refresh_mini()
         holder: list[str] = []
         job = self.root.after(ms + 60, lambda: self._on_flash_end(holder))
         holder.append(job)
@@ -1828,7 +2428,6 @@ class WidgetView:
         if self._cleaned_up or not self._root_exists():
             return
         self.refresh(force=False)
-        self._refresh_mini()
 
     def _tick_flash_enabled(self) -> bool:
         fn = getattr(self.ctrl, "get_tick_flash_enabled", None)
@@ -2050,7 +2649,6 @@ class WidgetView:
             strip.session_icon,
             strip.heartbeat_color,
             strip.heartbeat_dim,
-            strip.last_heartbeat_at,
             tuple((p.kind, p.glyph, p.color, p.badge) for p in strip.problems),
             strip.overflow_count,
             getattr(strip, "session", "REGULAR"),
@@ -2067,6 +2665,10 @@ class WidgetView:
                     r.warning,
                     r.alerts,
                     r.color,
+                    getattr(r, "company_name", ""),
+                    r.nickname,
+                    getattr(r, "day_low", None),
+                    getattr(r, "day_high", None),
                 )
                 for r in rows
             ),
@@ -2107,7 +2709,7 @@ class WidgetView:
             return True
         if not self.canvas.find_withtag("status_clocks"):
             return False
-        if self.f.measure(clock_str) > self._clock_slot_w:
+        if self.f_dock_clock.measure(clock_str) > self._clock_slot_w:
             return False
         try:
             self.canvas.itemconfig("status_clocks", text=clock_str)
@@ -2145,7 +2747,7 @@ class WidgetView:
             if not force:
                 now = self.now_fn()
                 strip = self.ctrl.status_strip(now)
-                hv = self.ctrl.header(now)
+                hv = _ctrl_header(self.ctrl, now, strip)
                 all_rows = self.ctrl.row_views(now)
                 rows = self._filtered_main_rows(all_rows)
                 filter_meta = (self._main_filter_active(), len(rows), len(all_rows))
@@ -2158,7 +2760,7 @@ class WidgetView:
                     strip, hv, rows, warns, flashing, unacked_n, mini_open,
                     self._active_tick_flashes(), filter_meta,
                 )
-                clock_str = f"{hv.ist}  |  {hv.ny}"
+                clock_str = f"{hv.ist} | {hv.ny}"
                 if sig == self._last_render_sig:
                     raw_sess = getattr(strip, "session", "REGULAR")
                     active_sess = getattr(raw_sess, "name", getattr(raw_sess, "value", raw_sess))
@@ -2184,27 +2786,65 @@ class WidgetView:
                         else:
                             self._hide_row_popover()
                     self._sync_filter_dialog()
+                    new_fetch = (
+                        strip.last_heartbeat_at is not None
+                        and strip.last_heartbeat_at != self._last_seen_heartbeat
+                    )
+                    if new_fetch:
+                        self._last_seen_heartbeat = strip.last_heartbeat_at
+                        self._trigger_heartbeat_pulse()
                     if self._update_clock_in_place(clock_str) or self._pulse_job is not None:
                         self._sync_tooltips(strip, hv, unacked_n, mini_open, filter_meta, cal_info["tooltip"])
                         if not self.hidden:
                             self._refresh_mini()
-                            self._refresh_inbox_prices()
+                            if not self._suppress_inbox_refresh:
+                                self._refresh_inbox_prices()
+                        self._refresh_calendar_popout()
+                        self._refresh_seq += 1
                         return
             self.render()
             self._sync_filter_dialog()
         if not self.hidden:
             self._refresh_mini()
-            self._refresh_inbox_prices()
+            if not self._suppress_inbox_refresh:
+                self._refresh_inbox_prices()
         self._refresh_calendar_popout()
+        self._refresh_seq += 1
+
+    def _transparent_clickable(self) -> bool:
+        return bool(self.transparent and not self.look.get("click_through", False))
+
+    def _measure_wrapped_warn_height(self, msg: str, warn_w: int, line_h: int) -> int:
+        if not msg:
+            return line_h
+        max_w = max(40, int(warn_w))
+        total_lines = 0
+        for para in str(msg).splitlines() or [""]:
+            words = para.split()
+            if not words:
+                total_lines += 1
+                continue
+            cur = words[0]
+            lines = 1
+            for word in words[1:]:
+                cand = f"{cur} {word}"
+                if self.fs.measure(cand) <= max_w:
+                    cur = cand
+                else:
+                    lines += 1
+                    cur = word
+            total_lines += lines
+        return total_lines * max(1, self.fs.metrics("linespace")) + 4
 
     def _t(self, x, y, text, fill, font, anchor="nw", width=None, tags=()):
         c, lk = self.canvas, self.look
         kw = {"width": width} if width else {}
         if tags:
             kw["tags"] = tags
-        if lk["shadow_color"] and lk["shadow_offset"]:
-            o = lk["shadow_offset"]
-            c.create_text(x + o, y + o, text=text, fill=lk["shadow_color"], font=font, anchor=anchor, **kw)
+        eff_off = lk["shadow_offset"] or (1 if self.transparent else 0)
+        sh_col = lk["shadow_color"] or "#000000"
+        if sh_col and eff_off:
+            c.create_text(x + eff_off, y + eff_off, text=text, fill=sh_col, font=font, anchor=anchor, **kw)
         return c.create_text(x, y, text=text, fill=fill, font=font, anchor=anchor, **kw)
 
     # ---- hover tooltips & static tag bindings -----------------------------------------------------
@@ -2315,6 +2955,7 @@ class WidgetView:
         try:
             if self._tip_win is None or not self._tip_win.winfo_exists():
                 self._tip_win = tk.Toplevel(self.root, bg="#111827", bd=1, relief="solid")
+                self._tip_win.withdraw()
                 self._tip_win.overrideredirect(True)
                 try:
                     self._tip_win.attributes("-topmost", True)
@@ -2375,7 +3016,7 @@ class WidgetView:
                 pass
             self._pulse_job = None
 
-        if self.editing or self._hb_core_id is None:
+        if self._view_stack or self.editing or self.in_calendar or (self.hidden and not self.peeking) or self._hb_core_id is None:
             return
         self._last_pulse_mono = time.monotonic()
 
@@ -2428,17 +3069,28 @@ class WidgetView:
             ]
 
         def step(idx: int):
-            if idx >= len(frames) or self.editing:
+            if (
+                idx >= len(frames)
+                or self._view_stack
+                or self.editing
+                or self.in_calendar
+                or (self.hidden and not self.peeking)
+            ):
                 self._pulse_job = None
                 return
             boost, c_col, r_rad, r_col, r_w = frames[idx]
             try:
                 if self._hb_core_id and self.canvas.winfo_exists():
-                    cr = base_r + boost
+                    max_r = max(base_r, self._hb_max_ring_r)
+                    cr = min(base_r + boost, max_r)
                     self.canvas.coords(self._hb_core_id, cx - cr, cy - cr, cx + cr, cy + cr)
                     self.canvas.itemconfig(self._hb_core_id, fill=c_col)
                     if r_rad > 0 and r_col:
-                        self.canvas.coords(self._hb_ring_id, cx - r_rad, cy - r_rad, cx + r_rad, cy + r_rad)
+                        clamped_r = min(r_rad, max_r)
+                        self.canvas.coords(
+                            self._hb_ring_id,
+                            cx - clamped_r, cy - clamped_r, cx + clamped_r, cy + clamped_r,
+                        )
                         self.canvas.itemconfig(self._hb_ring_id, outline=r_col, width=r_w)
                     else:
                         self.canvas.itemconfig(self._hb_ring_id, outline="", width=0)
@@ -2449,14 +3101,29 @@ class WidgetView:
 
         step(0)
 
+    def _fit_price_font(self, text: str, base_font: tkfont.Font, max_w: int) -> tkfont.Font:
+        if max_w <= 0 or base_font.measure(text) <= max_w:
+            return base_font
+        fam = str(base_font.cget("family"))
+        start_sz = int(base_font.cget("size"))
+        for sz in range(start_sz - 1, 7, -1):
+            key = (fam, sz)
+            fobj = self._price_fit_fonts.get(key)
+            if fobj is None:
+                fobj = tkfont.Font(self.root, family=fam, size=sz, weight="bold")
+                self._price_fit_fonts[key] = fobj
+            if fobj.measure(text) <= max_w or sz == 8:
+                return fobj
+        return base_font
+
     def render(self) -> tuple:
-        """Draw the corner status strip and stock rows, then fit the window. Returns (width, height)."""
+        """Draw the 680px 2-column Command Bento HUD and pinned bottom utility dock."""
         if self._view_stack or self.editing or self.in_calendar or (self.hidden and not self.peeking):
             return (0, 0)
         now = self.now_fn()
-        c, lk, f, fb = self.canvas, self.look, self.f, self.fb
+        c, lk = self.canvas, self.look
         strip = self.ctrl.status_strip(now)
-        hv = self.ctrl.header(now)
+        hv = _ctrl_header(self.ctrl, now, strip)
         all_rows = self.ctrl.row_views(now)
         rows = self._filtered_main_rows(all_rows)
         filter_active = self._main_filter_active()
@@ -2476,6 +3143,13 @@ class WidgetView:
         if new_fetch:
             self._last_seen_heartbeat = strip.last_heartbeat_at
 
+        self.hide_tooltip()
+        if not self.moving:
+            try:
+                c.config(cursor="")
+            except tk.TclError:
+                pass
+        self._canvas_icon_refs.clear()
         c.delete("all")
         self.tooltips.clear()
         self._row_hitboxes.clear()
@@ -2484,142 +3158,45 @@ class WidgetView:
         self._calendar_items = None
         self._inbox_items = None
         self._gear_items = None
-        pad, gap = lk["padding"], 10
-        text_h = f.metrics("linespace")
-        lh = text_h + 2
-        chip_h = text_h + 6
-        row_gap = 3
-        row_step = chip_h + row_gap
-        card_pad = max(4, pad - 4)
-        inner_pad = 7
-        card_x1 = card_pad
-        content_x1 = card_x1 + inner_pad
+
+        wl, wt, wr, wb = self._widget_work_area()
+        max_w = max(360, wr - wl)
+        max_h = max(160, wb - wt)
+        bw = 0 if self.transparent else 1
+        outer_w = min(max_w, HUD_WIDTH)
+        canvas_w = max(360, outer_w - 2 * bw)
+        pad = HUD_PAD
+        gap = HUD_GRID_GAP
+        shadow_pad = (lk["shadow_offset"] or (1 if self.transparent else 0)) if (lk["shadow_color"] or self.transparent) else 0
+
+        grid_w = max(280, canvas_w - 2 * pad - shadow_pad)
+        sample_price_w = self.f_price.measure("$999999.99")
+        sample_sec_w = max(self.f_micro.measure("PH $9999.99"), self.f_micro.measure("AH $9999.99")) + 14
+        two_col_min = max(460, 2 * (12 + sample_price_w + 10 + sample_sec_w + 10) + gap)
+        cols = 2 if grid_w >= two_col_min else 1
+        card_w = (grid_w - gap) // 2 if cols == 2 else grid_w
+        sym_lh = self.f_sym.metrics("linespace")
+        price_lh = max(self.f_price.metrics("linespace"), self.f_price_quiet.metrics("linespace"))
+        delta_lh = self.f_delta.metrics("linespace")
+        pill_hh = max(8, (self.f_pill.metrics("linespace") + 4) // 2)
+        sec_h = self.f_micro.metrics("linespace") * 2 + 8
+        card_top_pad = 8
+        card_row_gap_1 = 4
+        card_row_gap_2 = 2
+        card_bot_pad = 6
+        card_h = max(
+            HUD_CARD_H,
+            card_top_pad
+            + sym_lh
+            + card_row_gap_1
+            + max(price_lh + card_row_gap_2 + delta_lh, sec_h)
+            + card_bot_pad
+            + 2,
+        )
+        dock_pill_hh = max(12, (max(self.f_dock.metrics("linespace"), self.f_dock_pill.metrics("linespace")) + 10) // 2)
+        dock_h = max(HUD_DOCK_H, self.f_dock.metrics("linespace") + 22, dock_pill_hh * 2 + 12)
         flashing = self.flashing()
-        text = lk["text_color"]
 
-        def _card_pts(x1, y1, x2, y2):
-            return [x1, y1, x2, y1, x2, y2, x1, y2]
-
-        def wmax(font, vals):
-            return max([font.measure(v) for v in vals] + [0])
-        cw = [wmax(fb, [r.symbol for r in rows]),
-              wmax(fb, ["PH", *(getattr(r, "ph_price_text", "—") for r in rows)]),
-              wmax(fb, ["RH", *(getattr(r, "rh_price_text", "—") for r in rows)]),
-              wmax(fb, ["AH", *(getattr(r, "ah_price_text", "—") for r in rows)]),
-              wmax(f, [f"{r.arrow} {r.change_text}" for r in rows]),
-              wmax(f, [r.category for r in rows]), wmax(f, [r.warning for r in rows]),
-              wmax(f, [f"{r.alerts} alert{'s' if r.alerts != 1 else ''}" for r in rows])]
-        xs, x = [], content_x1
-        for i, w_ in enumerate(cw):
-            xs.append(x)
-            if w_ > 0 or i != 6:
-                x += w_ + gap
-        table_w = max(x - gap, content_x1) - content_x1
-        pill_hh = max(9, (self.fs.metrics("linespace") + 4) // 2)
-        hdr_y1 = card_pad
-        hdr_y2 = card_pad + max(lh + 6, pill_hh * 2 + 6)
-        header_mid = (hdr_y1 + hdr_y2) // 2
-        header_card = None
-        if not self.transparent:
-            header_card = c.create_polygon(
-                _card_pts(card_x1, hdr_y1, card_x1 + 120, hdr_y2),
-                fill=BG2, outline="#444444", width=1, tags=("header_card",),
-            )
-
-        # ---- Corner Status Strip: [ ☀️ / 🌙 ] [ Heartbeat Dot ] [ Clocks ] [ Problems ] [ Mini ] [ ⚙ ]
-        hx = content_x1
-
-        # 1. Sun / Moon Icon
-        sun_moon_tag = "status_sun_moon"
-        sm_item = self._t(hx, header_mid, strip.session_icon, text, fb, anchor="w", tags=(sun_moon_tag,))
-        self._bind_tooltip(sun_moon_tag, strip.session_tooltip)
-        hx = c.bbox(sm_item)[2] + 10
-
-        # 2. Heartbeat Dot & Sonar Ripple Wave
-        hb_tag = "status_heartbeat"
-        base_r = max(4.5, min(6.0, lh / 3.8))
-        self._hb_base_r = base_r
-        self._hb_color = strip.heartbeat_color
-        self._hb_dim = strip.heartbeat_dim
-
-        # Dedicated arena for expanding sonar ripple
-        cx = hx + int(base_r + 6)
-        cy = header_mid
-        self._hb_center = (cx, cy)
-
-        if strip.heartbeat_dim:
-            core_col = DIM_DOT_COLORS.get(strip.heartbeat_color, DIM)
-        else:
-            core_col = {"green": GREEN, "amber": AMBER, "red": RED}.get(strip.heartbeat_color, GREY)
-
-        # Expanding Ripple Ring (under the core dot)
-        self._hb_ring_id = c.create_oval(
-            cx - base_r, cy - base_r, cx + base_r, cy + base_r,
-            outline="", width=0, tags=(hb_tag, "status_heartbeat_ring")
-        )
-
-        # Solid Core Dot
-        self._hb_core_id = c.create_oval(
-            cx - base_r, cy - base_r, cx + base_r, cy + base_r,
-            fill=core_col, outline="", tags=(hb_tag,)
-        )
-        self._bind_tooltip(hb_tag, strip.heartbeat_tooltip)
-        hx = cx + int(base_r + 10)
-
-        # 3. Direct Clocks (IST | NY) - crisp FG text visible at a glance
-        clock_str = f"{hv.ist}  |  {hv.ny}"
-        clk_item = self._t(hx, header_mid, clock_str, FG, f, anchor="w", tags=("status_clocks",))
-        self._bind_tooltip("status_clocks", f"{strip.session_tooltip} · {strip.heartbeat_tooltip}")
-        hx = c.bbox(clk_item)[2] + 12
-
-        # 4. Problem Icons Strip (ordered Red first, then Amber, with key badges & +N overflow)
-        for idx, prob in enumerate(strip.problems):
-            ptag = f"status_problem_{idx}"
-            pcol = RED if prob.color == "red" else AMBER
-            g_item = self._t(hx, header_mid, prob.glyph, pcol, self.fs, anchor="w", tags=(ptag,))
-            hx = c.bbox(g_item)[2]
-            if prob.badge:
-                b_item = self._t(hx + 2, header_mid + 1, prob.badge, pcol, self.fbadge, anchor="w", tags=(ptag,))
-                hx = c.bbox(b_item)[2]
-            self._bind_tooltip(ptag, prob.tooltip)
-            hx += 10
-
-        if strip.overflow_count > 0:
-            otag = "status_problem_overflow"
-            o_item = self._t(hx, header_mid, f"+{strip.overflow_count}", AMBER, self.fbadge, anchor="w", tags=(otag,))
-            self._bind_tooltip(otag, strip.overflow_tooltip or f"{strip.overflow_count} more problem(s)")
-            hx = c.bbox(o_item)[2] + 10
-
-        if hv.muted:
-            mtag = "status_muted"
-            m_item = self._t(hx, header_mid, "🔇", AMBER, self.fs, anchor="w", tags=(mtag,))
-            self._bind_tooltip(mtag, "Alerts muted")
-            hx = c.bbox(m_item)[2] + 8
-
-        # 5. Calendar + Filter button + Inbox badge + Mini Tracker switch + Settings gear: reserve room now, draw right-aligned
-        cal_info = self._calendar_badge_info(now)
-        cal_gap = 6
-        cal_w = max(24, self.fs.measure("📅") + 10)
-        filter_gap = 6
-        if filter_active:
-            filter_w = max(44, 18 + self.fs.measure(f"{shown_n}/{total_n}") + 8)
-        else:
-            filter_w = max(22, self.fs.metrics("linespace") + 8)
-        unacked_n = self._unacked_count()
-        inbox_txt = f"🔔 {unacked_n}" if unacked_n > 0 else "🔔"
-        inbox_w = max(22, self.fs.measure(inbox_txt) + 12)
-        inbox_gap = 8
-        mini_open = self.mini_open
-        gear_w, gear_gap = max(16, min(28, self.fs.measure("⚙") + 4)), 5
-        mini_w = self.fs.measure("Mini") + 6 + TOGGLE_W
-        hx_end = hx + inbox_gap + cal_w + cal_gap + filter_w + filter_gap + inbox_w + TOGGLE_GAP + mini_w + 4 + gear_gap + gear_w
-
-        y = hdr_y2 + 4
-        strip_div_y = y
-        strip_div = c.create_line(card_x1 + 2, strip_div_y, card_x1 + 3, strip_div_y, fill="#333333", width=1)
-        y += 4
-
-        # ---- Stock rows ----------------------------------------------------------------------------
         raw_sess = getattr(strip, "session", "REGULAR")
         active_sess = getattr(raw_sess, "name", getattr(raw_sess, "value", raw_sess))
         if active_sess == "OPEN":
@@ -2627,153 +3204,528 @@ class WidgetView:
         range_lbl = "PH Range" if active_sess == "PRE" else "Day Range"
         self._update_tick_flashes(rows, active_sess)
         active_tfs = self._active_tick_flashes()
-        hdr_div = None
-        hdr_div_y = 0
-        if rows:
-            lh_small = self.fs.metrics("linespace") + 2
-            for col_idx, hdr_txt, sess_key in ((1, "PH", "PRE"), (2, "RH", "REGULAR"), (3, "AH", "AFTER")):
-                is_active_col = (active_sess == sess_key)
-                hdr_col = ACCENT if is_active_col else GREY
-                hdr_item = self._t(xs[col_idx] + cw[col_idx], y, hdr_txt, hdr_col, self.fs, anchor="ne")
-                if is_active_col:
-                    hb = c.bbox(hdr_item)
-                    if hb:
-                        uy = hb[3] + 1
-                        c.create_line(hb[0], uy, hb[2], uy, fill=ACCENT, width=2)
-            y += lh_small + 4
-            hdr_div_y = y - 1
-            hdr_div = c.create_line(card_x1 + 2, hdr_div_y, card_x1 + 3, hdr_div_y, fill="#2A2A2A", width=1)
-            y += 4
-        wl, wt, wr, wb = self._widget_work_area()
-        max_w = max(360, wr - wl)
-        max_h = max(160, wb - wt)
-        shadow_pad = lk["shadow_offset"] if (lk["shadow_color"] and lk["shadow_offset"]) else 0
+
         warn_lh = self.fs.metrics("linespace") + 6
-        est_warn_h = len(warns) * warn_lh if warns else 0
-        overflow_h = lh + 4
-        row_chips = []
-        flash_rects = []
+        warn_w = max(260, canvas_w - 2 * pad - shadow_pad - 8)
+        est_warn_h = (
+            sum(self._measure_wrapped_warn_height(m, warn_w, warn_lh) for m in warns)
+            if warns
+            else 0
+        )
+        overflow_h = self.fs.metrics("linespace") + 6
+        bottom_reserve = est_warn_h + gap + dock_h + pad + shadow_pad
+
+        # ---- 2-Column Command Bento Ticker Grid ------------------------------------------------
+        y = pad
         drawn_rows = 0
         truncated_rows = False
-        for idx, r in enumerate(rows):
-            ry1, ry2 = y, y + chip_h
-            reserve = est_warn_h + card_pad + shadow_pad + (overflow_h if idx < len(rows) - 1 else 0)
-            if ry2 + reserve > max_h and idx > 0:
-                rem = len(rows) - idx
-                self._t(content_x1, y + 2, f"+{rem} more", GREY, self.fs, anchor="nw")
+        for row_start in range(0, len(rows), cols):
+            remaining_after = len(rows) - (row_start + cols)
+            need_more_h = overflow_h if remaining_after > 0 else 0
+            if (
+                y + card_h + bottom_reserve + need_more_h > max_h
+                and (row_start > 0 or y + card_h + dock_h + pad + shadow_pad > max_h)
+            ):
+                rem = len(rows) - row_start
+                self._t(pad + 2, y + 2, f"+{rem} more", GREY, self.fs, anchor="nw")
                 y += overflow_h
                 truncated_rows = True
                 break
-            drawn_rows += 1
-            self._row_hitboxes.append((ry1, ry2, r.symbol))
-            self._row_range_data[r.symbol] = (
-                getattr(r, "live_price", None),
-                getattr(r, "day_low", None),
-                getattr(r, "day_high", None),
-                getattr(r, "company_name", "") or r.nickname,
-                range_lbl,
-            )
-            if r.symbol in flashing:
-                flash_rects.append((
-                    c.create_rectangle(card_x1, ry1, card_x1 + max(table_w, 120), ry2,
-                                       fill=FLASH_BG, outline=AMBER, width=1),
-                    ry1, ry2,
-                ))
-            elif not self.transparent:
-                row_chips.append((
+
+            row_items = rows[row_start : row_start + cols]
+            for col, r in enumerate(row_items):
+                drawn_rows += 1
+                cx1 = pad + col * (card_w + gap)
+                cx2 = cx1 + card_w
+                cy1 = y
+                cy2 = y + card_h
+                self._row_hitboxes.append((cx1, cy1, cx2, cy2, r.symbol))
+                self._row_range_data[r.symbol] = (
+                    getattr(r, "live_price", None),
+                    getattr(r, "day_low", None),
+                    getattr(r, "day_high", None),
+                    getattr(r, "company_name", "") or r.nickname,
+                    range_lbl,
+                )
+
+                cat = str(getattr(r, "category", "WATCH") or "WATCH").upper()
+                is_quiet = (cat == "WATCH")
+                is_flashing = r.symbol in flashing
+                is_warn = (r.color == "amber")
+                is_closed = (r.color == "dim") or (active_sess not in ("PRE", "REGULAR", "AFTER"))
+                tf_dir = None if (is_flashing or is_warn or active_sess != "REGULAR") else active_tfs.get(r.symbol)
+
+                if is_flashing:
+                    card_fill, card_outline, rail_col = FLASH_BG, AMBER_SOLID, AMBER_SOLID
+                    inset_bg, inset_border = SURFACE_INSET, AMBER_PILL_BORDER
+                    track_col, bar_col = "#3B2B0E", AMBER_SOLID
+                elif tf_dir == "up":
+                    card_fill, card_outline, rail_col = GREEN_TICK_BG, GREEN_SOLID, GREEN_SOLID
+                    inset_bg, inset_border = TICK_UP_INSET_BG, TICK_UP_INSET_BORDER
+                    track_col, bar_col = "#182B22", GREEN_SOLID
+                elif tf_dir == "down":
+                    card_fill, card_outline, rail_col = TICK_DOWN_BG, RED_SOLID, RED_SOLID
+                    inset_bg, inset_border = TICK_DOWN_INSET_BG, TICK_DOWN_INSET_BORDER
+                    track_col, bar_col = "#2E191D", RED_SOLID
+                elif is_quiet:
+                    card_fill, card_outline, rail_col = SURFACE_QUIET, BORDER_QUIET, "#2D3340"
+                    inset_bg, inset_border = SURFACE_INSET, BORDER_QUIET
+                    track_col, bar_col = "#191C24", "#475569"
+                else:
+                    card_fill, card_outline = SURFACE_CARD, BORDER
+                    rail_col = BENTO_RAIL_COLORS.get(cat, ACCENT)
+                    inset_bg, inset_border = SURFACE_INSET, BORDER_INSET
+                    track_col, bar_col = BORDER_INSET, rail_col
+
+                if is_closed and not is_flashing and not tf_dir:
+                    bar_col = CLOSED_GREEN if r.arrow == "▲" else (CLOSED_RED if r.arrow == "▼" else CLOSED_SILVER)
+
+                card_tags = ("bento_card", f"card_{r.symbol}")
+                if is_flashing:
+                    card_tags = card_tags + ("alert_flash_card",)
+                t_click = self._transparent_clickable()
+                draw_fill = card_fill if (not self.transparent or is_flashing or tf_dir) else (TRANSPARENT_HIT_BG if t_click else "")
+                draw_outline = card_outline if (not self.transparent or is_flashing or tf_dir) else ("#1E2430" if t_click else "")
+                c.create_polygon(
+                    rounded_rect_points(cx1, cy1, cx2, cy2, 7),
+                    smooth=True,
+                    fill=draw_fill,
+                    outline=draw_outline,
+                    width=1 if draw_outline else 0,
+                    tags=card_tags,
+                )
+                c.create_rectangle(
+                    cx1, cy1 + 4, cx1 + 3, cy2 - 4,
+                    fill=rail_col, outline="", tags=("bento_rail",),
+                )
+
+                # Top row: Ticker + ellipsized Company Name | Category pill + Amber alert badge (only if > 0)
+                top_y = cy1 + card_top_pad + sym_lh / 2
+                rx = cx2 - 10
+                if getattr(r, "alerts", 0) > 0:
+                    atxt = f"{r.alerts} alert{'s' if r.alerts != 1 else ''}"
+                    aw = self.f_pill.measure(atxt) + 10
+                    apx1 = rx - aw
                     c.create_polygon(
-                        _card_pts(card_x1, ry1, card_x1 + max(table_w, 120), ry2),
-                        fill=BG2, outline="#444444", width=1,
-                    ),
-                    ry1, ry2,
-                ))
-            row_cy = (ry1 + ry2) / 2
-            is_warn = r.color == "amber"
-            is_closed = (r.color == "dim") or (active_sess not in ("PRE", "REGULAR", "AFTER"))
-            if is_warn:
-                sym_col = AMBER
-                chg_col = AMBER
-                ph_col = rh_col = ah_col = AMBER
-                ph_font = rh_font = ah_font = f
-            elif is_closed:
-                sym_col = CLOSED_FG
-                chg_col = CLOSED_GREEN if r.arrow == "▲" else (CLOSED_RED if r.arrow == "▼" else MUTED)
-                ph_col = rh_col = ah_col = CLOSED_FG
-                ph_font = rh_font = ah_font = f
-            else:
-                sym_col = FG
-                chg_col = GREEN if r.arrow == "▲" else (RED if r.arrow == "▼" else MUTED)
+                        rounded_rect_points(apx1, top_y - pill_hh, rx, top_y + pill_hh, 4),
+                        smooth=True,
+                        fill=AMBER_PILL_BG if (not self.transparent or t_click) else "",
+                        outline=AMBER_PILL_BORDER if (not self.transparent or t_click) else "",
+                        width=1 if (not self.transparent or t_click) else 0,
+                        tags=("bento_alert_pill",),
+                    )
+                    self._t((apx1 + rx) / 2, top_y, atxt, AMBER, self.f_pill, anchor="center", tags=("bento_alert_text",))
+                    rx = apx1 - 5
+
+                if cat in BENTO_CAT_PILLS:
+                    cp_bg, cp_fg, cp_border = BENTO_CAT_PILLS[cat]
+                    cw_pill = self.f_pill.measure(cat) + 10
+                    cpx1 = rx - cw_pill
+                    c.create_polygon(
+                        rounded_rect_points(cpx1, top_y - pill_hh, rx, top_y + pill_hh, 4),
+                        smooth=True,
+                        fill=cp_bg if (not self.transparent or t_click) else "",
+                        outline=cp_border if (not self.transparent or t_click) else "",
+                        width=1 if (not self.transparent or t_click) else 0,
+                        tags=("bento_cat_pill",),
+                    )
+                    self._t((cpx1 + rx) / 2, top_y, cat, cp_fg, self.f_pill, anchor="center")
+                    rx = cpx1 - 8
+                else:
+                    w_item = self._t(rx, top_y, cat, DIM, self.f_pill, anchor="e")
+                    wb_box = c.bbox(w_item)
+                    rx = (wb_box[0] if wb_box else rx - 32) - 8
+
+                sym_col = (
+                    AMBER if is_warn
+                    else (CLOSED_FG if is_closed else (FG_WHITE if tf_dir else (FG_SUBTLE if is_quiet else FG)))
+                )
+                sym_item = self._t(cx1 + 12, top_y, r.symbol, sym_col, self.f_sym, anchor="w")
+                sym_bb = c.bbox(sym_item)
+                sym_right = (sym_bb[2] if sym_bb else cx1 + 56) + 6
+
+                cname = " ".join(str(getattr(r, "company_name", "") or r.nickname or "").split())
+                if cname and cname.upper() != r.symbol.upper():
+                    comp_txt = _fit_text(self.f_comp, cname, int(rx - sym_right))
+                    if comp_txt:
+                        comp_col = "#98A69F" if tf_dir == "up" else MUTED
+                        self._t(sym_right, top_y + 1, comp_txt, comp_col, self.f_comp, anchor="w")
+
+                # Middle row: Active Price + Session Tag + Delta | Secondary Sessions Inset Well
+                ph_raw = getattr(r, "ph_price_text", "—")
+                rh_raw = getattr(r, "rh_price_text", "—")
+                ah_raw = getattr(r, "ah_price_text", "—")
                 if active_sess == "PRE":
-                    ph_col, rh_col, ah_col = FG, MUTED, MUTED
-                    ph_font, rh_font, ah_font = fb, f, f
-                elif active_sess == "REGULAR":
-                    ph_col, rh_col, ah_col = MUTED, FG, MUTED
-                    ph_font, rh_font, ah_font = f, fb, f
-                else:  # AFTER
-                    ph_col, rh_col, ah_col = MUTED, MUTED, FG
-                    ph_font, rh_font, ah_font = f, f, fb
-                tf_dir = None if (r.symbol in flashing or active_sess != "REGULAR") else active_tfs.get(r.symbol)
-                if tf_dir:
-                    rh_col = TICK_FLASH_UP if tf_dir == "up" else TICK_FLASH_DOWN
-            tail_txt = r.warning or ""
-            if r.warning or is_warn:
-                tail_col = AMBER
-            else:
-                tail_col = CLOSED_FG if is_closed else FG
-            self._t(xs[0], row_cy, r.symbol, sym_col, fb, anchor="w")
-            self._t(xs[1] + cw[1], row_cy, getattr(r, "ph_price_text", "—"), ph_col, ph_font, anchor="e")
-            self._t(xs[2] + cw[2], row_cy, getattr(r, "rh_price_text", "—"), rh_col, rh_font, anchor="e")
-            self._t(xs[3] + cw[3], row_cy, getattr(r, "ah_price_text", "—"), ah_col, ah_font, anchor="e")
-            self._t(xs[4], row_cy, f"{r.arrow} {r.change_text}".strip(), chg_col, f, anchor="w")
-            self._t(xs[5], row_cy, r.category, MUTED, f, anchor="w")
-            if tail_txt:
-                self._t(xs[6], row_cy, tail_txt, tail_col, f, anchor="w")
-            self._t(xs[7], row_cy, f"{r.alerts} alert{'s' if r.alerts != 1 else ''}", MUTED, f, anchor="w")
-            y += row_step
+                    act_lbl, act_raw = "PH", ph_raw
+                    sec_pairs = (("RH", rh_raw), ("AH", ah_raw))
+                elif active_sess == "AFTER":
+                    act_lbl, act_raw = "AH", ah_raw
+                    sec_pairs = (("PH", ph_raw), ("RH", rh_raw))
+                else:
+                    act_lbl, act_raw = "RH", rh_raw
+                    sec_pairs = (("PH", ph_raw), ("AH", ah_raw))
+
+                sec_line1 = f"{sec_pairs[0][0]} {sec_pairs[0][1]}"
+                sec_line2 = f"{sec_pairs[1][0]} {sec_pairs[1][1]}"
+                sec_w = max(self.f_micro.measure(sec_line1), self.f_micro.measure(sec_line2)) + 14
+                sec_h = self.f_micro.metrics("linespace") * 2 + 8
+                sx2 = cx2 - 10
+                sx1 = sx2 - sec_w
+                sy1 = cy2 - 8 - sec_h
+                sy2 = cy2 - 8
+                if not is_quiet:
+                    c.create_polygon(
+                        rounded_rect_points(sx1, sy1, sx2, sy2, 5),
+                        smooth=True,
+                        fill=inset_bg if not self.transparent else "",
+                        outline=inset_border if not self.transparent else "",
+                        width=1 if not self.transparent else 0,
+                        tags=("bento_inset",),
+                    )
+                sec_col = "#98A69F" if tf_dir == "up" else (CLOSED_FG if is_closed else (DIM if is_quiet else MUTED))
+                self._t(sx2 - 7, sy1 + 4, sec_line1, sec_col, self.f_micro, anchor="ne")
+                self._t(sx2 - 7, sy2 - 4, sec_line2, sec_col, self.f_micro, anchor="se")
+
+                bot_edge = cy2 - card_bot_pad - 2
+                delta_y = bot_edge - delta_lh / 2
+                px_y = max(
+                    cy1 + card_top_pad + sym_lh + card_row_gap_1 + price_lh / 2,
+                    delta_y - delta_lh / 2 - card_row_gap_2 - price_lh / 2,
+                )
+                act_txt = _fmt_price_cell(act_raw)
+                price_font = self.f_price_quiet if is_quiet else self.f_price
+                avail_price_w = max(40, int(sx1 - (cx1 + 12) - 6))
+                use_price_font = self._fit_price_font(act_txt, price_font, avail_price_w)
+                price_col = (
+                    AMBER if is_warn
+                    else (
+                        CLOSED_FG if is_closed
+                        else (
+                            TICK_FLASH_UP if tf_dir == "up"
+                            else (TICK_FLASH_DOWN if tf_dir == "down" else (FG_SECONDARY if is_quiet else FG_WHITE))
+                        )
+                    )
+                )
+                p_item = self._t(
+                    cx1 + 12, px_y, act_txt, price_col, use_price_font, anchor="w",
+                    tags=("bento_price", f"price_{r.symbol}"),
+                )
+                p_bb = c.bbox(p_item)
+                tag_x = (p_bb[2] if p_bb else cx1 + 88) + 6
+                tag_col = (
+                    AMBER if is_warn
+                    else (
+                        CLOSED_FG if is_closed
+                        else (
+                            TICK_FLASH_UP if tf_dir == "up"
+                            else (TICK_FLASH_DOWN if tf_dir == "down" else (DIM if is_quiet else ACCENT_FG))
+                        )
+                    )
+                )
+                if tag_x + self.f_pill.measure(act_lbl) <= sx1 - 4:
+                    self._t(tag_x, px_y + 1, act_lbl, tag_col, self.f_pill, anchor="w")
+
+                delta_max_w = max(40, int(sx1 - (cx1 + 12) - 6))
+                if r.warning:
+                    d_txt = _fit_text(self.f_delta, r.warning, delta_max_w)
+                    d_col = AMBER
+                else:
+                    d_txt = _fit_text(self.f_delta, f"{r.arrow} {r.change_text}".strip(), delta_max_w)
+                    if is_warn:
+                        d_col = AMBER
+                    elif is_closed:
+                        d_col = CLOSED_GREEN if r.arrow == "▲" else (CLOSED_RED if r.arrow == "▼" else MUTED)
+                    else:
+                        d_col = GREEN if r.arrow == "▲" else (RED if r.arrow == "▼" else MUTED)
+                self._t(cx1 + 12, delta_y, d_txt, d_col, self.f_delta, anchor="w")
+
+                # Bottom 2px Day Range / PH Range micro-bar (strictly real in-memory bounds)
+                bar_x1 = cx1 + 3
+                bar_x2 = cx2 - 2
+                c.create_rectangle(bar_x1, cy2 - 2, bar_x2, cy2, fill=track_col, outline="", tags=("bento_range_track",))
+                dr_info = format_day_range_info(
+                    getattr(r, "live_price", None),
+                    getattr(r, "day_low", None),
+                    getattr(r, "day_high", None),
+                )
+                if dr_info is not None:
+                    fill_w = max(2, int(round(dr_info["frac"] * (bar_x2 - bar_x1))))
+                    c.create_rectangle(
+                        bar_x1, cy2 - 2, min(bar_x2, bar_x1 + fill_w), cy2,
+                        fill=bar_col, outline="", tags=("bento_range_fill",),
+                    )
+
+            y += card_h + gap
+
+        t_click = self._transparent_clickable()
         if not rows:
-            empty_msg = "No stocks matching filter" if all_rows else "Click ⚙ or Alt+Shift+W, then + Add stock."
-            item = self._t(content_x1, y, empty_msg, GREY, f)
-            table_w = max(table_w, c.bbox(item)[2] - content_x1)
-            y += lh
-        max_inner_w = max(360, max_w - 2 * card_pad - 2 * inner_pad - shadow_pad)
-        inner_w = min(max_inner_w, max(360, table_w, hx_end - content_x1))
-        for msg in warns:
-            if y + warn_lh + card_pad + shadow_pad > max_h:
+            empty_msg = "No stocks matching filter" if all_rows else "Click Settings or press Alt+Shift+W, then + Add stock."
+            ey1, ey2 = y, y + 42
+            c.create_polygon(
+                rounded_rect_points(pad, ey1, canvas_w - pad - shadow_pad, ey2, 7),
+                smooth=True,
+                fill=(TRANSPARENT_HIT_BG if t_click else "") if self.transparent else SURFACE_QUIET,
+                outline=BORDER_QUIET if (not self.transparent or t_click) else "",
+                width=1 if (not self.transparent or t_click) else 0,
+            )
+            self._t(
+                (pad + canvas_w - pad - shadow_pad) / 2, (ey1 + ey2) / 2,
+                empty_msg, MUTED, self.fs, anchor="center",
+            )
+            y = ey2 + gap
+
+        if warns:
+            for w_idx, msg in enumerate(warns):
+                if y + warn_lh + dock_h + pad + shadow_pad > max_h:
+                    if y + self.fs.metrics("linespace") + 4 + dock_h + pad + shadow_pad <= max_h:
+                        rem_w = len(warns) - w_idx
+                        ov_item = self._t(pad + 4, y, f"+{rem_w} more warning(s)", AMBER, self.fs, tags=(f"warn_line_{w_idx}",))
+                        bb = c.bbox(ov_item)
+                        y = (bb[3] if bb else y + warn_lh) + 4
+                    break
+                wtag = f"warn_line_{w_idx}"
+                item = self._t(pad + 4, y, msg, AMBER, self.fs, width=warn_w, tags=(wtag,))
+                bb = c.bbox(item)
+                next_y = (bb[3] if bb else y + warn_lh) + 4
+                if next_y + dock_h + pad + shadow_pad > max_h:
+                    c.delete(wtag)
+                    rem_w = len(warns) - w_idx
+                    if y + self.fs.metrics("linespace") + 4 + dock_h + pad + shadow_pad <= max_h:
+                        ov_item = self._t(pad + 4, y, f"+{rem_w} more warning(s)", AMBER, self.fs, tags=(wtag,))
+                        bb2 = c.bbox(ov_item)
+                        if bb2 and bb2[3] + 4 + dock_h + pad + shadow_pad <= max_h:
+                            y = bb2[3] + 4
+                        else:
+                            c.delete(wtag)
+                    break
+                y = next_y
+
+        # ---- Pinned Bottom Utility Dock -------------------------------------------------------
+        dock_x1 = pad
+        dock_x2 = canvas_w - pad - shadow_pad
+        dock_y1 = y
+        dock_y2 = dock_y1 + dock_h
+        dock_cy = (dock_y1 + dock_y2) // 2
+        c.create_polygon(
+            rounded_rect_points(dock_x1, dock_y1, dock_x2, dock_y2, 8),
+            smooth=True,
+            fill=(TRANSPARENT_HIT_BG if t_click else "") if self.transparent else SURFACE_DOCK,
+            outline=BORDER if (not self.transparent or t_click) else "",
+            width=1 if (not self.transparent or t_click) else 0,
+            tags=("header_card", "bento_dock"),
+        )
+
+        # Left status cluster
+        hx = dock_x1 + 10
+        pill_hh = dock_pill_hh
+        self._hb_max_ring_r = max(4.0, dock_h / 2.0 - 1.0)
+
+        # 1. Sun / Moon Lucide icon pill
+        is_ext_off = active_sess in ("PRE", "AFTER") and bool(strip.heartbeat_dim)
+        sm_tag = "status_sun_moon"
+        sm_bg_fill = (TRANSPARENT_HIT_BG if t_click else "") if self.transparent else "#181C26"
+        c.create_polygon(
+            rounded_rect_points(hx, dock_cy - pill_hh, hx + 24, dock_cy + pill_hh, 6),
+            smooth=True,
+            fill=sm_bg_fill,
+            outline="#262B38" if (not self.transparent or t_click) else "",
+            width=1 if (not self.transparent or t_click) else 0,
+            tags=(sm_tag,),
+        )
+        sm_icon_name = "moon" if (active_sess == "CLOSED" or is_ext_off) else "sun"
+        sm_icon_tone = "muted" if (active_sess == "CLOSED" or is_ext_off) else ("amber" if active_sess == "REGULAR" else "accent_fg")
+        sm_img = get_icon(sm_icon_name, tone=sm_icon_tone, size=14, master=self.root)
+        self._canvas_icon_refs.append(sm_img)
+        c.create_image(hx + 12, dock_cy, image=sm_img, anchor="center", tags=(sm_tag,))
+        self._bind_tooltip(sm_tag, strip.session_tooltip)
+        hx += 32
+
+        # 2. Heartbeat dot & sonar ripple wave
+        hb_tag = "status_heartbeat"
+        base_r = 4.0
+        self._hb_base_r = base_r
+        self._hb_color = strip.heartbeat_color
+        self._hb_dim = strip.heartbeat_dim
+        cx = hx + 5
+        self._hb_center = (cx, dock_cy)
+        if strip.heartbeat_dim:
+            core_col = DIM_DOT_COLORS.get(strip.heartbeat_color, DIM)
+        else:
+            core_col = {"green": GREEN_SOLID, "amber": AMBER_SOLID, "red": RED_SOLID}.get(strip.heartbeat_color, GREY)
+        self._hb_ring_id = c.create_oval(
+            cx - base_r, dock_cy - base_r, cx + base_r, dock_cy + base_r,
+            outline="", width=0, tags=(hb_tag, "status_heartbeat_ring"),
+        )
+        self._hb_core_id = c.create_oval(
+            cx - base_r, dock_cy - base_r, cx + base_r, dock_cy + base_r,
+            fill=core_col, outline="", tags=(hb_tag,),
+        )
+        self._bind_tooltip(hb_tag, strip.heartbeat_tooltip)
+        hx = cx + 12
+
+        # Pre-compute right 5-control cluster widths; progressively compact on narrow work areas
+        cal_info = self._calendar_badge_info(now)
+        unacked_n = self._unacked_count()
+        unacked_disp = "99+" if unacked_n > 99 else str(unacked_n)
+        mini_open = self.mini_open
+        filter_lbl = f"{shown_n}/{total_n}" if filter_active else "Filter"
+
+        def _layout_right_cluster(*, filter_show_lbl: bool, mini_show_lbl: bool, tight: bool):
+            cg = 3 if tight else 6
+            cw_cal = 24 if tight else 28
+            cw_gear = 24 if tight else 28
+            if filter_show_lbl:
+                cw_filter = 16 + 6 + self.f_dock.measure(filter_lbl) + 14
+            else:
+                cw_filter = 24 if tight else 28
+            if unacked_n > 0:
+                cw_inbox = (22 if tight else 28) + max(14, self.f_dock_pill.measure(unacked_disp) + (6 if tight else 10))
+            else:
+                cw_inbox = 24 if tight else 28
+            if mini_show_lbl:
+                cw_mini = self.f_dock.measure("Mini") + 8 + TOGGLE_W + 14
+            else:
+                cw_mini = TOGGLE_W + (6 if tight else 10)
+            gx2 = dock_x2 - (6 if tight else 10)
+            mx1 = gx2 - cw_gear - cg - cw_mini
+            ix2 = mx1 - cg
+            fx2 = ix2 - cw_inbox - cg
+            cx2 = fx2 - cw_filter - cg
+            cx1 = cx2 - cw_cal
+            return cg, cw_cal, cw_filter, cw_inbox, cw_mini, cw_gear, gx2, mx1, ix2, fx2, cx2, cx1
+
+        filter_show_lbl, mini_show_lbl, tight = True, True, False
+        ctrl_gap, cal_w, filter_w, inbox_w, mini_w, gear_w, gear_x2, mini_x1, inbox_x2, filter_x2, cal_x2, cal_x1 = (
+            _layout_right_cluster(filter_show_lbl=True, mini_show_lbl=True, tight=False)
+        )
+        if cal_x1 < hx + 8:
+            filter_show_lbl = False
+            ctrl_gap, cal_w, filter_w, inbox_w, mini_w, gear_w, gear_x2, mini_x1, inbox_x2, filter_x2, cal_x2, cal_x1 = (
+                _layout_right_cluster(filter_show_lbl=False, mini_show_lbl=True, tight=False)
+            )
+        if cal_x1 < hx + 8:
+            mini_show_lbl = False
+            ctrl_gap, cal_w, filter_w, inbox_w, mini_w, gear_w, gear_x2, mini_x1, inbox_x2, filter_x2, cal_x2, cal_x1 = (
+                _layout_right_cluster(filter_show_lbl=False, mini_show_lbl=False, tight=False)
+            )
+        if cal_x1 < hx + 8:
+            tight = True
+            ctrl_gap, cal_w, filter_w, inbox_w, mini_w, gear_w, gear_x2, mini_x1, inbox_x2, filter_x2, cal_x2, cal_x1 = (
+                _layout_right_cluster(filter_show_lbl=False, mini_show_lbl=False, tight=True)
+            )
+        max_left_x = cal_x1 - 8
+
+        # 3. Compact session label (dropped if crowded) + dual clocks
+        if is_ext_off:
+            sess_label = "PH OFF" if active_sess == "PRE" else "AH OFF"
+            sess_col = CLOSED_SILVER
+        else:
+            sess_label = {"PRE": "PH LIVE", "REGULAR": "RH LIVE", "AFTER": "AH LIVE"}.get(active_sess, "CLOSED")
+            sess_col = CLOSED_SILVER if active_sess == "CLOSED" else ACCENT_FG
+        sess_prefix_w = self.f_dock.measure(sess_label) + 6 + self.f_dock.measure("·") + 6
+        clock_str = f"{hv.ist} | {hv.ny}"
+        raw_clock_w = self.f_dock_clock.measure(clock_str) + 10
+        muted_w = 18 if hv.muted else 0
+
+        prob_widths = [
+            16 + (self.f_dock_badge.measure(p.badge) + 4 if p.badge else 0) + 6
+            for p in strip.problems
+        ]
+
+        def _ov_width(ov_n: int) -> int:
+            return (self.f_dock_badge.measure(f"+{ov_n}") + 6) if ov_n > 0 else 0
+
+        total_with_prefix = (
+            hx + sess_prefix_w + raw_clock_w + sum(prob_widths) + _ov_width(strip.overflow_count) + muted_w
+        )
+        show_sess_prefix = (total_with_prefix <= max_left_x)
+        if show_sess_prefix:
+            s_item = self._t(hx, dock_cy, sess_label, sess_col, self.f_dock, anchor="w")
+            s_bb = c.bbox(s_item)
+            hx = (s_bb[2] if s_bb else hx + 46) + 6
+            dot_item = self._t(hx, dock_cy, "·", "#3E4556", self.f_dock, anchor="w")
+            d_bb = c.bbox(dot_item)
+            hx = (d_bb[2] if d_bb else hx + 6) + 6
+
+        shown_probs = list(strip.problems)
+        shown_widths = list(prob_widths)
+        extra_overflow = int(strip.overflow_count or 0)
+        folded_probs: list = []
+        while shown_probs and (hx + raw_clock_w + sum(shown_widths) + _ov_width(extra_overflow) + muted_w > max_left_x):
+            folded_probs.append(shown_probs.pop())
+            shown_widths.pop()
+            extra_overflow += 1
+
+        max_clock_w = max(0, max_left_x - hx - sum(shown_widths) - _ov_width(extra_overflow) - muted_w - 10)
+        disp_clock = clock_str if self.f_dock_clock.measure(clock_str) <= max_clock_w else _fit_text(
+            self.f_dock_clock, clock_str, max_clock_w
+        )
+        if disp_clock:
+            clk_item = self._t(hx, dock_cy, disp_clock, FG_SECONDARY, self.f_dock_clock, anchor="w", tags=("status_clocks",))
+            self._bind_tooltip("status_clocks", f"{strip.session_tooltip} · {strip.heartbeat_tooltip}")
+            hx = (c.bbox(clk_item)[2] if c.bbox(clk_item) else hx + self.f_dock_clock.measure(disp_clock)) + 10
+        self._clock_str = disp_clock
+        self._clock_slot_w = max(self.f_dock_clock.measure(disp_clock), max_clock_w)
+
+        # 4. Problem Lucide icons (ordered Red first, then Amber, ZERO emojis)
+        for idx, prob in enumerate(shown_probs):
+            if hx + shown_widths[idx] + muted_w > max_left_x:
+                folded_probs.extend(shown_probs[idx:])
+                extra_overflow += len(shown_probs) - idx
                 break
-            item = self._t(content_x1, y + 4, msg, AMBER, self.fs, width=inner_w)
-            y = min(max_h - card_pad - shadow_pad, c.bbox(item)[3] + 2)
-        total_w = min(max_w, card_pad + inner_pad + inner_w + inner_pad + card_pad + shadow_pad)
-        if drawn_rows and not truncated_rows and not warns:
-            y -= row_gap
-        total_h = min(max_h, y + card_pad + shadow_pad)
-        card_x2 = total_w - card_pad - shadow_pad
-        if header_card is not None:
-            c.coords(header_card, *_card_pts(card_x1, hdr_y1, card_x2, hdr_y2))
-        for chip_id, ry1, ry2 in row_chips:
-            c.coords(chip_id, *_card_pts(card_x1, ry1, card_x2, ry2))
-        for rect_id, ry1, ry2 in flash_rects:
-            c.coords(rect_id, card_x1, ry1, card_x2, ry2)
-        c.coords(strip_div, card_x1 + 2, strip_div_y, card_x2 - 2, strip_div_y)
-        if hdr_div is not None:
-            c.coords(hdr_div, card_x1 + 2, hdr_div_y, card_x2 - 2, hdr_div_y)
-        gear_x2 = card_x2 - inner_pad
-        mini_x1 = gear_x2 - gear_w - gear_gap - mini_w - 4
-        inbox_x2 = mini_x1 - 8
-        filter_x2 = inbox_x2 - inbox_w - filter_gap
-        cal_x2 = filter_x2 - filter_w - cal_gap
-        self._draw_calendar_btn(cal_x2, header_mid, cal_w, cal_info, pill_hh=pill_hh)
-        self._draw_main_filter_btn(filter_x2, header_mid, filter_w, filter_active, shown_n, total_n, pill_hh=pill_hh)
-        self._draw_inbox_badge(inbox_x2, header_mid, inbox_w, unacked_n, pill_hh=pill_hh)
-        self._draw_mini_toggle(mini_x1, header_mid, mini_open)
-        self._draw_settings_gear(gear_x2, header_mid, gear_w, pill_hh=pill_hh)
-        c.config(width=total_w, height=total_h)
-        bw = 0 if self.transparent else 1
-        self.layer.fit(total_w + 2 * bw, total_h + 2 * bw)
+            ptag = f"status_problem_{idx}"
+            p_tone = "red" if prob.color == "red" else "amber"
+            p_col = RED if prob.color == "red" else AMBER
+            p_icon_name = PROBLEM_ICON_MAP.get(prob.kind, "alert_triangle")
+            p_img = get_icon(p_icon_name, tone=p_tone, size=14, master=self.root)
+            self._canvas_icon_refs.append(p_img)
+            c.create_image(hx + 7, dock_cy, image=p_img, anchor="center", tags=(ptag,))
+            hx += 16
+            if prob.badge:
+                b_item = self._t(hx, dock_cy, prob.badge, p_col, self.f_dock_badge, anchor="w", tags=(ptag,))
+                b_bb = c.bbox(b_item)
+                hx = (b_bb[2] if b_bb else hx + 8) + 4
+            self._bind_tooltip(ptag, prob.tooltip)
+            hx += 6
+
+        if extra_overflow > 0:
+            ov_txt = f"+{extra_overflow}"
+            ov_w = self.f_dock_badge.measure(ov_txt)
+            if hx + ov_w <= max_left_x:
+                otag = "status_problem_overflow"
+                o_item = self._t(hx, dock_cy, ov_txt, AMBER, self.f_dock_badge, anchor="w", tags=(otag,))
+                o_bb = c.bbox(o_item)
+                ov_parts = [strip.overflow_tooltip] if strip.overflow_tooltip else []
+                ov_parts.extend(p.tooltip for p in reversed(folded_probs) if getattr(p, "tooltip", ""))
+                self._bind_tooltip(otag, " · ".join(ov_parts) or f"{extra_overflow} more problem(s)")
+                hx = (o_bb[2] if o_bb else hx + ov_w) + 6
+
+        if hv.muted and hx + 14 <= max_left_x:
+            mtag = "status_muted"
+            m_img = get_icon("volume_x", tone="amber", size=14, master=self.root)
+            self._canvas_icon_refs.append(m_img)
+            c.create_image(hx + 7, dock_cy, image=m_img, anchor="center", tags=(mtag,))
+            self._bind_tooltip(mtag, "Alerts muted")
+            hx += 18
+
+        # 5. Right 5-control cluster: Calendar | Filter | Bell | Mini | Settings
+        self._draw_calendar_btn(cal_x2, dock_cy, cal_w, cal_info, pill_hh=pill_hh)
+        self._draw_main_filter_btn(
+            filter_x2, dock_cy, filter_w, filter_active, shown_n, total_n,
+            pill_hh=pill_hh, show_label=filter_show_lbl,
+        )
+        self._draw_inbox_badge(inbox_x2, dock_cy, inbox_w, unacked_n, pill_hh=pill_hh)
+        self._draw_mini_toggle(
+            mini_x1, dock_cy, mini_open, pill_w=mini_w, pill_hh=pill_hh, show_label=mini_show_lbl,
+        )
+        self._draw_settings_gear(gear_x2, dock_cy, gear_w, pill_hh=pill_hh)
+
+        total_h = min(max_h, dock_y2 + pad + shadow_pad)
+        c.config(width=canvas_w, height=total_h)
+        self.layer.fit(canvas_w + 2 * bw, total_h + 2 * bw)
         self._last_render_sig = self._render_signature(
             strip, hv, rows, warns, flashing, unacked_n, mini_open, active_tfs, filter_meta,
         )
-        self._clock_str = clock_str
-        self._clock_slot_w = f.measure(clock_str)
         if self._row_popover.is_open:
             psym = self._row_popover.symbol
             if psym in self._row_range_data:
@@ -2788,12 +3740,12 @@ class WidgetView:
             self._trigger_heartbeat_pulse()
         if self.moving:
             c.create_rectangle(
-                1, 1, max(2, total_w - 2), max(2, total_h - 2),
+                1, 1, max(2, canvas_w - 2), max(2, total_h - 2),
                 outline=ACCENT, width=2, tags=("move_mode_outline",),
             )
             if self._move_bar is not None:
                 self._position_move_bar()
-        return total_w, total_h
+        return canvas_w, total_h
 
     # ---- Inbox badge, Mini Tracker switch & Settings gear ----------------------------------------
     def _unacked_count(self) -> int:
@@ -2810,7 +3762,11 @@ class WidgetView:
         if self._cleaned_up or not self._root_exists():
             return
         if not self.hidden:
-            self.refresh()
+            self._suppress_inbox_refresh = True
+            try:
+                self.refresh()
+            finally:
+                self._suppress_inbox_refresh = False
         if self.inbox_dlg is not None:
             try:
                 if self.inbox_dlg.winfo_exists():
@@ -2853,7 +3809,7 @@ class WidgetView:
             except tk.TclError:
                 self.inbox_dlg = None
         if not self.editing and self.in_calendar:
-            self.exit_calendar()
+            self.exit_calendar(hide_after=True)
         if self._has_view("onboarding"):
             self._pop_view("onboarding", resume=False)
         _BACK_LABELS = {
@@ -2888,7 +3844,7 @@ class WidgetView:
         self._push_view(
             "inbox",
             panel,
-            fit_fn=lambda: self._fit_panel(panel, min_w=540, min_h=200, max_w_ratio=0.92, max_h_ratio=0.88, cap_h=560),
+            fit_fn=lambda: self._fit_workspace_view(panel),
             cleanup_fn=_cleanup,
             wheel_fn=panel.on_mousewheel,
         )
@@ -2904,8 +3860,24 @@ class WidgetView:
             return fn(symbol)
         return None
 
+    def _symbol_at_canvas_xy(self, x: float, y: float) -> str | None:
+        for hb in self._row_hitboxes:
+            if len(hb) == 5:
+                rx1, ry1, rx2, ry2, sym = hb
+                if rx1 <= x <= rx2 and ry1 <= y <= ry2:
+                    return sym
+            else:
+                ry1, ry2, sym = hb
+                if ry1 <= y <= ry2:
+                    return sym
+        return None
+
     def _symbol_at_canvas_y(self, y: float) -> str | None:
-        for ry1, ry2, sym in self._row_hitboxes:
+        for hb in self._row_hitboxes:
+            if len(hb) == 5:
+                _rx1, ry1, _rx2, ry2, sym = hb
+            else:
+                ry1, ry2, sym = hb
             if ry1 <= y <= ry2:
                 return sym
         return None
@@ -2915,14 +3887,14 @@ class WidgetView:
         if pop is not None:
             pop.hide()
 
-    def _row_popover_actions(self, symbol: str) -> list:
+    def _row_popover_grid_actions(self, symbol: str) -> list[dict]:
         # Intentional: Main HUD rows omit hover tooltips in favor of right-click StockRowPopover,
-        # and omit Alerts Inbox here because the header bell badge is always visible.
+        # and omit Alerts Inbox here because the dock bell badge is always visible.
         return [
-            (f"Open Chart ({symbol}) ↗", lambda s=symbol: self.open_chart(s)),
-            (f"Edit {symbol}...", lambda s=symbol: self.open_stock_editor(s)),
-            None,
-            ("Filter...", self.open_main_filter),
+            {"label": "Edit Stock", "cmd": lambda s=symbol: self.open_stock_editor(s), "icon": "pencil", "highlight": False},
+            {"label": "+ Add Alert", "cmd": lambda s=symbol: self.open_new_alert_for_stock(s), "icon": "plus", "highlight": True},
+            {"label": "Open Chart", "cmd": lambda s=symbol: self.open_chart(s), "icon": "external_link", "highlight": False},
+            {"label": "Filter...", "cmd": self.open_main_filter, "icon": "filter", "highlight": False},
         ]
 
     def _on_canvas_left_press(self, _e=None) -> None:
@@ -2932,7 +3904,10 @@ class WidgetView:
     def _on_canvas_double_click(self, e) -> str | None:
         if self.moving or self.editing or self.hidden:
             return None
-        sym = self._symbol_at_canvas_y(float(e.y))
+        if hasattr(e, "x"):
+            sym = self._symbol_at_canvas_xy(float(e.x), float(e.y))
+        else:
+            sym = self._symbol_at_canvas_y(float(e.y))
         if not sym:
             return None
         self.hide_tooltip()
@@ -2943,7 +3918,10 @@ class WidgetView:
     def _on_canvas_right_click(self, e) -> str | None:
         if self.moving or self.editing or self.hidden:
             return None
-        sym = self._symbol_at_canvas_y(float(e.y))
+        if hasattr(e, "x"):
+            sym = self._symbol_at_canvas_xy(float(e.x), float(e.y))
+        else:
+            sym = self._symbol_at_canvas_y(float(e.y))
         if not sym:
             self._hide_row_popover()
             return None
@@ -2951,7 +3929,7 @@ class WidgetView:
         p, lo, hi, cname, rlbl = self._row_range_data.get(sym, (None, None, None, "", "Day Range"))
         self._row_popover.show(
             sym, p, lo, hi, int(e.x_root), int(e.y_root),
-            actions=self._row_popover_actions(sym),
+            grid_actions=self._row_popover_grid_actions(sym),
             work_area_fn=self._tooltip_work_area,
             company_name=cname,
             range_label=rlbl,
@@ -2966,26 +3944,37 @@ class WidgetView:
         prev_px, prev_py = self.look.get("pos_x"), self.look.get("pos_y")
         if isinstance(patch, dict):
             self.look = merged_look({**self.look, **patch})
-            if patch.get("pos_x") is None and prev_px is not None:
+            saved_pos_fn = getattr(self.ctrl, "get_widget_position", None)
+            has_saved_pos = callable(saved_pos_fn) and saved_pos_fn() is not None
+            if ("pos_x" not in patch or (patch.get("pos_x") is None and has_saved_pos)) and prev_px is not None:
                 self.look["pos_x"] = prev_px
-            if patch.get("pos_y") is None and prev_py is not None:
+            if ("pos_y" not in patch or (patch.get("pos_y") is None and has_saved_pos)) and prev_py is not None:
                 self.look["pos_y"] = prev_py
         lk = self.look
         self.transparent = lk["background_mode"] == "transparent"
         self.bg = TRANSPARENT_KEY if self.transparent else lk["panel_color"]
         sz = int(lk.get("size", 11))
-        fam = str(lk.get("font") or "").strip()
-        for font_obj, new_sz in (
-            (self.f, sz),
-            (self.fb, sz),
-            (self.fs, max(8, sz - 2)),
-            (self.fbadge, max(7, sz - 3)),
+        fam = str(lk.get("font") or UI_FONT).strip() or UI_FONT
+        mono_fam = resolve_mono_family(self.root)
+        for font_obj, new_fam, new_sz in (
+            (self.f, fam, sz),
+            (self.fb, fam, sz),
+            (self.fs, fam, max(8, sz - 2)),
+            (self.fbadge, mono_fam, max(7, sz - 3)),
+            (self.f_sym, fam, max(9, sz - 1)),
+            (self.f_comp, fam, max(8, sz - 3)),
+            (self.f_price, mono_fam, max(11, sz + 2)),
+            (self.f_price_quiet, mono_fam, max(10, sz + 1)),
+            (self.f_delta, mono_fam, max(8, sz - 3)),
+            (self.f_micro, mono_fam, max(7, sz - 3)),
+            (self.f_pill, fam, max(7, sz - 4)),
+            (self.f_dock, fam, max(7, min(8, sz - 3))),
+            (self.f_dock_clock, mono_fam, max(7, min(9, sz - 3))),
+            (self.f_dock_badge, mono_fam, max(7, min(8, sz - 3))),
+            (self.f_dock_pill, fam, max(7, min(8, sz - 4))),
         ):
             try:
-                if fam:
-                    font_obj.config(family=fam, size=new_sz)
-                else:
-                    font_obj.config(size=new_sz)
+                font_obj.config(family=new_fam, size=new_sz)
             except tk.TclError:
                 pass
         try:
@@ -3004,7 +3993,7 @@ class WidgetView:
                 self.canvas.config(bg=self.bg, highlightthickness=0)
             else:
                 self.canvas.config(bg=self.bg, highlightthickness=1,
-                                   highlightbackground="#444444", highlightcolor="#444444")
+                                   highlightbackground=BORDER, highlightcolor=BORDER)
         apply_fn = getattr(self.layer, "apply_look", None)
         if callable(apply_fn):
             apply_fn(self.look)
@@ -3037,10 +4026,25 @@ class WidgetView:
         if not self._view_stack and not self.editing and not self.in_calendar and (not self.hidden or self.peeking):
             self.render()
 
+    def _maybe_open_pending_onboarding(self) -> None:
+        if not self._pending_onboarding or self.hidden or self.moving or self._view_stack:
+            return
+        self._pending_onboarding = False
+        if not getattr(self.ctrl, "is_demo", False):
+            total_keys = 0
+            info_fn = getattr(self.ctrl, "key_pool_info", None)
+            if callable(info_fn):
+                try:
+                    total_keys = int((info_fn() or {}).get("total", 0))
+                except Exception:
+                    total_keys = 0
+            if total_keys == 0:
+                self.open_api_key_onboarding()
+
     def open_api_key_onboarding(self) -> None:
         if self._cleaned_up or not self._root_exists():
             return
-        if self.hidden:
+        if self.hidden or self.moving or bool(self._view_stack):
             self._pending_onboarding = True
             return
         self._pending_onboarding = False
@@ -3072,8 +4076,9 @@ class WidgetView:
         self._push_view(
             "onboarding",
             panel,
-            fit_fn=lambda: self._fit_panel(panel, min_w=420, min_h=180, max_w_ratio=0.92, max_h_ratio=0.88, cap_h=560),
+            fit_fn=lambda: self._fit_workspace_view(panel),
             cleanup_fn=_cleanup,
+            wheel_fn=getattr(panel, "on_mousewheel", None),
             auto_focus=False,
         )
 
@@ -3127,7 +4132,7 @@ class WidgetView:
                 pass
         if self.editing:
             self._drain_above_edit(resume=False)
-        self.open_stock_editor(symbol)
+        self.open_stock_editor(symbol, force=True)
         opened_alert = False
         if (
             alert_id
@@ -3157,9 +4162,9 @@ class WidgetView:
         try:
             c.config(cursor="hand2")
             if items:
-                c.itemconfig(items["lbl"], fill="#FFFFFF")
-                if not self.transparent:
-                    c.itemconfig(items["bg"], fill=BTN)
+                c.itemconfig(items["lbl"], image=items["ico_hover"])
+                if items.get("base_fill"):
+                    c.itemconfig(items["bg"], fill=SURFACE_HOVER)
         except tk.TclError:
             pass
 
@@ -3172,8 +4177,8 @@ class WidgetView:
         try:
             c.config(cursor="")
             if items:
-                c.itemconfig(items["lbl"], fill=items["fg"])
-                if not self.transparent:
+                c.itemconfig(items["lbl"], image=items["ico"])
+                if items.get("base_fill"):
                     c.itemconfig(items["bg"], fill=items["base_fill"])
         except tk.TclError:
             pass
@@ -3192,26 +4197,32 @@ class WidgetView:
             self.hide_tooltip()
             self.toggle_calendar()
 
-    def _draw_calendar_btn(self, x2: int, cy: int, w: int, cal_info: dict, *, pill_hh: int = 9) -> None:
+    def _draw_calendar_btn(self, x2: int, cy: int, w: int, cal_info: dict, *, pill_hh: int = 12) -> None:
         c, tag = self.canvas, "status_calendar_btn"
         cx1, cx2 = x2 - w, x2
         cy1, cy2 = cy - pill_hh, cy + pill_hh
-        base_fill = "" if self.transparent else BG2
+        t_click = self._transparent_clickable()
+        base_fill = (TRANSPARENT_HIT_BG if t_click else "") if self.transparent else SURFACE_CTRL
+        outline_col = BORDER_CTRL if (not self.transparent or t_click) else ""
         bg_poly = c.create_polygon(
-            rounded_rect_points(cx1, cy1, cx2, cy2, 4), smooth=True,
-            fill=base_fill, outline="", width=0,
+            rounded_rect_points(cx1, cy1, cx2, cy2, 6), smooth=True,
+            fill=base_fill, outline=outline_col, width=1 if outline_col else 0,
             tags=(tag, "calendar_btn_bg"),
         )
-        fg = MUTED
-        lbl = c.create_text(
-            (cx1 + cx2) // 2, cy, text="📅", fill=fg,
-            font=self.fs, anchor="center", tags=(tag, "calendar_btn_label"),
+        ico = get_icon("calendar", tone="secondary", size=14, master=self.root)
+        ico_hover = get_icon("calendar", tone="white", size=14, master=self.root)
+        self._canvas_icon_refs.extend((ico, ico_hover))
+        lbl = c.create_image(
+            (cx1 + cx2) // 2, cy, image=ico,
+            anchor="center", tags=(tag, "calendar_btn_label"),
         )
         self._calendar_items = {
             "bg": bg_poly,
             "lbl": lbl,
             "dot": None,
-            "fg": fg,
+            "ico": ico,
+            "ico_hover": ico_hover,
+            "fg": FG_SECONDARY,
             "base_fill": base_fill,
         }
         self._bind_tooltip(tag, str(cal_info.get("tooltip") or "2-Week Earnings & IPO Calendar"))
@@ -3225,11 +4236,11 @@ class WidgetView:
         try:
             c.config(cursor="hand2")
             if items:
-                c.itemconfig(items["icon"], fill="#FFFFFF")
+                c.itemconfig(items["icon"], image=items["ico_hover"])
                 if items["lbl"] is not None:
-                    c.itemconfig(items["lbl"], fill="#FFFFFF")
-                if not self.transparent:
-                    c.itemconfig(items["bg"], fill="#1E3A8A" if items["is_active"] else BTN)
+                    c.itemconfig(items["lbl"], fill=FG_WHITE)
+                if items.get("base_fill"):
+                    c.itemconfig(items["bg"], fill="#242B52" if items["is_active"] else SURFACE_HOVER)
         except tk.TclError:
             pass
 
@@ -3242,10 +4253,10 @@ class WidgetView:
         try:
             c.config(cursor="")
             if items:
-                c.itemconfig(items["icon"], fill=items["fg"])
+                c.itemconfig(items["icon"], image=items["ico"])
                 if items["lbl"] is not None:
                     c.itemconfig(items["lbl"], fill=items["fg"])
-                if not self.transparent:
+                if items.get("base_fill"):
                     c.itemconfig(items["bg"], fill=items["base_fill"])
         except tk.TclError:
             pass
@@ -3264,40 +4275,51 @@ class WidgetView:
             self.hide_tooltip()
             self.toggle_main_filter()
 
-    def _draw_main_filter_btn(self, x2: int, cy: int, w: int, is_active: bool, shown: int, total: int, *, pill_hh: int = 9) -> None:
+    def _draw_main_filter_btn(
+        self, x2: int, cy: int, w: int, is_active: bool, shown: int, total: int,
+        *, pill_hh: int = 12, show_label: bool = True,
+    ) -> None:
         c, tag = self.canvas, "status_main_filter"
         fx1, fx2 = x2 - w, x2
         fy1, fy2 = cy - pill_hh, cy + pill_hh
-        base_fill = "" if self.transparent else ("#172554" if is_active else BG2)
+        t_click = self._transparent_clickable()
+        base_fill = (
+            ((ACCENT_ACTIVE_BG if is_active else TRANSPARENT_HIT_BG) if t_click else "")
+            if self.transparent
+            else (ACCENT_ACTIVE_BG if is_active else SURFACE_CTRL)
+        )
+        outline_col = (ACCENT if is_active else BORDER_CTRL) if (not self.transparent or t_click) else ""
         bg_poly = c.create_polygon(
-            rounded_rect_points(fx1, fy1, fx2, fy2, 4), smooth=True,
-            fill=base_fill, outline="", width=0,
+            rounded_rect_points(fx1, fy1, fx2, fy2, 6), smooth=True,
+            fill=base_fill, outline=outline_col, width=1 if outline_col else 0,
             tags=(tag, "main_filter_bg"),
         )
-        fg = (ACCENT if self.transparent else "#93C5FD") if is_active else MUTED
-        ix = (fx1 + 10) if is_active else ((fx1 + fx2) // 2)
-        funnel_pts = [
-            ix - 5, cy - 4,
-            ix + 5, cy - 4,
-            ix + 1, cy,
-            ix + 1, cy + 4,
-            ix - 1, cy + 4,
-            ix - 1, cy,
-        ]
-        icon_poly = c.create_polygon(
-            funnel_pts, fill=fg, outline="",
-            tags=(tag, "main_filter_icon"),
-        )
-        lbl_id = None
-        if is_active:
-            lbl_id = c.create_text(
-                ix + 8, cy, text=f"{shown}/{total}", fill=fg,
-                font=self.fs, anchor="w", tags=(tag, "main_filter_label"),
+        fg = ACCENT_FG if is_active else FG_SECONDARY
+        ico = get_icon("filter", tone="accent_fg" if is_active else "muted", size=12, master=self.root)
+        ico_hover = get_icon("filter", tone="white", size=12, master=self.root)
+        self._canvas_icon_refs.extend((ico, ico_hover))
+        if show_label:
+            icon_id = c.create_image(
+                fx1 + 14, cy, image=ico, anchor="center",
+                tags=(tag, "main_filter_icon"),
             )
+            txt = f"{shown}/{total}" if is_active else "Filter"
+            lbl_id = c.create_text(
+                fx1 + 24, cy, text=txt, fill=fg,
+                font=self.f_dock, anchor="w", tags=(tag, "main_filter_label"),
+            )
+        else:
+            icon_id = c.create_image(
+                (fx1 + fx2) // 2, cy, image=ico, anchor="center",
+                tags=(tag, "main_filter_icon"),
+            )
+            lbl_id = None
         self._filter_items = {
             "bg": bg_poly,
-            "icon": icon_poly,
+            "icon": icon_id,
             "lbl": lbl_id,
+            "ico": ico,
+            "ico_hover": ico_hover,
             "fg": fg,
             "base_fill": base_fill,
             "is_active": is_active,
@@ -3313,9 +4335,9 @@ class WidgetView:
         try:
             c.config(cursor="hand2")
             if items:
-                c.itemconfig(items["lbl"], fill="#FFFFFF")
-                if not self.transparent:
-                    c.itemconfig(items["bg"], fill="#78350F" if items["has_unread"] else BTN)
+                c.itemconfig(items["icon"], image=items["ico_hover"])
+                if items.get("base_fill"):
+                    c.itemconfig(items["bg"], fill="#3F2D0D" if items["has_unread"] else SURFACE_HOVER)
         except tk.TclError:
             pass
 
@@ -3328,8 +4350,8 @@ class WidgetView:
         try:
             c.config(cursor="")
             if items:
-                c.itemconfig(items["lbl"], fill=items["fg"])
-                if not self.transparent:
+                c.itemconfig(items["icon"], image=items["ico"])
+                if items.get("base_fill"):
                     c.itemconfig(items["bg"], fill=items["base_fill"])
         except tk.TclError:
             pass
@@ -3348,27 +4370,51 @@ class WidgetView:
             self.hide_tooltip()
             self.open_alert_inbox()
 
-    def _draw_inbox_badge(self, x2: int, cy: int, w: int, count: int, *, pill_hh: int = 9) -> None:
+    def _draw_inbox_badge(self, x2: int, cy: int, w: int, count: int, *, pill_hh: int = 12) -> None:
         c, tag = self.canvas, "status_inbox_badge"
         bx1, bx2 = x2 - w, x2
         by1, by2 = cy - pill_hh, cy + pill_hh
         has_unread = count > 0
-        base_fill = "" if self.transparent else ("#452A06" if has_unread else BG2)
+        t_click = self._transparent_clickable()
+        base_fill = (
+            ((AMBER_PILL_BG if has_unread else TRANSPARENT_HIT_BG) if t_click else "")
+            if self.transparent
+            else (AMBER_PILL_BG if has_unread else SURFACE_CTRL)
+        )
+        outline_col = (AMBER_PILL_BORDER if has_unread else BORDER_CTRL) if (not self.transparent or t_click) else ""
         bg_poly = c.create_polygon(
-            rounded_rect_points(bx1, by1, bx2, by2, 4), smooth=True,
-            fill=base_fill, outline="", width=0,
+            rounded_rect_points(bx1, by1, bx2, by2, 6), smooth=True,
+            fill=base_fill, outline=outline_col, width=1 if outline_col else 0,
             tags=(tag, "inbox_badge_bg"),
         )
-        txt = f"🔔 {count}" if has_unread else "🔔"
-        fg = AMBER if has_unread else MUTED
-        lbl = c.create_text(
-            (bx1 + bx2) // 2, cy, text=txt, fill=fg,
-            font=self.fs, anchor="center", tags=(tag, "inbox_badge_label"),
-        )
+        ico = get_icon("bell", tone="amber" if has_unread else "secondary", size=14, master=self.root)
+        ico_hover = get_icon("bell", tone="white", size=14, master=self.root)
+        self._canvas_icon_refs.extend((ico, ico_hover))
+        lbl = None
+        if has_unread:
+            icon_id = c.create_image(bx1 + 13, cy, image=ico, anchor="center", tags=(tag, "inbox_badge_icon"))
+            cnt_txt = "99+" if count > 99 else str(count)
+            cw_cnt = max(14, self.f_dock_pill.measure(cnt_txt) + 8)
+            badge_hh = max(7, min(pill_hh - 2, (self.f_dock_pill.metrics("linespace") + 4) // 2))
+            cx2 = bx2 - 5
+            cx1 = cx2 - cw_cnt
+            c.create_polygon(
+                rounded_rect_points(cx1, cy - badge_hh, cx2, cy + badge_hh, badge_hh), smooth=True,
+                fill=AMBER_SOLID, outline="", tags=(tag, "inbox_badge_pill"),
+            )
+            lbl = c.create_text(
+                (cx1 + cx2) / 2, cy, text=cnt_txt, fill="#090B0E",
+                font=self.f_dock_pill, anchor="center", tags=(tag, "inbox_badge_label"),
+            )
+        else:
+            icon_id = c.create_image((bx1 + bx2) // 2, cy, image=ico, anchor="center", tags=(tag, "inbox_badge_icon"))
         self._inbox_items = {
             "bg": bg_poly,
+            "icon": icon_id,
             "lbl": lbl,
-            "fg": fg,
+            "ico": ico,
+            "ico_hover": ico_hover,
+            "fg": AMBER if has_unread else FG_SECONDARY,
             "base_fill": base_fill,
             "has_unread": has_unread,
         }
@@ -3401,27 +4447,43 @@ class WidgetView:
         except tk.TclError:
             pass
 
-    def _draw_mini_toggle(self, x1: int, cy: int, on: bool) -> None:
-        """Pill switch matching reference design:
-        Label 'Mini' on left + pill toggle on right.
-        OFF: hollow outline track with light thumb on left.
-        ON: filled accent track with white thumb on right."""
+    def _draw_mini_toggle(
+        self, x1: int, cy: int, on: bool,
+        *, pill_w: int = 0, pill_hh: int = 12, show_label: bool = True,
+    ) -> None:
+        """Command Bento Mini Tracker pill switch inside the bottom utility dock."""
         c, tag = self.canvas, "status_mini_tracker"
         st = TOGGLE_ON if on else TOGGLE_OFF
-
-        lbl_col = ACCENT if on else GREY
-        lbl_item = self._t(x1, cy, "Mini", lbl_col, self.fs, anchor="w", tags=(tag,))
-        bbox = c.bbox(lbl_item)
-        sw_x = (bbox[2] + 6) if bbox else (x1 + 30)
-
+        lbl_w = self.f_dock.measure("Mini") if show_label else 0
+        w = pill_w or ((lbl_w + 8 + TOGGLE_W + 14) if show_label else (TOGGLE_W + 10))
+        t_click = self._transparent_clickable()
+        base_fill = (TRANSPARENT_HIT_BG if t_click else "") if self.transparent else SURFACE_CTRL
+        outline_col = BORDER_CTRL if (not self.transparent or t_click) else ""
+        c.create_polygon(
+            rounded_rect_points(x1, cy - pill_hh, x1 + w, cy + pill_hh, 6), smooth=True,
+            fill=base_fill, outline=outline_col, width=1 if outline_col else 0,
+            tags=(tag, "mini_toggle_bg"),
+        )
+        if show_label:
+            lbl_col = FG_SECONDARY if on else MUTED
+            self._t(x1 + 7, cy, "Mini", lbl_col, self.f_dock, anchor="w", tags=(tag,))
+            sw_x = x1 + w - 7 - TOGGLE_W
+        else:
+            sw_x = x1 + (w - TOGGLE_W) // 2
         y1, x2, y2 = cy - TOGGLE_H // 2, sw_x + TOGGLE_W, cy - TOGGLE_H // 2 + TOGGLE_H
-        c.create_polygon(rounded_rect_points(sw_x, y1, x2, y2, TOGGLE_H // 2), smooth=True,
-                         fill=st["track"], outline=st["outline"], width=2,
-                         tags=(tag, "mini_toggle_track"))
-        d, m = TOGGLE_H - 6, 3
+        c.create_polygon(
+            rounded_rect_points(sw_x, y1, x2, y2, TOGGLE_H // 2), smooth=True,
+            fill=st["track"], outline=st["outline"], width=1,
+            tags=(tag, "mini_toggle_track"),
+        )
+        d, m = TOGGLE_H - 4, 2
         tx = x2 - m - d if on else sw_x + m
-        c.create_oval(tx, y1 + m, tx + d, y1 + m + d, fill=st["thumb"], outline=st.get("thumb_outline", ""),
-                      width=1, tags=(tag, "mini_toggle_thumb"))
+        c.create_oval(
+            tx, y1 + m, tx + d, y1 + m + d,
+            fill=st["thumb"], outline=st.get("thumb_outline", ""),
+            width=0 if not st.get("thumb_outline") else 1,
+            tags=(tag, "mini_toggle_thumb"),
+        )
         self._bind_tooltip(tag, "Disable Mini Tracker" if on else "Enable Mini Tracker")
 
     def on_mini_toggle_click(self, event=None) -> None:
@@ -3440,9 +4502,9 @@ class WidgetView:
         try:
             c.config(cursor="hand2")
             if items:
-                c.itemconfig(items["glyph"], fill="#FFFFFF")
-                if not self.transparent:
-                    c.itemconfig(items["bg"], fill=BTN)
+                c.itemconfig(items["glyph"], image=items["ico_hover"])
+                if items.get("base_fill"):
+                    c.itemconfig(items["bg"], fill=SURFACE_HOVER)
         except tk.TclError:
             pass
 
@@ -3455,9 +4517,9 @@ class WidgetView:
         try:
             c.config(cursor="")
             if items:
-                c.itemconfig(items["glyph"], fill=MUTED)
-                if not self.transparent:
-                    c.itemconfig(items["bg"], fill=BG2)
+                c.itemconfig(items["glyph"], image=items["ico"])
+                if items.get("base_fill"):
+                    c.itemconfig(items["bg"], fill=items["base_fill"])
         except tk.TclError:
             pass
 
@@ -3474,23 +4536,33 @@ class WidgetView:
         if bbox and bbox[0] <= e.x <= bbox[2] and bbox[1] <= e.y <= bbox[3]:
             self.on_settings_gear_click()
 
-    def _draw_settings_gear(self, x2: int, cy: int, w: int = 18, *, pill_hh: int = 9) -> None:
-        """Compact ⚙ icon button right beside the Mini toggle to enter Edit Mode."""
+    def _draw_settings_gear(self, x2: int, cy: int, w: int = 28, *, pill_hh: int = 12) -> None:
+        """Compact Lucide settings gear pill button in the bottom utility dock."""
         c, tag = self.canvas, "status_settings_gear"
         gx1, gx2 = x2 - w, x2
         gy1, gy2 = cy - pill_hh, cy + pill_hh
-        base_fill = "" if self.transparent else BG2
+        t_click = self._transparent_clickable()
+        base_fill = (TRANSPARENT_HIT_BG if t_click else "") if self.transparent else SURFACE_CTRL
+        outline_col = BORDER_CTRL if (not self.transparent or t_click) else ""
         bg_poly = c.create_polygon(
-            rounded_rect_points(gx1, gy1, gx2, gy2, 3), smooth=True,
-            fill=base_fill, outline="", width=0,
+            rounded_rect_points(gx1, gy1, gx2, gy2, 6), smooth=True,
+            fill=base_fill, outline=outline_col, width=1 if outline_col else 0,
             tags=(tag, "settings_gear_bg"),
         )
-        glyph = c.create_text(
-            (gx1 + gx2) // 2, cy, text="⚙", fill=MUTED,
-            font=(self.look["font"], max(11, self.look["size"] + 1)),
+        ico = get_icon("settings", tone="secondary", size=14, master=self.root)
+        ico_hover = get_icon("settings", tone="white", size=14, master=self.root)
+        self._canvas_icon_refs.extend((ico, ico_hover))
+        glyph = c.create_image(
+            (gx1 + gx2) // 2, cy, image=ico,
             anchor="center", tags=(tag, "settings_gear_icon"),
         )
-        self._gear_items = {"bg": bg_poly, "glyph": glyph}
+        self._gear_items = {
+            "bg": bg_poly,
+            "glyph": glyph,
+            "ico": ico,
+            "ico_hover": ico_hover,
+            "base_fill": base_fill,
+        }
         self._bind_tooltip(tag, "Settings / Edit Mode (Alt+Shift+W)")
 
     def on_settings_gear_click(self, event=None) -> None:
@@ -3520,18 +4592,6 @@ class WidgetView:
             return
         (self.exit_edit if self.editing else self.enter_edit)()
 
-    def _fit_calendar_panel(self) -> None:
-        if self.calendar_panel is None:
-            return
-        self._fit_panel(
-            self.calendar_panel,
-            min_w=700,
-            min_h=560,
-            max_w_ratio=0.92,
-            max_h_ratio=0.88,
-            cap_h=680,
-        )
-
     def toggle_calendar(self) -> None:
         if self.in_calendar:
             self.exit_calendar()
@@ -3541,18 +4601,20 @@ class WidgetView:
     def enter_calendar(self) -> None:
         if self.moving:
             self.exit_move_mode()
-        if self.editing and not self.exit_edit():
-            return
-        if self.hidden:
-            self.set_hidden(False)
         if self.calendar_popout_open:
             try:
+                if self.hidden:
+                    self.set_hidden(False)
                 self.calendar_popout.deiconify()
                 self.calendar_popout.lift()
                 self.calendar_popout.focus_force()
             except tk.TclError:
                 pass
             return
+        if self.editing and not self.exit_edit(hide_after=True):
+            return
+        if self.hidden:
+            self.set_hidden(False)
         if self.in_calendar:
             return
         if self._has_view("onboarding"):
@@ -3582,16 +4644,25 @@ class WidgetView:
         self._push_view(
             "calendar",
             panel,
-            fit_fn=lambda: self._fit_panel(panel, min_w=700, min_h=560, max_w_ratio=0.92, max_h_ratio=0.88, cap_h=680),
+            fit_fn=lambda: self._fit_workspace_view(panel),
             cleanup_fn=_cleanup,
             wheel_fn=getattr(panel, "on_mousewheel", None),
         )
-        ref_fn = getattr(self.ctrl, "refresh_calendar", None)
-        if callable(ref_fn):
+        supports_cal = getattr(self.ctrl, "supports_live_calendar", None)
+        is_live = bool(supports_cal()) if callable(supports_cal) else False
+        refresh_async = getattr(panel, "refresh_async", None)
+        if is_live and callable(refresh_async):
             try:
-                ref_fn()
+                refresh_async()
             except Exception:
                 pass
+        else:
+            ref_fn = getattr(self.ctrl, "refresh_calendar", None)
+            if callable(ref_fn):
+                try:
+                    ref_fn()
+                except Exception:
+                    pass
 
     def exit_calendar(self, *, hide_after: bool = False) -> None:
         if not self.in_calendar:
@@ -3624,9 +4695,12 @@ class WidgetView:
             self.exit_calendar()
         if self.calendar_popout_open:
             try:
-                self.calendar_popout.deiconify()
-                self.calendar_popout.lift()
-                self.calendar_popout.focus_force()
+                if self.hidden and callable(getattr(self.calendar_popout, "set_privacy_hidden", None)):
+                    self.calendar_popout.set_privacy_hidden(True)
+                else:
+                    self.calendar_popout.deiconify()
+                    self.calendar_popout.lift()
+                    self.calendar_popout.focus_force()
             except tk.TclError:
                 pass
             return
@@ -3640,7 +4714,24 @@ class WidgetView:
             alpha=float(self.look.get("opacity", 0.92)),
             on_closed=self._on_calendar_popout_closed,
         )
+        if self.hidden and callable(getattr(self.calendar_popout, "set_privacy_hidden", None)):
+            self.calendar_popout.set_privacy_hidden(True)
         self._calendar_popout_wl_sig = self._calendar_sync_sig()
+        supports_cal = getattr(self.ctrl, "supports_live_calendar", None)
+        is_live = bool(supports_cal()) if callable(supports_cal) else False
+        refresh_async = getattr(self.calendar_popout, "refresh_async", None)
+        if is_live and callable(refresh_async):
+            try:
+                refresh_async(force=False)
+            except Exception:
+                pass
+        else:
+            ref_fn = getattr(self.ctrl, "refresh_calendar", None)
+            if is_live and callable(ref_fn):
+                try:
+                    ref_fn(force=False)
+                except Exception:
+                    pass
 
     def open_add_stock_prefilled(self, symbol: str) -> None:
         sym = str(symbol or "").strip().upper()
@@ -3659,7 +4750,7 @@ class WidgetView:
         if self.moving:
             self.exit_move_mode()
         if self.in_calendar:
-            self.exit_calendar()
+            self.exit_calendar(hide_after=True)
         if self.editing:
             return
         if self.hidden:
@@ -3763,7 +4854,7 @@ class WidgetView:
         if self.moving:
             return True
         if self.in_calendar:
-            self.exit_calendar()
+            self.exit_calendar(hide_after=True)
         if self.editing and not self._confirm_discard_unsaved():
             self._touch()
             return False
@@ -3807,8 +4898,9 @@ class WidgetView:
             except tk.TclError:
                 pass
             self._move_bar = None
-        bar = tk.Toplevel(self.root, bg=BG2, highlightthickness=1,
+        bar = tk.Toplevel(self.root, bg=SURFACE_DOCK, highlightthickness=1,
                           highlightbackground=ACCENT, highlightcolor=ACCENT)
+        bar.withdraw()
         bar.overrideredirect(True)
         for attr, val in (("-topmost", True), ("-alpha", 0.96)):
             try:
@@ -3818,17 +4910,23 @@ class WidgetView:
         bar.protocol("WM_DELETE_WINDOW", self.exit_move_mode)
         bar.bind("<Escape>", self._escape)
         bar.bind("<Return>", lambda _e: self.exit_move_mode())
-        row = tk.Frame(bar, bg=BG2)
+        row = tk.Frame(bar, bg=SURFACE_DOCK)
         row.pack(fill="both", expand=True)
+        ico_move = get_icon("move", tone="accent_fg", size=14, master=bar)
+        ico_reset = get_icon("rotate_ccw", tone="secondary", size=12, master=bar)
+        ico_done = get_icon("check", tone="white", size=12, master=bar)
         lbl = tk.Label(
-            row, text="✥ Drag widget to move", bg=BG2, fg=FG,
-            font=("Segoe UI", 9, "bold"), cursor="fleur", padx=8, pady=4,
+            row, text=" Drag widget to move", image=ico_move, compound="left",
+            bg=SURFACE_DOCK, fg=FG, font=("Segoe UI", 9, "bold"), cursor="fleur", padx=8, pady=5,
         )
+        lbl._icon_ref = ico_move
         lbl.pack(side="left")
-        btn_done = button(row, "✓ Done", self.exit_move_mode, bg=ACCENT)
-        btn_done.pack(side="right", padx=(4, 6), pady=3)
-        btn_reset = button(row, "↺ Reset", self.reset_position, bg=BTN)
-        btn_reset.pack(side="right", padx=(6, 0), pady=3)
+        btn_done = button(row, " Done", self.exit_move_mode, bg=ACCENT_BTN, fg=FG_WHITE,
+                          activebackground=ACCENT_BTN_HOVER, image=ico_done, compound="left")
+        btn_done.pack(side="right", padx=(4, 6), pady=4)
+        btn_reset = button(row, " Reset", self.reset_position, bg=SURFACE_CTRL, fg=FG_SECONDARY,
+                           image=ico_reset, compound="left")
+        btn_reset.pack(side="right", padx=(6, 0), pady=4)
         bar.btn_reset = btn_reset
         bar.btn_done = btn_done
         for w in (row, lbl):
@@ -3873,6 +4971,7 @@ class WidgetView:
                 self._move_bar_side = "above"
                 by = max(wt, min(wy, wb - bh))
             bar.geometry(f"+{bx}+{by}")
+            bar.deiconify()
             bar.lift()
         except tk.TclError:
             pass
@@ -3919,6 +5018,12 @@ class WidgetView:
         except tk.TclError:
             return None
         self._dragging = True
+        set_drag = getattr(self.layer, "set_dragging", None)
+        if callable(set_drag):
+            try:
+                set_drag(True)
+            except Exception:
+                pass
         self._drag_start_pos = (rx, ry)
         self._drag_origin = (int(e.x_root) - rx, int(e.y_root) - ry)
         self._drag_pos = None
@@ -3940,6 +5045,12 @@ class WidgetView:
         if not self._dragging:
             return None
         self._dragging = False
+        set_drag = getattr(self.layer, "set_dragging", None)
+        if callable(set_drag):
+            try:
+                set_drag(False)
+            except Exception:
+                pass
         pos = self._drag_pos
         self._drag_origin = None
         self._drag_pos = None
@@ -3984,6 +5095,13 @@ class WidgetView:
             return
         self.moving = False
         self._move_bar_side = None
+        if self._dragging:
+            set_drag = getattr(self.layer, "set_dragging", None)
+            if callable(set_drag):
+                try:
+                    set_drag(False)
+                except Exception:
+                    pass
         self._dragging = False
         self._drag_origin = None
         self._drag_pos = None
@@ -4004,10 +5122,11 @@ class WidgetView:
             self.canvas.config(bg=self.bg, highlightthickness=0, cursor="")
         else:
             self.canvas.config(bg=self.bg, highlightthickness=1,
-                               highlightbackground="#444444", highlightcolor="#444444", cursor="")
-        if not hide_after:
+                               highlightbackground=BORDER, highlightcolor=BORDER, cursor="")
+        if not hide_after and not self._view_stack:
             self.layer.set_interactive(False)
             self.render()
+            self._maybe_open_pending_onboarding()
 
     def _touch(self, event=None):
         if self._cleaned_up:
@@ -4025,6 +5144,12 @@ class WidgetView:
             if self._dragging and self._drag_start_pos is not None:
                 sx, sy = self._drag_start_pos
                 self._dragging = False
+                set_drag = getattr(self.layer, "set_dragging", None)
+                if callable(set_drag):
+                    try:
+                        set_drag(False)
+                    except Exception:
+                        pass
                 self._drag_origin = None
                 self._drag_pos = None
                 self._drag_start_pos = None
@@ -4092,7 +5217,20 @@ class WidgetView:
 
     def _has_unsaved_editor_changes(self) -> bool:
         ed = self.panel.editor if self.panel is not None else None
-        return bool(ed is not None and ed.winfo_exists() and ed.is_dirty())
+        if ed is not None and ed.winfo_exists() and ed.is_dirty():
+            return True
+        edit_idx = next((i for i, entry in enumerate(self._view_stack) if entry["kind"] == "edit"), None)
+        if edit_idx is not None:
+            for entry in self._view_stack[edit_idx + 1 :]:
+                fr = entry.get("frame")
+                dirty_fn = getattr(fr, "is_dirty", None)
+                if callable(dirty_fn):
+                    try:
+                        if fr.winfo_exists() and dirty_fn():
+                            return True
+                    except tk.TclError:
+                        pass
+        return False
 
     def _schedule_idle(self):
         def check():
@@ -4174,29 +5312,56 @@ class WidgetView:
                 self.mini.set_privacy_hidden(False)
             if self.calendar_popout_open and callable(getattr(self.calendar_popout, "set_privacy_hidden", None)):
                 self.calendar_popout.set_privacy_hidden(False)
-            if self._pending_onboarding:
-                self._pending_onboarding = False
-                if not getattr(self.ctrl, "is_demo", False):
-                    total_keys = 0
-                    info_fn = getattr(self.ctrl, "key_pool_info", None)
-                    if callable(info_fn):
-                        try:
-                            total_keys = int((info_fn() or {}).get("total", 0))
-                        except Exception:
-                            total_keys = 0
-                    if total_keys == 0:
-                        self.open_api_key_onboarding()
+            self._maybe_open_pending_onboarding()
 
     # ---- mini tracker ------------------------------------------------------------------------------
-    def open_stock_editor(self, symbol: str) -> None:
+    def open_stock_editor(self, symbol: str, *, force: bool = False) -> None:
         if not self.editing:
             self.enter_edit()
         else:
+            if (
+                not force
+                and self.panel is not None
+                and self.panel.open_symbol
+                and self.panel.open_symbol != symbol
+                and not self._confirm_discard_unsaved()
+            ):
+                self._touch()
+                return
             self._drain_above_edit(resume=True)
         if self.panel is not None and symbol in self.panel._rows:
             if self.panel.open_symbol != symbol:
-                self.panel.toggle(symbol)
+                self.panel.toggle(symbol, force=True)
+            scroll_fn = getattr(self.panel, "_scroll_to_symbol", None)
+            if callable(scroll_fn):
+                scroll_fn(symbol)
             self.refresh()
+            self._touch()
+
+    def open_new_alert_for_stock(self, symbol: str) -> None:
+        """Open Edit Mode on `symbol` and push a fresh AlertEditorPanel(symbol, None)."""
+        sym = str(symbol or "").strip().upper()
+        if not sym:
+            return
+        if self.hidden:
+            self.set_hidden(False)
+        if self.moving:
+            self.exit_move_mode()
+        if self.editing and self.panel is not None and self.panel.open_symbol and self.panel.open_symbol != sym:
+            if not self._confirm_discard_unsaved():
+                self._touch()
+                return
+        if self.editing:
+            self._drain_above_edit(resume=False)
+        self.open_stock_editor(sym, force=True)
+        if (
+            self.editing
+            and self.panel is not None
+            and self.panel.open_symbol == sym
+            and self.panel.editor is not None
+            and self.panel.editor.winfo_exists()
+        ):
+            self.panel.editor._open_alert(None)
             self._touch()
 
     def toggle_mini(self):
@@ -4225,10 +5390,10 @@ class WidgetView:
                 on_open_inbox=self.open_alert_inbox,
                 get_unacked_count=self._unacked_count,
                 on_open_chart=self.open_chart,
+                on_add_alert=self.open_new_alert_for_stock,
                 alpha=float(self.look.get("opacity", 0.92)),
+                look=self.look,
             )
-            if callable(getattr(self.mini, "apply_look", None)):
-                self.mini.apply_look(self.look)
         self.refresh()
 
     def _on_mini_closed(self):
@@ -4241,97 +5406,99 @@ class WidgetView:
         if self.mini is not None and self.mini.winfo_exists():
             self.mini.refresh()
 
+    @staticmethod
+    def _parse_pos_float(raw) -> float | None:
+        if raw is None:
+            return None
+        s = str(raw).strip().replace("$", "").replace(",", "")
+        if not s or s in ("—", "--", "…", "-"):
+            return None
+        try:
+            v = float(s)
+        except (TypeError, ValueError):
+            return None
+        if not math.isfinite(v) or v <= 0.0:
+            return None
+        return v
+
+    @staticmethod
+    def _parse_change_pct(change_text: str) -> float | None:
+        s = str(change_text or "").strip()
+        if not s:
+            return None
+        m = re.search(r"([+-]?\d+(?:\.\d+)?)\s*%", s)
+        if not m:
+            return None
+        try:
+            v = float(m.group(1))
+        except (TypeError, ValueError):
+            return None
+        return v if math.isfinite(v) else None
+
     def _mini_rows(self) -> list[dict]:
         flashing = self.flashing()
         now = self.now_fn()
         sess = self.ctrl.session(now)
-        active_sess = (sess.name == "REGULAR")
-        range_lbl = "PH Range" if sess.name == "PRE" else "Day Range"
-        rv_by_sym = {rv.symbol: rv for rv in self.ctrl.row_views(now)}
+        sess_name = getattr(sess, "name", getattr(sess, "value", str(sess)))
+        if sess_name == "OPEN":
+            sess_name = "REGULAR"
+        active_sess = (sess_name == "REGULAR")
+        range_lbl = "PH Range" if sess_name == "PRE" else "Day Range"
+        rvs = list(self.ctrl.row_views(now))
         tf_on = self._tick_flash_enabled()
         out = []
-        for s in self.ctrl.wl.symbols:
-            row = self.ctrl.rows.get(s.symbol)
-            rv = rv_by_sym.get(s.symbol)
-            t = row.tick if row else None
-            last_reg = (self.ctrl.engine.state.get("last_regular") or {}).get(s.symbol) if isinstance(getattr(self.ctrl, "engine", None), object) and isinstance(getattr(self.ctrl.engine, "state", None), dict) else None
-            if not isinstance(last_reg, dict):
-                last_reg = {}
-            price = None
-            if t and t.price is not None:
-                try:
-                    tp = float(t.price)
-                    if math.isfinite(tp) and tp > 0:
-                        price = tp
-                except (TypeError, ValueError):
-                    price = None
-            if price is None:
-                for cand in (
-                    getattr(row, "ah_price", None) if row else None,
-                    getattr(row, "reg_price", None) if row else None,
-                    getattr(row, "pre_price", None) if row else None,
-                    last_reg.get("price"),
-                ):
-                    if cand is not None:
-                        try:
-                            cp = float(cand)
-                            if math.isfinite(cp) and cp > 0:
-                                price = cp
-                                break
-                        except (TypeError, ValueError):
-                            pass
-            pct = None
-            if price is not None:
-                if t and t.price is not None and t.price > 0 and t.change_pct is not None:
-                    try:
-                        cp = float(t.change_pct)
-                        if math.isfinite(cp):
-                            pct = cp
-                    except (TypeError, ValueError):
-                        pct = None
-                elif t and t.price is not None and t.price > 0 and t.prev_close and t.prev_close > 0:
-                    try:
-                        cp = float((t.price - t.prev_close) / t.prev_close * 100)
-                        if math.isfinite(cp):
-                            pct = cp
-                    except (TypeError, ValueError, ArithmeticError):
-                        pct = None
-                elif last_reg.get("prev_close"):
-                    try:
-                        pc_f = float(last_reg["prev_close"])
-                        if math.isfinite(pc_f) and pc_f > 0:
-                            cp = (price - pc_f) / pc_f * 100.0
-                            if math.isfinite(cp):
-                                pct = cp
-                    except (TypeError, ValueError, ZeroDivisionError):
-                        pct = None
-            day_lo = rv.day_low if rv is not None else None
-            day_hi = rv.day_high if rv is not None else None
-            alert_badge = "ALERT" if s.symbol in flashing else None
-            disp_fn = getattr(self.ctrl, "display_name_for", None)
-            comp_name = disp_fn(s.symbol) if callable(disp_fn) else s.nickname
-            rv_col = rv.color if rv is not None else "neutral"
+        for rv in rvs:
+            sym = rv.symbol
+            raw_px_txt = str(getattr(rv, "price_text", "") or "").strip()
+            explicit_zero_tick = (
+                getattr(rv, "live_price", None) is None
+                and raw_px_txt not in ("", "—", "--", "…", "-")
+                and self._parse_pos_float(raw_px_txt) is None
+            )
+            if explicit_zero_tick:
+                price = None
+                pct = None
+            else:
+                if sess_name == "PRE":
+                    candidates = (getattr(rv, "ph_price_text", None), getattr(rv, "rh_price_text", None))
+                elif sess_name == "AFTER":
+                    candidates = (getattr(rv, "ah_price_text", None), getattr(rv, "rh_price_text", None))
+                else:
+                    candidates = (getattr(rv, "rh_price_text", None),)
+                price = None
+                for cand in candidates:
+                    price = self._parse_pos_float(cand)
+                    if price is not None:
+                        break
+                if price is None:
+                    price = self._parse_pos_float(getattr(rv, "live_price", None))
+                if price is None:
+                    price = self._parse_pos_float(getattr(rv, "price_text", None))
+                pct = self._parse_change_pct(getattr(rv, "change_text", "")) if price is not None else None
+            rv_col = getattr(rv, "color", "neutral") or "neutral"
+            comp_name = getattr(rv, "company_name", "") or getattr(rv, "nickname", "")
             out.append({
-                "symbol": s.symbol,
+                "symbol": sym,
                 "company_name": comp_name,
                 "price": price,
                 "change_pct": pct,
-                "category": s.category,
-                "alert": alert_badge,
-                "flashing": s.symbol in flashing,
+                "category": rv.category,
+                "alert": "ALERT" if sym in flashing else None,
+                "flashing": sym in flashing,
                 "color": rv_col,
                 "stale": rv_col == "amber",
-                "day_low": day_lo,
-                "day_high": day_hi,
+                "day_low": getattr(rv, "day_low", None),
+                "day_high": getattr(rv, "day_high", None),
                 "range_label": range_lbl,
-                "earnings_text": self._earnings_summary(s.symbol, now),
+                "earnings_text": self._earnings_summary(sym, now),
                 "session_active": active_sess,
                 "tick_flash_enabled": tf_on,
             })
         return out
 
     def _mini_alerts(self) -> tuple[int, str]:
-        latest = getattr(self.ctrl.notifier, "_latest", None)
+        get_active = getattr(self.ctrl.notifier, "active_alert_entry", None)
+        latest = get_active() if callable(get_active) else getattr(self.ctrl.notifier, "_latest", None)
         if latest and not latest.get("acked"):
             prio = latest.get("priority", "HIGH")
             level = "critical" if prio == "HIGH" else "warn"
@@ -4339,7 +5506,8 @@ class WidgetView:
         return 0, "warn"
 
     def _mini_alert_tooltip(self) -> str:
-        latest = getattr(self.ctrl.notifier, "_latest", None)
+        get_active = getattr(self.ctrl.notifier, "active_alert_entry", None)
+        latest = get_active() if callable(get_active) else getattr(self.ctrl.notifier, "_latest", None)
         if latest and not latest.get("acked"):
             return str(latest.get("text") or "")
         return ""

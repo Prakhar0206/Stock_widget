@@ -210,9 +210,10 @@ def test_h23_launcher_bat_copies_identical_and_demo_omits_positional_speed():
     assert inner_bat.read_bytes() == outer_bat.read_bytes()
     text = inner_bat.read_text(encoding="utf-8")
     assert ":run_demo" in text
-    assert 'set "MOCK_SPEED=%DEMO_ARG2%"' in text
-    assert "--mock %TAIL_ARGS%" in text
-    assert 'if "%DEMO_ARG2:~0,1%"=="-" goto :run_demo_all_args' in text
+    assert "MOCK_SPEED" in text
+    assert "'--mock', *rest" in text
+    assert "startswith('-')" in text
+    assert "%TAIL_ARGS%" not in text
 
 
 def test_m23_launcher_bat_keys_quotes_parens_and_arg10_plus(tmp_path):
@@ -232,7 +233,8 @@ def test_m23_launcher_bat_keys_quotes_parens_and_arg10_plus(tmp_path):
     assert "--data-dir" in text
     assert "%9" not in text                     # no 9-arg truncation
     assert '"tools\\startup_shortcut.py" %~2' not in text
-    assert '"tools\\startup_shortcut.py" %TAIL_ARGS%' in text
+    assert "r'tools\\startup_shortcut.py', *args" in text
+    assert "%TAIL_ARGS%" not in text
 
     # Real cmd.exe smoke tests with a path containing ")" and 10+ args
     paren_dir = tmp_path / "dir (with parens)"

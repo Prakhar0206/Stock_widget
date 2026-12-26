@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timezone
 from decimal import Decimal
 from typing import Optional
 
@@ -219,7 +219,9 @@ class PriceTick:
 
     def age_seconds(self, now: datetime) -> int:
         ref = self.provider_time or self.fetched_at
-        return max(0, int((now - ref).total_seconds()))
+        n_utc = now.replace(tzinfo=timezone.utc) if now.tzinfo is None else now.astimezone(timezone.utc)
+        r_utc = ref.replace(tzinfo=timezone.utc) if ref.tzinfo is None else ref.astimezone(timezone.utc)
+        return max(0, int((n_utc - r_utc).total_seconds()))
 
 
 @dataclass(frozen=True)

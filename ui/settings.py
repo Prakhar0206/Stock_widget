@@ -1,28 +1,72 @@
-"""Unified 4-tab Settings panel/dialog and First-Run Finnhub API Key setup panel/dialog."""
+"""Unified 4-tab Command Bento Settings panel/dialog and First-Run Finnhub API Key setup panel/dialog."""
 from __future__ import annotations
 
+import logging
 import os
 import subprocess
 import tkinter as tk
+from tkinter import messagebox
 from typing import Callable, Optional
 
-from charts import (CHART_PROVIDERS, CHART_PROVIDER_ORDER, DEFAULT_CHART_PROVIDER,
-                    open_chart_url)
+log = logging.getLogger("saw.settings")
+
+from charts import (
+    CHART_PROVIDER_ORDER,
+    CHART_PROVIDERS,
+    DEFAULT_CHART_PROVIDER,
+    open_chart_url,
+)
 from config import combine_api_keys
-from ui.common import (ACCENT, AMBER, BG, BG2, BTN, DIM, FG, FONT, GREEN,
-                       MUTED, RED, button, entry, label, menu,
-                       set_transient_if_mapped)
+from ui.common import (
+    ACCENT,
+    ACCENT_FG,
+    ACCENT_PILL_BG,
+    ACCENT_PILL_BORDER,
+    AMBER,
+    BORDER,
+    BORDER_CTRL,
+    BORDER_INSET,
+    DIM,
+    FG,
+    FG_SECONDARY,
+    FG_SUBTLE,
+    FONT_B,
+    FONT_SM,
+    FONT_SM_B,
+    FONT_XS,
+    FONT_XS_B,
+    GREEN,
+    MUTED,
+    RED,
+    SURFACE_CARD,
+    SURFACE_CTRL,
+    SURFACE_DOCK,
+    SURFACE_HOVER,
+    SURFACE_INSET,
+    SURFACE_SHELL,
+    badge_label,
+    card_frame,
+    divider,
+    label,
+    menu,
+    mono_font,
+    pill_button,
+    set_transient_if_mapped,
+    styled_entry,
+    ui_font,
+)
 from ui.editor import place_near_widget
+from ui.icons import get_icon
 
 try:
     from desktop_layer import work_area_for_point
 except ImportError:
     work_area_for_point = None
 
-_KEY_SOURCE_BADGES = {
-    "both": ("Env + Saved", ACCENT),
-    "environment": ("Env var", "#64748B"),
-    "config.json": ("Saved in app", "#1E3A8A"),
+_KEY_SOURCE_TONES = {
+    "both": ("Env + Saved", "accent"),
+    "environment": ("Env var", "neutral"),
+    "config.json": ("Saved in app", "hold"),
 }
 
 _TAB_ORDER = (
@@ -31,6 +75,11 @@ _TAB_ORDER = (
     ("feed", "Live Feed & Keys"),
     ("appearance", "Appearance"),
 )
+
+
+def _strip_back_arrow(text: str) -> str:
+    cleaned = str(text or "").lstrip("←").strip()
+    return cleaned or "Back"
 
 
 def _blend_hex(bg_hex: str, fg_hex: str, alpha: float) -> str:
@@ -48,7 +97,7 @@ def _blend_hex(bg_hex: str, fg_hex: str, alpha: float) -> str:
 
 def _format_cadence_text(cadence: dict | None, total_keys: int) -> str:
     if isinstance(cadence, dict) and cadence.get("is_demo"):
-        return "Poll cadence: Demo mode (simulated prices every 2s)"
+        return "Poll cadence: Demo mode (simulated prices every 15s)"
     if total_keys <= 0 or not isinstance(cadence, dict):
         return "Poll cadence: Waiting for API key"
     rh_s = int(cadence.get("rh_seconds", 15))
@@ -74,7 +123,7 @@ def _format_cadence_text(cadence: dict | None, total_keys: int) -> str:
 
 
 class SettingsPanel(tk.Frame):
-    """4-tab Settings panel: General, Alerts & Sound, Live Feed & Keys, and Appearance."""
+    """4-tab Command Bento Settings panel: General, Alerts & Sound, Live Feed & Keys, and Appearance."""
 
     def __init__(
         self,
@@ -90,7 +139,7 @@ class SettingsPanel(tk.Frame):
         show_header_back: bool = True,
         on_size_change: Optional[Callable[[], None]] = None,
     ):
-        super().__init__(parent, bg=BG)
+        super().__init__(parent, bg=SURFACE_SHELL)
         self.ctrl = ctrl
         if shortcut_ops is None:
             from tools import startup_shortcut as _sc
@@ -103,72 +152,116 @@ class SettingsPanel(tk.Frame):
         self._on_size_change = on_size_change
         self._adding_keys = False
         self._shortcut_busy = False
+        self._closed = False
         self._custom_font_size: Optional[int] = None
         self._ready = False
         self._opacity_dirty = False
         self._keys_poll_job: Optional[str] = None
+        self._last_max_body_h: Optional[int] = None
+        self._keys_struct_sig: Optional[tuple] = None
+        self._key_row_refs: list[dict] = []
+        self._wrap_labels: list[tuple[tk.Label, int]] = []
         self._active_tab = "general"
-        self._tab_btns: dict[str, tuple[tk.Button, tk.Frame]] = {}
+        self._tab_btns: dict[str, tk.Button] = {}
         self._tab_frames: dict[str, tk.Frame] = {}
         self.btn_back: Optional[tk.Button] = None
+        self._icon_refs: list[tk.PhotoImage] = []
 
-        top = tk.Frame(self, bg=BG)
-        top.pack(fill="x", padx=14, pady=(12, 6))
+        self._ico_back = get_icon("arrow_left", tone="secondary", size=12, master=self)
+        self._ico_settings = get_icon("settings", tone="accent_fg", size=14, master=self)
+        self._ico_folder = get_icon("folder_open", tone="secondary", size=12, master=self)
+        self._ico_bell = get_icon("bell", tone="amber", size=12, master=self)
+        self._ico_key = get_icon("key", tone="white", size=12, master=self)
+        self._ico_trash = get_icon("trash", tone="red", size=12, master=self)
+        self._icon_refs.extend([
+            self._ico_back,
+            self._ico_settings,
+            self._ico_folder,
+            self._ico_bell,
+            self._ico_key,
+            self._ico_trash,
+        ])
+
+        # ---- Header Dock ----
+        hdr = tk.Frame(self, bg=SURFACE_DOCK, padx=14, pady=9)
+        hdr.pack(fill="x")
         if self._show_header_back:
-            self.btn_back = button(top, back_label, self._close, bg=BTN)
-            self.btn_back.pack(side="left", padx=(0, 8))
-        label(top, "⚙ Settings", fg=FG, bold=True, bg=BG).pack(side="left")
-
-        # ---- 4-Tab Bar ----
-        tab_bar = tk.Frame(self, bg=BG2, highlightthickness=1, highlightbackground="#383838")
-        tab_bar.pack(fill="x", padx=14, pady=(0, 10))
-        for key, title in _TAB_ORDER:
-            cell = tk.Frame(tab_bar, bg=BG2)
-            cell.pack(side="left", fill="x", expand=True)
-            btn = tk.Button(
-                cell,
-                text=title,
-                command=lambda k=key: self.select_tab(k),
-                bg=BG2,
-                fg=MUTED,
-                activebackground="#35353A",
-                activeforeground="#FFFFFF",
-                relief="flat",
-                bd=0,
-                padx=10,
-                pady=6,
-                font=("Segoe UI", 9, "bold"),
-                cursor="hand2",
+            self.btn_back = pill_button(
+                hdr,
+                _strip_back_arrow(back_label),
+                self._close,
+                image=self._ico_back,
+                padx=8,
+                pady=3,
+                font=FONT_SM_B,
             )
-            btn.pack(fill="x")
-            bar = tk.Frame(cell, bg=BG2, height=2)
-            bar.pack(fill="x")
-            self._tab_btns[key] = (btn, bar)
+            self.btn_back.pack(side="left", padx=(0, 10))
+        ico_lbl = tk.Label(hdr, image=self._ico_settings, bg=SURFACE_DOCK, bd=0)
+        ico_lbl._icon_ref = self._ico_settings
+        ico_lbl.pack(side="left", padx=(0, 5))
+        label(hdr, "Settings", fg=FG, bold=True, bg=SURFACE_DOCK, font=FONT_B).pack(side="left")
+
+        divider(self, color=BORDER).pack(fill="x")
+
+        # ---- Segmented 4-Tab Bar ----
+        tab_wrap = tk.Frame(self, bg=SURFACE_SHELL)
+        tab_wrap.pack(fill="x", padx=14, pady=(10, 8))
+        tab_bar = tk.Frame(
+            tab_wrap,
+            bg=SURFACE_INSET,
+            padx=3,
+            pady=3,
+            highlightthickness=1,
+            highlightbackground=BORDER_INSET,
+            highlightcolor=BORDER_INSET,
+        )
+        tab_bar.pack(fill="x")
+        for idx, (key, title) in enumerate(_TAB_ORDER):
+            btn = pill_button(
+                tab_bar,
+                title,
+                lambda k=key: self.select_tab(k),
+                active=(key == initial_tab),
+                padx=8,
+                pady=4,
+                font=FONT_SM_B,
+            )
+            btn.pack(side="left", fill="x", expand=True, padx=(0 if idx == 0 else 3, 0))
+            self._tab_btns[key] = btn
 
         # Scrollable tab body so Settings never clips on 720p or 150% DPI screens
-        self._tab_body = tk.Frame(self, bg=BG)
-        self._tab_body.pack(fill="both", expand=True, padx=14, pady=(0, 8))
-        self._tab_canvas = tk.Canvas(self._tab_body, bg=BG, highlightthickness=0, bd=0)
-        self._tab_sb = tk.Scrollbar(self._tab_body, orient="vertical", command=self._tab_canvas.yview)
+        self._tab_body = tk.Frame(self, bg=SURFACE_SHELL)
+        self._tab_body.pack(fill="both", expand=True, padx=14, pady=(0, 6))
+        self._tab_canvas = tk.Canvas(self._tab_body, bg=SURFACE_SHELL, highlightthickness=0, bd=0)
+        self._tab_sb = tk.Scrollbar(
+            self._tab_body,
+            orient="vertical",
+            command=self._tab_canvas.yview,
+            bg=SURFACE_CTRL,
+            troughcolor=SURFACE_SHELL,
+            activebackground=SURFACE_HOVER,
+            highlightthickness=0,
+            bd=0,
+        )
         self._tab_canvas.configure(yscrollcommand=self._tab_sb.set)
         self._tab_canvas.pack(side="left", fill="both", expand=True)
-        self._tab_inner = tk.Frame(self._tab_canvas, bg=BG)
+        self._tab_inner = tk.Frame(self._tab_canvas, bg=SURFACE_SHELL)
         self._tab_win_id = self._tab_canvas.create_window((0, 0), window=self._tab_inner, anchor="nw")
         self._tab_canvas.bind("<Configure>", self._on_tab_canvas_configure)
         self.bind("<MouseWheel>", self.on_mousewheel)
         self.bind("<Destroy>", self._on_destroy, add="+")
 
         for key, _title in _TAB_ORDER:
-            self._tab_frames[key] = tk.Frame(self._tab_inner, bg=BG)
+            self._tab_frames[key] = tk.Frame(self._tab_inner, bg=SURFACE_SHELL)
 
         cb_kw = dict(
-            bg=BG2,
-            fg=FG,
-            selectcolor=BG,
-            activebackground=BG2,
+            bg=SURFACE_CARD,
+            fg=FG_SECONDARY,
+            selectcolor=SURFACE_INSET,
+            activebackground=SURFACE_CARD,
             activeforeground=FG,
             disabledforeground=DIM,
-            font=FONT,
+            font=FONT_SM,
             anchor="w",
         )
         rb_kw = dict(cb_kw)
@@ -179,18 +272,27 @@ class SettingsPanel(tk.Frame):
         self._build_appearance_tab(cb_kw, rb_kw)
 
         self._tab_inner.update_idletasks()
-        base_w = max((f.winfo_reqwidth() for f in self._tab_frames.values()), default=480)
-        self._tab_base_w = max(480, base_w)
+        base_w = max((f.winfo_reqwidth() for f in self._tab_frames.values()), default=520)
+        self._tab_base_w = max(500, base_w)
         self._tab_canvas.config(width=self._tab_base_w)
         self._tab_canvas.itemconfigure(self._tab_win_id, width=self._tab_base_w)
 
-        # ---- Footer ----
-        foot = tk.Frame(self, bg=BG)
-        foot.pack(fill="x", padx=14, pady=(0, 12))
+        # ---- Footer Status Dock ----
+        divider(self, color=BORDER).pack(fill="x")
+        foot = tk.Frame(self, bg=SURFACE_DOCK, padx=14, pady=9)
+        foot.pack(fill="x")
         close_txt = "Done" if self._show_header_back else "Close"
-        self.btn_close = button(foot, close_txt, self._close, bg=BTN)
+        self.btn_close = pill_button(foot, close_txt, self._close, padx=12, pady=4, font=FONT_SM_B)
         self.btn_close.pack(side="right")
-        self.lbl_status = label(foot, "", fg=GREEN, bg=BG, wraplength=360, justify="left")
+        self.lbl_status = label(
+            foot,
+            "",
+            fg=GREEN,
+            bg=SURFACE_DOCK,
+            font=FONT_SM,
+            wraplength=390,
+            justify="left",
+        )
         self.lbl_status.pack(side="left", fill="x", expand=True, padx=(0, 8))
 
         self._sync_session_controls()
@@ -207,13 +309,24 @@ class SettingsPanel(tk.Frame):
 
     # ---- Scrolling & Tab switching -----------------------------------------------------------
     def _on_destroy(self, e) -> None:
-        if e.widget is self:
-            self._cancel_keys_refresh()
+        if e.widget is self and not getattr(self, "_closed", False):
+            self.cleanup()
 
     def _on_tab_canvas_configure(self, e) -> None:
         if hasattr(self, "_tab_canvas") and hasattr(self, "_tab_win_id"):
             cw = max(1, int(e.width))
             self._tab_canvas.itemconfigure(self._tab_win_id, width=cw)
+            self._update_wraplengths(cw)
+
+    def _update_wraplengths(self, cw: int) -> None:
+        for lbl, pad in getattr(self, "_wrap_labels", ()):
+            try:
+                if lbl.winfo_exists():
+                    target = max(180, int(cw) - int(pad))
+                    if int(float(lbl.cget("wraplength"))) != target:
+                        lbl.config(wraplength=target)
+            except tk.TclError:
+                pass
 
     @staticmethod
     def _is_descendant(widget: Optional[tk.Misc], ancestor: Optional[tk.Misc]) -> bool:
@@ -259,10 +372,15 @@ class SettingsPanel(tk.Frame):
     def sync_scroll_viewport(self, max_body_h: Optional[int] = None) -> None:
         if not hasattr(self, "_tab_canvas") or not self._tab_canvas.winfo_exists():
             return
+        if max_body_h is not None:
+            self._last_max_body_h = max(160, int(max_body_h))
+        elif self._last_max_body_h is not None:
+            max_body_h = self._last_max_body_h
         try:
             self._tab_inner.update_idletasks()
             active = self._tab_frames.get(self._active_tab)
-            req_w = max(getattr(self, "_tab_base_w", 480), self._tab_inner.winfo_reqwidth())
+            alloc_w = int(self._tab_canvas.winfo_width() or 0)
+            req_w = alloc_w if alloc_w > 1 else max(getattr(self, "_tab_base_w", 500), self._tab_inner.winfo_reqwidth())
             req_h = max(1, (active.winfo_reqheight() if active is not None else self._tab_inner.winfo_reqheight()))
             if max_body_h is None:
                 top = self.winfo_toplevel()
@@ -278,8 +396,12 @@ class SettingsPanel(tk.Frame):
                         pass
                 max_body_h = max(220, (b - t) - 180)
             vis_h = min(req_h, max(160, int(max_body_h)))
-            self._tab_canvas.config(width=req_w, height=vis_h, scrollregion=(0, 0, req_w, req_h))
+            cfg_kw: dict = {"height": vis_h, "scrollregion": (0, 0, req_w, req_h)}
+            if alloc_w <= 1:
+                cfg_kw["width"] = req_w
+            self._tab_canvas.config(**cfg_kw)
             self._tab_canvas.itemconfigure(self._tab_win_id, width=req_w)
+            self._update_wraplengths(req_w)
             if req_h > vis_h:
                 if not self._tab_sb.winfo_manager():
                     self._tab_sb.pack(side="right", fill="y")
@@ -301,15 +423,13 @@ class SettingsPanel(tk.Frame):
         key = tab_key if tab_key in self._tab_frames else "general"
         self._active_tab = key
         for k, frame in self._tab_frames.items():
-            btn, bar = self._tab_btns[k]
+            btn = self._tab_btns[k]
             if k == key:
                 frame.pack(fill="both", expand=True)
-                btn.config(bg="#2B2B30", fg="#FFFFFF")
-                bar.config(bg=ACCENT)
+                btn.set_active(True)
             else:
                 frame.pack_forget()
-                btn.config(bg=BG2, fg=MUTED)
-                bar.config(bg=BG2)
+                btn.set_active(False)
         if key == "feed":
             self.refresh_keys_list()
             self._schedule_keys_refresh()
@@ -337,7 +457,7 @@ class SettingsPanel(tk.Frame):
 
     def _poll_keys_refresh(self) -> None:
         self._keys_poll_job = None
-        if not self.winfo_exists() or self._active_tab != "feed":
+        if self._closed or not self.winfo_exists() or self._active_tab != "feed":
             return
         if not self._adding_keys:
             try:
@@ -375,9 +495,9 @@ class SettingsPanel(tk.Frame):
         tab = self._tab_frames["general"]
         hotkey_lbl = getattr(self._ops, "LAUNCH_HOTKEY", "Ctrl+Alt+S")
 
-        sec1 = tk.Frame(tab, bg=BG2, highlightthickness=1, highlightbackground="#383838")
+        sec1 = card_frame(tab, padx=0, pady=0)
         sec1.pack(fill="x", pady=(0, 10))
-        label(sec1, "Startup & Launch (Windows)", fg=FG, bold=True, bg=BG2).pack(
+        label(sec1, "Startup & Launch (Windows)", fg=FG, bold=True, bg=SURFACE_CARD, font=FONT_SM_B).pack(
             anchor="w", padx=12, pady=(10, 4)
         )
 
@@ -413,21 +533,23 @@ class SettingsPanel(tk.Frame):
         )
         self.cb_hotkey.pack(fill="x", padx=10, pady=(0, 4))
 
-        tk.Label(
+        _h1 = tk.Label(
             sec1,
             text="Works even when the widget is closed — no Windows settings needed.",
-            bg=BG2,
+            bg=SURFACE_CARD,
             fg=MUTED,
-            font=("Segoe UI", 9),
+            font=FONT_XS,
             anchor="w",
             justify="left",
-            wraplength=440,
-        ).pack(fill="x", padx=12, pady=(0, 10))
+            wraplength=460,
+        )
+        _h1.pack(fill="x", padx=12, pady=(0, 10))
+        self._wrap_labels.append((_h1, 36))
 
         # Chart Provider
-        sec_chart = tk.Frame(tab, bg=BG2, highlightthickness=1, highlightbackground="#383838")
+        sec_chart = card_frame(tab, padx=0, pady=0)
         sec_chart.pack(fill="x", pady=(0, 10))
-        label(sec_chart, "Chart Provider", fg=FG, bold=True, bg=BG2).pack(
+        label(sec_chart, "Chart Provider", fg=FG, bold=True, bg=SURFACE_CARD, font=FONT_SM_B).pack(
             anchor="w", padx=12, pady=(10, 4)
         )
 
@@ -446,9 +568,9 @@ class SettingsPanel(tk.Frame):
         self.v_chart_provider = tk.StringVar(value=self._chart_key_to_label[cur_prov])
         self.v_chart_custom = tk.StringVar(value=str((chart_prefs or {}).get("custom_url") or ""))
 
-        row1 = tk.Frame(sec_chart, bg=BG2)
-        row1.pack(fill="x", padx=12, pady=(2, 4))
-        label(row1, "Default chart site", fg=FG, bg=BG2).pack(side="left", padx=(0, 8))
+        row1 = tk.Frame(sec_chart, bg=SURFACE_CARD)
+        row1.pack(fill="x", padx=12, pady=(2, 5))
+        label(row1, "Default chart site", fg=FG_SECONDARY, bg=SURFACE_CARD, font=FONT_SM).pack(side="left", padx=(0, 8))
         self.opt_chart_provider = menu(
             row1,
             self.v_chart_provider,
@@ -458,33 +580,43 @@ class SettingsPanel(tk.Frame):
         )
         self.opt_chart_provider.pack(side="left")
 
-        row2 = tk.Frame(sec_chart, bg=BG2)
+        row2 = tk.Frame(sec_chart, bg=SURFACE_CARD)
         row2.pack(fill="x", padx=12, pady=(2, 4))
-        label(row2, "Custom URL", fg=MUTED, bg=BG2).pack(side="left", padx=(0, 8))
-        self.ent_chart_custom = entry(row2, self.v_chart_custom, 30)
+        label(row2, "Custom URL", fg=MUTED, bg=SURFACE_CARD, font=FONT_SM).pack(side="left", padx=(0, 8))
+        self.ent_chart_custom = styled_entry(row2, self.v_chart_custom, width=30, font=FONT_SM)
         self.ent_chart_custom.pack(side="left", fill="x", expand=True)
         self.ent_chart_custom.bind("<Return>", self._on_save_custom_chart)
-        self.btn_save_custom = button(row2, "Save", self._on_save_custom_chart, bg=BTN)
+        self.btn_save_custom = pill_button(row2, "Save", self._on_save_custom_chart, padx=10, pady=3, font=FONT_SM_B)
         self.btn_save_custom.pack(side="left", padx=(6, 0))
 
-        tk.Label(
+        _h2 = tk.Label(
             sec_chart,
             text="Use {SYMBOL} as placeholder, e.g. https://stockanalysis.com/stocks/{SYMBOL}/",
-            bg=BG2,
+            bg=SURFACE_CARD,
             fg=MUTED,
-            font=("Segoe UI", 9),
+            font=FONT_XS,
             anchor="w",
             justify="left",
-            wraplength=440,
-        ).pack(fill="x", padx=12, pady=(0, 10))
+            wraplength=460,
+        )
+        _h2.pack(fill="x", padx=12, pady=(0, 10))
+        self._wrap_labels.append((_h2, 36))
 
         # Data folder utility
-        sec_data = tk.Frame(tab, bg=BG2, highlightthickness=1, highlightbackground="#383838")
+        sec_data = card_frame(tab, padx=0, pady=0)
         sec_data.pack(fill="x", pady=(0, 2))
-        row_d = tk.Frame(sec_data, bg=BG2)
-        row_d.pack(fill="x", padx=12, pady=8)
-        label(row_d, "Local data & logs", fg=FG, bold=True, bg=BG2).pack(side="left")
-        button(row_d, "Open Data Folder", self._open_data_folder, bg=BTN).pack(side="right")
+        row_d = tk.Frame(sec_data, bg=SURFACE_CARD)
+        row_d.pack(fill="x", padx=12, pady=9)
+        label(row_d, "Local data & logs", fg=FG, bold=True, bg=SURFACE_CARD, font=FONT_SM_B).pack(side="left")
+        pill_button(
+            row_d,
+            "Open Data Folder",
+            self._open_data_folder,
+            image=self._ico_folder,
+            padx=10,
+            pady=3,
+            font=FONT_SM_B,
+        ).pack(side="right")
 
     # ---- Tab 2: Alerts & Sound ---------------------------------------------------------------
     def _build_alerts_tab(self, cb_kw: dict, rb_kw: dict) -> None:
@@ -492,12 +624,20 @@ class SettingsPanel(tk.Frame):
         cfg = self.ctrl.cfg
 
         # Card 1: Quiet Hours & Delivery Defaults
-        sec_q = tk.Frame(tab, bg=BG2, highlightthickness=1, highlightbackground="#383838")
-        sec_q.pack(fill="x", pady=(0, 5))
-        hdr_q = tk.Frame(sec_q, bg=BG2)
-        hdr_q.pack(fill="x", padx=12, pady=(5, 2))
-        label(hdr_q, "Delivery & Quiet Hours (IST)", fg=FG, bold=True, bg=BG2).pack(side="left")
-        self.btn_test_alert = button(hdr_q, "Test Alert", self._on_test_alert, bg=BTN)
+        sec_q = card_frame(tab, padx=0, pady=0)
+        sec_q.pack(fill="x", pady=(0, 6))
+        hdr_q = tk.Frame(sec_q, bg=SURFACE_CARD)
+        hdr_q.pack(fill="x", padx=12, pady=(6, 2))
+        label(hdr_q, "Delivery & Quiet Hours (IST)", fg=FG, bold=True, bg=SURFACE_CARD, font=FONT_SM_B).pack(side="left")
+        self.btn_test_alert = pill_button(
+            hdr_q,
+            "Test Alert",
+            self._on_test_alert,
+            image=self._ico_bell,
+            padx=9,
+            pady=2,
+            font=FONT_SM_B,
+        )
         self.btn_test_alert.pack(side="right")
 
         qh = getattr(cfg, "quiet_hours_ist", None)
@@ -507,50 +647,58 @@ class SettingsPanel(tk.Frame):
 
         self.cb_quiet = tk.Checkbutton(
             sec_q,
-            text="Silence chimes, alarms & approaching alerts during Quiet Hours (IST)",
+            text="Silence chimes, alarms, approaching alerts & earnings reminders (IST)",
             variable=self.v_quiet_enabled,
             command=self._on_toggle_quiet_hours,
             **cb_kw,
         )
-        self.cb_quiet.pack(fill="x", padx=10, pady=(0, 1))
+        self.cb_quiet.pack(fill="x", padx=10, pady=(0, 2))
 
-        qh_row = tk.Frame(sec_q, bg=BG2)
-        qh_row.pack(fill="x", padx=(26, 12), pady=(0, 3))
-        label(qh_row, "From", fg=MUTED, bg=BG2).pack(side="left", padx=(0, 6))
-        self.ent_quiet_start = entry(qh_row, self.v_quiet_start, 6)
+        qh_row = tk.Frame(sec_q, bg=SURFACE_CARD)
+        qh_row.pack(fill="x", padx=(26, 12), pady=(0, 4))
+        label(qh_row, "From", fg=MUTED, bg=SURFACE_CARD, font=FONT_SM).pack(side="left", padx=(0, 6))
+        self.ent_quiet_start = styled_entry(qh_row, self.v_quiet_start, width=6, mono=True, font=mono_font(9, master=self))
         self.ent_quiet_start.pack(side="left")
         self.ent_quiet_start.bind("<Return>", self._on_save_quiet_hours)
-        label(qh_row, "to", fg=MUTED, bg=BG2).pack(side="left", padx=6)
-        self.ent_quiet_end = entry(qh_row, self.v_quiet_end, 6)
+        label(qh_row, "to", fg=MUTED, bg=SURFACE_CARD, font=FONT_SM).pack(side="left", padx=6)
+        self.ent_quiet_end = styled_entry(qh_row, self.v_quiet_end, width=6, mono=True, font=mono_font(9, master=self))
         self.ent_quiet_end.pack(side="left")
         self.ent_quiet_end.bind("<Return>", self._on_save_quiet_hours)
-        self.btn_save_quiet = button(qh_row, "Save", self._on_save_quiet_hours, bg=BTN)
+        self.btn_save_quiet = pill_button(qh_row, "Save", self._on_save_quiet_hours, padx=9, pady=2, font=FONT_SM_B)
         self.btn_save_quiet.pack(side="left", padx=(8, 0))
 
-        master_row = tk.Frame(sec_q, bg=BG2)
+        master_row = tk.Frame(sec_q, bg=SURFACE_CARD)
         master_row.pack(fill="x", padx=10, pady=(0, 2))
         self.v_master_sound = tk.BooleanVar(value=bool(getattr(cfg, "sound", True)))
         self.v_master_toast = tk.BooleanVar(value=bool(getattr(cfg, "toast", True)))
         self.cb_master_sound = tk.Checkbutton(
-            master_row, text="Enable sound alarms", variable=self.v_master_sound,
-            command=self._on_delivery_defaults_changed, **cb_kw,
+            master_row,
+            text="Enable sound alarms",
+            variable=self.v_master_sound,
+            command=self._on_delivery_defaults_changed,
+            **cb_kw,
         )
         self.cb_master_toast = tk.Checkbutton(
-            master_row, text="Enable Windows toasts", variable=self.v_master_toast,
-            command=self._on_delivery_defaults_changed, **cb_kw,
+            master_row,
+            text="Enable Windows toasts",
+            variable=self.v_master_toast,
+            command=self._on_delivery_defaults_changed,
+            **cb_kw,
         )
         self.cb_master_sound.pack(side="left", padx=(0, 12))
         self.cb_master_toast.pack(side="left")
 
-        opts_row = tk.Frame(sec_q, bg=BG2)
-        opts_row.pack(fill="x", padx=12, pady=(1, 5))
+        opts_row = tk.Frame(sec_q, bg=SURFACE_CARD)
+        opts_row.pack(fill="x", padx=12, pady=(2, 6))
         cur_prio = str(getattr(cfg, "default_priority", "MEDIUM")).upper()
         prio_opts = ("LOW", "MEDIUM", "HIGH", "CUSTOM") if cur_prio == "CUSTOM" else ("LOW", "MEDIUM", "HIGH")
         if cur_prio not in prio_opts:
             cur_prio = "MEDIUM"
         self.v_default_prio = tk.StringVar(value=cur_prio)
-        label(opts_row, "Default priority", fg=MUTED, bg=BG2).pack(side="left", padx=(0, 4))
-        menu(opts_row, self.v_default_prio, prio_opts, self._on_delivery_defaults_changed, width=8).pack(side="left", padx=(0, 10))
+        label(opts_row, "Default priority", fg=MUTED, bg=SURFACE_CARD, font=FONT_SM).pack(side="left", padx=(0, 4))
+        menu(opts_row, self.v_default_prio, prio_opts, self._on_delivery_defaults_changed, width=8).pack(
+            side="left", padx=(0, 10)
+        )
 
         pop_s = int(getattr(cfg, "pop_seconds", 10) or 10)
         pop_opts = ["5s", "10s", "15s", "20s"]
@@ -559,8 +707,10 @@ class SettingsPanel(tk.Frame):
             pop_opts.append(pop_lbl)
             pop_opts.sort(key=lambda s: int(s.rstrip("s")))
         self.v_pop_sec = tk.StringVar(value=pop_lbl)
-        label(opts_row, "Popup", fg=MUTED, bg=BG2).pack(side="left", padx=(0, 4))
-        menu(opts_row, self.v_pop_sec, pop_opts, self._on_delivery_defaults_changed, width=5).pack(side="left", padx=(0, 10))
+        label(opts_row, "Popup", fg=MUTED, bg=SURFACE_CARD, font=FONT_SM).pack(side="left", padx=(0, 4))
+        menu(opts_row, self.v_pop_sec, pop_opts, self._on_delivery_defaults_changed, width=5).pack(
+            side="left", padx=(0, 10)
+        )
 
         esc_s = int(getattr(cfg, "escalation_seconds", 120) or 120)
         self._esc_map: dict[str, int] = {"1m": 60, "2m": 120, "5m": 300}
@@ -571,14 +721,14 @@ class SettingsPanel(tk.Frame):
         esc_opts = [k for k, _ in esc_items]
         esc_lbl = next((k for k, v in esc_items if v == esc_s), "2m")
         self.v_esc_min = tk.StringVar(value=esc_lbl)
-        label(opts_row, "HIGH repeat", fg=MUTED, bg=BG2).pack(side="left", padx=(0, 4))
+        label(opts_row, "HIGH repeat", fg=MUTED, bg=SURFACE_CARD, font=FONT_SM).pack(side="left", padx=(0, 4))
         menu(opts_row, self.v_esc_min, esc_opts, self._on_delivery_defaults_changed, width=5).pack(side="left")
 
         # Card 2: Market Session Alerts
-        sec2 = tk.Frame(tab, bg=BG2, highlightthickness=1, highlightbackground="#383838")
-        sec2.pack(fill="x", pady=(0, 5))
-        label(sec2, "Market Session Alerts", fg=FG, bold=True, bg=BG2).pack(
-            anchor="w", padx=12, pady=(5, 1)
+        sec2 = card_frame(tab, padx=0, pady=0)
+        sec2.pack(fill="x", pady=(0, 6))
+        label(sec2, "Market Session Alerts", fg=FG, bold=True, bg=SURFACE_CARD, font=FONT_SM_B).pack(
+            anchor="w", padx=12, pady=(6, 1)
         )
 
         prefs = self.ctrl.get_session_alert_settings()
@@ -596,42 +746,59 @@ class SettingsPanel(tk.Frame):
         )
         self.cb_sess_enabled.pack(fill="x", padx=10, pady=(0, 1))
 
-        sub = tk.Frame(sec2, bg=BG2)
-        sub.pack(fill="x", padx=(24, 12), pady=(0, 4))
+        sub = tk.Frame(sec2, bg=SURFACE_CARD)
+        sub.pack(fill="x", padx=(24, 12), pady=(0, 5))
         self.rb_rh = tk.Radiobutton(
-            sub, text="Regular Hours only (RH Open & Close)", variable=self.v_scope,
-            value="rh", command=self._on_session_pref_changed, **rb_kw,
+            sub,
+            text="Regular Hours only (RH Open & Close)",
+            variable=self.v_scope,
+            value="rh",
+            command=self._on_session_pref_changed,
+            **rb_kw,
         )
         self.rb_rh.pack(fill="x", pady=0)
         self.rb_all = tk.Radiobutton(
-            sub, text="All sessions (PH, RH, AH & Market Closed)", variable=self.v_scope,
-            value="all", command=self._on_session_pref_changed, **rb_kw,
+            sub,
+            text="All sessions (PH, RH, AH & Market Closed)",
+            variable=self.v_scope,
+            value="all",
+            command=self._on_session_pref_changed,
+            **rb_kw,
         )
         self.rb_all.pack(fill="x", pady=(0, 1))
 
-        sess_deliv = tk.Frame(sub, bg=BG2)
+        sess_deliv = tk.Frame(sub, bg=SURFACE_CARD)
         sess_deliv.pack(fill="x")
         self.cb_chime = tk.Checkbutton(
-            sess_deliv, text="Play chime", variable=self.v_chime,
-            command=self._on_session_pref_changed, **cb_kw,
+            sess_deliv,
+            text="Play chime",
+            variable=self.v_chime,
+            command=self._on_session_pref_changed,
+            **cb_kw,
         )
         self.cb_notif = tk.Checkbutton(
-            sess_deliv, text="Show Windows notification", variable=self.v_notif,
-            command=self._on_session_pref_changed, **cb_kw,
+            sess_deliv,
+            text="Show Windows notification",
+            variable=self.v_notif,
+            command=self._on_session_pref_changed,
+            **cb_kw,
         )
         self.cb_chime.pack(side="left", padx=(0, 12))
         self.cb_notif.pack(side="left")
 
         # Card 3: Approaching Alert Notifications
-        sec2b = tk.Frame(tab, bg=BG2, highlightthickness=1, highlightbackground="#383838")
-        sec2b.pack(fill="x", pady=(0, 5))
-        label(sec2b, "Approaching Alert Notifications", fg=FG, bold=True, bg=BG2).pack(
-            anchor="w", padx=12, pady=(5, 1)
+        sec2b = card_frame(tab, padx=0, pady=0)
+        sec2b.pack(fill="x", pady=(0, 6))
+        label(sec2b, "Approaching Alert Notifications", fg=FG, bold=True, bg=SURFACE_CARD, font=FONT_SM_B).pack(
+            anchor="w", padx=12, pady=(6, 1)
         )
 
         get_prox_fn = getattr(self.ctrl, "get_proximity_alert_settings", None)
         prox_prefs = get_prox_fn() if callable(get_prox_fn) else {
-            "enabled": False, "threshold_pct": 1, "chime": True, "notification": True,
+            "enabled": False,
+            "threshold_pct": 1,
+            "chime": True,
+            "notification": True,
         }
         self.v_prox_enabled = tk.BooleanVar(value=bool(prox_prefs.get("enabled", False)))
         try:
@@ -653,50 +820,70 @@ class SettingsPanel(tk.Frame):
         )
         self.cb_prox_enabled.pack(fill="x", padx=10, pady=(0, 1))
 
-        prox_sub = tk.Frame(sec2b, bg=BG2)
-        prox_sub.pack(fill="x", padx=(24, 12), pady=(0, 4))
+        prox_sub = tk.Frame(sec2b, bg=SURFACE_CARD)
+        prox_sub.pack(fill="x", padx=(24, 12), pady=(0, 5))
 
-        thresh_row = tk.Frame(prox_sub, bg=BG2)
+        thresh_row = tk.Frame(prox_sub, bg=SURFACE_CARD)
         thresh_row.pack(fill="x", pady=(0, 1))
-        label(thresh_row, "Threshold:", fg=MUTED, bg=BG2).pack(side="left", padx=(0, 8))
+        label(thresh_row, "Threshold:", fg=MUTED, bg=SURFACE_CARD, font=FONT_SM).pack(side="left", padx=(0, 8))
         self.rb_prox_1 = tk.Radiobutton(
-            thresh_row, text="1%", variable=self.v_prox_thresh, value=1,
-            command=self._on_proximity_pref_changed, **rb_kw,
+            thresh_row,
+            text="1%",
+            variable=self.v_prox_thresh,
+            value=1,
+            command=self._on_proximity_pref_changed,
+            **rb_kw,
         )
         self.rb_prox_2 = tk.Radiobutton(
-            thresh_row, text="2%", variable=self.v_prox_thresh, value=2,
-            command=self._on_proximity_pref_changed, **rb_kw,
+            thresh_row,
+            text="2%",
+            variable=self.v_prox_thresh,
+            value=2,
+            command=self._on_proximity_pref_changed,
+            **rb_kw,
         )
         self.rb_prox_3 = tk.Radiobutton(
-            thresh_row, text="3%", variable=self.v_prox_thresh, value=3,
-            command=self._on_proximity_pref_changed, **rb_kw,
+            thresh_row,
+            text="3%",
+            variable=self.v_prox_thresh,
+            value=3,
+            command=self._on_proximity_pref_changed,
+            **rb_kw,
         )
         self.rb_prox_1.pack(side="left", padx=(0, 8))
         self.rb_prox_2.pack(side="left", padx=(0, 8))
         self.rb_prox_3.pack(side="left")
 
-        deliv_row = tk.Frame(prox_sub, bg=BG2)
+        deliv_row = tk.Frame(prox_sub, bg=SURFACE_CARD)
         deliv_row.pack(fill="x")
         self.cb_prox_chime = tk.Checkbutton(
-            deliv_row, text="Play chime", variable=self.v_prox_chime,
-            command=self._on_proximity_pref_changed, **cb_kw,
+            deliv_row,
+            text="Play chime",
+            variable=self.v_prox_chime,
+            command=self._on_proximity_pref_changed,
+            **cb_kw,
         )
         self.cb_prox_notif = tk.Checkbutton(
-            deliv_row, text="Show Windows notification", variable=self.v_prox_notif,
-            command=self._on_proximity_pref_changed, **cb_kw,
+            deliv_row,
+            text="Show Windows notification",
+            variable=self.v_prox_notif,
+            command=self._on_proximity_pref_changed,
+            **cb_kw,
         )
         self.cb_prox_chime.pack(side="left", padx=(0, 12))
         self.cb_prox_notif.pack(side="left")
 
         # Card 4: Watchlist Earnings Reminders
-        sec2c = tk.Frame(tab, bg=BG2, highlightthickness=1, highlightbackground="#383838")
+        sec2c = card_frame(tab, padx=0, pady=0)
         sec2c.pack(fill="x", pady=(0, 2))
-        label(sec2c, "Watchlist Earnings Reminders", fg=FG, bold=True, bg=BG2).pack(
-            anchor="w", padx=12, pady=(5, 1)
+        label(sec2c, "Watchlist Earnings Reminders", fg=FG, bold=True, bg=SURFACE_CARD, font=FONT_SM_B).pack(
+            anchor="w", padx=12, pady=(6, 1)
         )
         get_earn_fn = getattr(self.ctrl, "get_earnings_reminder_settings", None)
         earn_prefs = get_earn_fn() if callable(get_earn_fn) else {
-            "enabled": True, "chime": True, "notification": True,
+            "enabled": True,
+            "chime": True,
+            "notification": True,
         }
         self.v_earn_enabled = tk.BooleanVar(value=bool(earn_prefs.get("enabled", True)))
         self.v_earn_chime = tk.BooleanVar(value=bool(earn_prefs.get("chime", True)))
@@ -711,15 +898,21 @@ class SettingsPanel(tk.Frame):
         )
         self.cb_earn_enabled.pack(fill="x", padx=10, pady=(0, 1))
 
-        earn_sub = tk.Frame(sec2c, bg=BG2)
-        earn_sub.pack(fill="x", padx=(24, 12), pady=(0, 4))
+        earn_sub = tk.Frame(sec2c, bg=SURFACE_CARD)
+        earn_sub.pack(fill="x", padx=(24, 12), pady=(0, 5))
         self.cb_earn_chime = tk.Checkbutton(
-            earn_sub, text="Play chime", variable=self.v_earn_chime,
-            command=self._on_earnings_pref_changed, **cb_kw,
+            earn_sub,
+            text="Play chime",
+            variable=self.v_earn_chime,
+            command=self._on_earnings_pref_changed,
+            **cb_kw,
         )
         self.cb_earn_notif = tk.Checkbutton(
-            earn_sub, text="Show Windows notification", variable=self.v_earn_notif,
-            command=self._on_earnings_pref_changed, **cb_kw,
+            earn_sub,
+            text="Show Windows notification",
+            variable=self.v_earn_notif,
+            command=self._on_earnings_pref_changed,
+            **cb_kw,
         )
         self.cb_earn_chime.pack(side="left", padx=(0, 12))
         self.cb_earn_notif.pack(side="left")
@@ -729,10 +922,10 @@ class SettingsPanel(tk.Frame):
         tab = self._tab_frames["feed"]
 
         # Card 1: Live Price Feed
-        sec3 = tk.Frame(tab, bg=BG2, highlightthickness=1, highlightbackground="#383838")
+        sec3 = card_frame(tab, padx=0, pady=0)
         sec3.pack(fill="x", pady=(0, 8))
-        label(sec3, "Live Price Feed", fg=FG, bold=True, bg=BG2).pack(
-            anchor="w", padx=12, pady=(8, 4)
+        label(sec3, "Live Price Feed", fg=FG, bold=True, bg=SURFACE_CARD, font=FONT_SM_B).pack(
+            anchor="w", padx=12, pady=(9, 4)
         )
         ws_fn = getattr(self.ctrl, "get_ws_streaming_enabled", None)
         ws_on = bool(ws_fn()) if callable(ws_fn) else True
@@ -756,60 +949,92 @@ class SettingsPanel(tk.Frame):
         )
         self.cb_ext_hours.pack(fill="x", padx=10, pady=(0, 4))
 
-        self.lbl_cadence = label(sec3, "", fg=MUTED, bg=BG2)
-        self.lbl_cadence.pack(fill="x", padx=12, pady=(0, 8))
+        self.lbl_cadence = label(sec3, "", fg=MUTED, bg=SURFACE_CARD, font=mono_font(8, master=self))
+        self.lbl_cadence.pack(fill="x", padx=12, pady=(0, 9))
 
         # Card 2: Finnhub API Keys
-        sec_k = tk.Frame(tab, bg=BG2, highlightthickness=1, highlightbackground="#383838")
+        sec_k = card_frame(tab, padx=0, pady=0)
         sec_k.pack(fill="x", pady=(0, 2))
-        hdr_k = tk.Frame(sec_k, bg=BG2)
-        hdr_k.pack(fill="x", padx=12, pady=(8, 4))
-        label(hdr_k, "Finnhub API Keys", fg=FG, bold=True, bg=BG2).pack(side="left")
-        self.lbl_keys_summary = label(hdr_k, "", fg=MUTED, bg=BG2)
+        hdr_k = tk.Frame(sec_k, bg=SURFACE_CARD)
+        hdr_k.pack(fill="x", padx=12, pady=(9, 5))
+        label(hdr_k, "Finnhub API Keys", fg=FG, bold=True, bg=SURFACE_CARD, font=FONT_SM_B).pack(side="left")
+        self.lbl_keys_summary = label(hdr_k, "", fg=MUTED, bg=SURFACE_CARD, font=FONT_XS_B)
         self.lbl_keys_summary.pack(side="right")
 
-        keys_wrap = tk.Frame(sec_k, bg=BG2)
+        keys_wrap = tk.Frame(sec_k, bg=SURFACE_CARD)
         keys_wrap.pack(fill="x", padx=12, pady=(0, 6))
-        self._keys_canvas = tk.Canvas(keys_wrap, bg=BG2, highlightthickness=0, bd=0, height=30)
-        self._keys_sb = tk.Scrollbar(keys_wrap, orient="vertical", command=self._keys_canvas.yview)
+        self._keys_canvas = tk.Canvas(keys_wrap, bg=SURFACE_CARD, highlightthickness=0, bd=0, height=30)
+        self._keys_sb = tk.Scrollbar(
+            keys_wrap,
+            orient="vertical",
+            command=self._keys_canvas.yview,
+            bg=SURFACE_CTRL,
+            troughcolor=SURFACE_CARD,
+            activebackground=SURFACE_HOVER,
+            highlightthickness=0,
+            bd=0,
+        )
         self._keys_canvas.configure(yscrollcommand=self._keys_sb.set)
-        self.keys_list_frame = tk.Frame(self._keys_canvas, bg=BG2)
+        self.keys_list_frame = tk.Frame(self._keys_canvas, bg=SURFACE_CARD)
         self._keys_win_id = self._keys_canvas.create_window((0, 0), window=self.keys_list_frame, anchor="nw")
         self._keys_canvas.pack(side="left", fill="x", expand=True)
         self.keys_list_frame.bind("<Configure>", lambda _e: self._sync_keys_scrollregion())
         self._keys_canvas.bind("<Configure>", self._on_keys_canvas_configure)
 
-        add_row = tk.Frame(sec_k, bg=BG2)
-        add_row.pack(fill="x", padx=12, pady=(2, 4))
-        label(add_row, "Add Key(s)", fg=FG, bg=BG2).pack(side="left", padx=(0, 6))
+        add_row = tk.Frame(sec_k, bg=SURFACE_CARD)
+        add_row.pack(fill="x", padx=12, pady=(3, 5))
+        label(add_row, "Add Key(s)", fg=FG_SECONDARY, bg=SURFACE_CARD, font=FONT_SM).pack(side="left", padx=(0, 6))
         self.v_new_keys = tk.StringVar(value="")
-        self.ent_new_keys = entry(add_row, self.v_new_keys, 28, show="*")
+        self.ent_new_keys = styled_entry(
+            add_row,
+            self.v_new_keys,
+            width=28,
+            mono=True,
+            show="*",
+            font=mono_font(9, master=self),
+        )
         self.ent_new_keys.pack(side="left", fill="x", expand=True)
         self.ent_new_keys.bind("<Return>", self._on_test_add_keys)
-        self.btn_add_keys = button(add_row, "Test & Save", self._on_test_add_keys, bg=ACCENT)
+        self.btn_add_keys = pill_button(
+            add_row,
+            "Test & Save",
+            self._on_test_add_keys,
+            primary=True,
+            image=self._ico_key,
+            padx=10,
+            pady=3,
+            font=FONT_SM_B,
+        )
         self.btn_add_keys.pack(side="left", padx=(6, 0))
 
-        tk.Label(
+        _h3 = tk.Label(
             sec_k,
             text="Combines env var keys and app-saved keys (paste comma-separated keys). Saved keys live only in config.json and are never logged.",
-            bg=BG2,
+            bg=SURFACE_CARD,
             fg=MUTED,
-            font=("Segoe UI", 9),
+            font=FONT_XS,
             anchor="w",
             justify="left",
-            wraplength=440,
-        ).pack(fill="x", padx=12, pady=(0, 8))
+            wraplength=460,
+        )
+        _h3.pack(fill="x", padx=12, pady=(0, 9))
+        self._wrap_labels.append((_h3, 36))
 
     # ---- Tab 4: Appearance -------------------------------------------------------------------
     def _build_appearance_tab(self, cb_kw: dict, rb_kw: dict) -> None:
         tab = self._tab_frames["appearance"]
         look = dict(getattr(self.ctrl.cfg, "look", None) or {})
 
-        sec_a = tk.Frame(tab, bg=BG2, highlightthickness=1, highlightbackground="#383838")
+        sec_a = card_frame(tab, padx=0, pady=0)
         sec_a.pack(fill="x", pady=(0, 8))
-        label(sec_a, "Desktop HUD Style (Opacity & Text size also apply to Mini Tracker)", fg=FG, bold=True, bg=BG2).pack(
-            anchor="w", padx=12, pady=(10, 6)
-        )
+        label(
+            sec_a,
+            "Desktop HUD Style (Opacity & Text size also apply to Mini Tracker)",
+            fg=FG,
+            bold=True,
+            bg=SURFACE_CARD,
+            font=FONT_SM_B,
+        ).pack(anchor="w", padx=12, pady=(10, 6))
 
         try:
             op_pct = int(round(float(look.get("opacity", 0.92)) * 100))
@@ -818,9 +1043,9 @@ class SettingsPanel(tk.Frame):
         op_pct = max(50, min(100, op_pct))
         self.v_opacity = tk.IntVar(value=op_pct)
 
-        op_row = tk.Frame(sec_a, bg=BG2)
+        op_row = tk.Frame(sec_a, bg=SURFACE_CARD)
         op_row.pack(fill="x", padx=12, pady=(0, 6))
-        label(op_row, "Opacity", fg=FG, bg=BG2).pack(side="left", padx=(0, 8))
+        label(op_row, "Opacity", fg=FG_SECONDARY, bg=SURFACE_CARD, font=FONT_SM).pack(side="left", padx=(0, 8))
         self.scale_opacity = tk.Scale(
             op_row,
             from_=50,
@@ -828,9 +1053,9 @@ class SettingsPanel(tk.Frame):
             orient="horizontal",
             variable=self.v_opacity,
             showvalue=False,
-            bg=BG2,
+            bg=SURFACE_CARD,
             fg=FG,
-            troughcolor=BG,
+            troughcolor=SURFACE_INSET,
             activebackground=ACCENT,
             highlightthickness=0,
             bd=0,
@@ -840,23 +1065,38 @@ class SettingsPanel(tk.Frame):
         self.scale_opacity.pack(side="left", fill="x", expand=True)
         self.scale_opacity.bind("<ButtonRelease-1>", self._on_appearance_commit)
         self.scale_opacity.bind("<KeyRelease>", self._on_appearance_commit)
-        self.lbl_opacity_val = label(op_row, f"{op_pct}%", fg=FG, bold=True, bg=BG2)
+        self.lbl_opacity_val = label(
+            op_row,
+            f"{op_pct}%",
+            fg=FG,
+            bold=True,
+            bg=SURFACE_CARD,
+            font=mono_font(9, bold=True, master=self),
+        )
         self.lbl_opacity_val.pack(side="right", padx=(8, 0))
 
         bg_mode = str(look.get("background_mode", "panel"))
         if bg_mode not in ("panel", "transparent"):
             bg_mode = "panel"
         self.v_bg_mode = tk.StringVar(value=bg_mode)
-        bg_row = tk.Frame(sec_a, bg=BG2)
+        bg_row = tk.Frame(sec_a, bg=SURFACE_CARD)
         bg_row.pack(fill="x", padx=12, pady=(0, 6))
-        label(bg_row, "Background", fg=FG, bg=BG2).pack(side="left", padx=(0, 8))
+        label(bg_row, "Background", fg=FG_SECONDARY, bg=SURFACE_CARD, font=FONT_SM).pack(side="left", padx=(0, 8))
         self.rb_bg_panel = tk.Radiobutton(
-            bg_row, text="Dark Panel", variable=self.v_bg_mode, value="panel",
-            command=self._on_appearance_commit, **rb_kw,
+            bg_row,
+            text="Dark Panel",
+            variable=self.v_bg_mode,
+            value="panel",
+            command=self._on_appearance_commit,
+            **rb_kw,
         )
         self.rb_bg_transparent = tk.Radiobutton(
-            bg_row, text="Transparent", variable=self.v_bg_mode, value="transparent",
-            command=self._on_appearance_commit, **rb_kw,
+            bg_row,
+            text="Transparent",
+            variable=self.v_bg_mode,
+            value="transparent",
+            command=self._on_appearance_commit,
+            **rb_kw,
         )
         self.rb_bg_panel.pack(side="left", padx=(0, 12))
         self.rb_bg_transparent.pack(side="left")
@@ -871,71 +1111,140 @@ class SettingsPanel(tk.Frame):
         else:
             self._custom_font_size = max(7, min(20, sz))
             self.v_font_size = tk.IntVar(value=0)
-        sz_row = tk.Frame(sec_a, bg=BG2)
-        sz_row.pack(fill="x", padx=12, pady=(0, 8))
-        label(sz_row, "Text size", fg=FG, bg=BG2).pack(side="left", padx=(0, 14))
+        sz_row = tk.Frame(sec_a, bg=SURFACE_CARD)
+        sz_row.pack(fill="x", padx=12, pady=(0, 10))
+        label(sz_row, "Text size", fg=FG_SECONDARY, bg=SURFACE_CARD, font=FONT_SM).pack(side="left", padx=(0, 14))
         self.rb_size_9 = tk.Radiobutton(
-            sz_row, text="Compact", variable=self.v_font_size, value=9,
-            command=self._on_appearance_commit, **rb_kw,
+            sz_row,
+            text="Compact",
+            variable=self.v_font_size,
+            value=9,
+            command=self._on_appearance_commit,
+            **rb_kw,
         )
         self.rb_size_11 = tk.Radiobutton(
-            sz_row, text="Standard", variable=self.v_font_size, value=11,
-            command=self._on_appearance_commit, **rb_kw,
+            sz_row,
+            text="Standard",
+            variable=self.v_font_size,
+            value=11,
+            command=self._on_appearance_commit,
+            **rb_kw,
         )
         self.rb_size_13 = tk.Radiobutton(
-            sz_row, text="Large", variable=self.v_font_size, value=13,
-            command=self._on_appearance_commit, **rb_kw,
+            sz_row,
+            text="Large",
+            variable=self.v_font_size,
+            value=13,
+            command=self._on_appearance_commit,
+            **rb_kw,
         )
         self.rb_size_9.pack(side="left", padx=(0, 10))
         self.rb_size_11.pack(side="left", padx=(0, 10))
         self.rb_size_13.pack(side="left")
 
-        # Live Style Preview card (public sample ticker only)
-        self.preview_card = tk.Frame(tab, bg=BG2, highlightthickness=1, highlightbackground="#383838")
+        # Live Style Preview card: Command Bento mini ticker card (public sample ticker only)
+        self.preview_card = card_frame(tab, padx=0, pady=0)
         self.preview_card.pack(fill="x", pady=(0, 8))
-        phdr = tk.Frame(self.preview_card, bg=BG2)
-        phdr.pack(fill="x", padx=12, pady=(7, 4))
-        label(phdr, "Live Style Preview", fg=FG, bold=True, bg=BG2).pack(side="left")
+        phdr = tk.Frame(self.preview_card, bg=SURFACE_CARD)
+        phdr.pack(fill="x", padx=12, pady=(8, 5))
+        label(phdr, "Live Style Preview", fg=FG, bold=True, bg=SURFACE_CARD, font=FONT_SM_B).pack(side="left")
         self.lbl_preview_meta = tk.Label(
-            phdr, text="", fg=MUTED, bg=BG2, font=("Segoe UI", 8), anchor="e"
+            phdr,
+            text="",
+            fg=MUTED,
+            bg=SURFACE_CARD,
+            font=mono_font(8, master=self),
+            anchor="e",
         )
         self.lbl_preview_meta.pack(side="right")
 
-        backdrop = tk.Frame(self.preview_card, bg="#0F172A", padx=10, pady=8)
-        backdrop.pack(fill="x", padx=12, pady=(0, 8))
+        backdrop = tk.Frame(
+            self.preview_card,
+            bg="#0A0F1A",
+            padx=12,
+            pady=10,
+            highlightthickness=1,
+            highlightbackground=BORDER_INSET,
+            highlightcolor=BORDER_INSET,
+        )
+        backdrop.pack(fill="x", padx=12, pady=(0, 10))
+
         self.preview_swatch = tk.Frame(
             backdrop,
-            bg="#1C1C1E",
+            bg=SURFACE_CARD,
             highlightthickness=1,
-            highlightbackground="#3A3A42",
-            padx=10,
-            pady=6,
+            highlightbackground=BORDER,
+            highlightcolor=BORDER,
+            bd=0,
         )
         self.preview_swatch.pack(fill="x")
-        self.preview_sym = tk.Label(self.preview_swatch, text="NVDA", fg=FG, bg="#1C1C1E", font=("Segoe UI", 11, "bold"))
+
+        # 3px left Command Bento category rail
+        self.preview_rail = tk.Frame(self.preview_swatch, bg=ACCENT, width=3, bd=0, highlightthickness=0)
+        self.preview_rail.pack(side="left", fill="y")
+
+        self._preview_inner = tk.Frame(self.preview_swatch, bg=SURFACE_CARD, padx=10, pady=7)
+        self._preview_inner.pack(side="left", fill="both", expand=True)
+
+        self._preview_top = tk.Frame(self._preview_inner, bg=SURFACE_CARD)
+        self._preview_top.pack(fill="x")
+
+        self.preview_sym = tk.Label(
+            self._preview_top,
+            text="NVDA",
+            fg=FG,
+            bg=SURFACE_CARD,
+            font=ui_font(11, bold=True),
+        )
         self.preview_sym.pack(side="left")
+
         self.preview_cat = tk.Label(
-            self.preview_swatch,
-            text="WATCH",
-            fg="#93C5FD",
-            bg="#1E3A5F",
-            font=("Segoe UI", 8, "bold"),
+            self._preview_top,
+            text="HOLD",
+            fg=ACCENT_FG,
+            bg=ACCENT_PILL_BG,
+            font=FONT_XS_B,
             padx=6,
             pady=1,
+            highlightthickness=1,
+            highlightbackground=ACCENT_PILL_BORDER,
+            highlightcolor=ACCENT_PILL_BORDER,
         )
-        self.preview_cat.pack(side="right")
-        self.preview_chg = tk.Label(
-            self.preview_swatch, text="▲ +2.75%", fg=GREEN, bg="#1C1C1E", font=("Segoe UI", 11)
-        )
-        self.preview_chg.pack(side="right", padx=(0, 12))
-        self.preview_price = tk.Label(
-            self.preview_swatch, text="134.50", fg=FG, bg="#1C1C1E", font=("Segoe UI", 11)
-        )
-        self.preview_price.pack(side="right", padx=(0, 12))
+        self.preview_cat.pack(side="left", padx=(8, 0))
 
-        sec_b = tk.Frame(tab, bg=BG2, highlightthickness=1, highlightbackground="#383838")
+        self.preview_price = tk.Label(
+            self._preview_top,
+            text="$134.50",
+            fg=FG,
+            bg=SURFACE_CARD,
+            font=mono_font(11, bold=True, master=self),
+        )
+        self.preview_price.pack(side="right")
+
+        self._preview_bot = tk.Frame(self._preview_inner, bg=SURFACE_CARD)
+        self._preview_bot.pack(fill="x", pady=(2, 0))
+
+        self.preview_name = tk.Label(
+            self._preview_bot,
+            text="NVIDIA Corporation",
+            fg=MUTED,
+            bg=SURFACE_CARD,
+            font=ui_font(8),
+        )
+        self.preview_name.pack(side="left")
+
+        self.preview_chg = tk.Label(
+            self._preview_bot,
+            text="▲ +2.75%",
+            fg=GREEN,
+            bg=SURFACE_CARD,
+            font=mono_font(9, bold=True, master=self),
+        )
+        self.preview_chg.pack(side="right")
+
+        sec_b = card_frame(tab, padx=0, pady=0)
         sec_b.pack(fill="x", pady=(0, 2))
-        label(sec_b, "Price Display", fg=FG, bold=True, bg=BG2).pack(
+        label(sec_b, "Price Display", fg=FG, bold=True, bg=SURFACE_CARD, font=FONT_SM_B).pack(
             anchor="w", padx=12, pady=(8, 2)
         )
         tf_fn = getattr(self.ctrl, "get_tick_flash_enabled", None)
@@ -971,27 +1280,43 @@ class SettingsPanel(tk.Frame):
             mode_lbl = "Transparent" if is_trans else "Dark Panel"
             self.lbl_preview_meta.config(text=f"{mode_lbl} · {pct}%")
 
-            backdrop_bg = "#0F172A"
+            backdrop_bg = "#0A0F1A"
             if is_trans:
                 row_bg = backdrop_bg
-                border_col = _blend_hex(backdrop_bg, "#64748B", alpha * 0.7)
+                border_col = _blend_hex(backdrop_bg, BORDER_CTRL, 0.35 + 0.65 * alpha)
             else:
-                row_bg = _blend_hex(backdrop_bg, "#1C1C1E", alpha)
-                border_col = _blend_hex(backdrop_bg, "#3F3F46", alpha)
+                row_bg = _blend_hex(backdrop_bg, SURFACE_CARD, alpha)
+                border_col = _blend_hex(backdrop_bg, BORDER, alpha)
 
+            rail_col = _blend_hex(backdrop_bg, ACCENT, 0.4 + 0.6 * alpha)
             fg_col = _blend_hex(row_bg, FG, 0.35 + 0.65 * alpha)
+            muted_col = _blend_hex(row_bg, MUTED, 0.35 + 0.65 * alpha)
             green_col = _blend_hex(row_bg, GREEN, 0.35 + 0.65 * alpha)
-            cat_bg = _blend_hex(row_bg, "#1E3A5F", 0.25 + 0.75 * alpha)
-            cat_fg = _blend_hex(cat_bg, "#93C5FD", 0.4 + 0.6 * alpha)
+            cat_bg = _blend_hex(row_bg, ACCENT_PILL_BG, 0.3 + 0.7 * alpha)
+            cat_border = _blend_hex(row_bg, ACCENT_PILL_BORDER, 0.3 + 0.7 * alpha)
+            cat_fg = _blend_hex(cat_bg, ACCENT_FG, 0.4 + 0.6 * alpha)
 
             sz = max(8, min(14, self._current_font_size()))
-            cat_sz = max(7, sz - 2)
+            sub_sz = max(7, sz - 2)
+            chg_sz = max(8, sz - 1)
+            cat_sz = max(7, sz - 3)
 
-            self.preview_swatch.config(bg=row_bg, highlightbackground=border_col)
-            self.preview_sym.config(bg=row_bg, fg=fg_col, font=("Segoe UI", sz, "bold"))
-            self.preview_price.config(bg=row_bg, fg=fg_col, font=("Segoe UI", sz))
-            self.preview_chg.config(bg=row_bg, fg=green_col, font=("Segoe UI", sz))
-            self.preview_cat.config(bg=cat_bg, fg=cat_fg, font=("Segoe UI", cat_sz, "bold"))
+            self.preview_swatch.config(bg=row_bg, highlightbackground=border_col, highlightcolor=border_col)
+            self.preview_rail.config(bg=rail_col)
+            self._preview_inner.config(bg=row_bg)
+            self._preview_top.config(bg=row_bg)
+            self._preview_bot.config(bg=row_bg)
+            self.preview_sym.config(bg=row_bg, fg=fg_col, font=ui_font(sz, bold=True))
+            self.preview_price.config(bg=row_bg, fg=fg_col, font=mono_font(sz, bold=True, master=self))
+            self.preview_name.config(bg=row_bg, fg=muted_col, font=ui_font(sub_sz))
+            self.preview_chg.config(bg=row_bg, fg=green_col, font=mono_font(chg_sz, bold=True, master=self))
+            self.preview_cat.config(
+                bg=cat_bg,
+                fg=cat_fg,
+                highlightbackground=cat_border,
+                highlightcolor=cat_border,
+                font=ui_font(cat_sz, bold=True),
+            )
         except tk.TclError:
             pass
 
@@ -1043,7 +1368,7 @@ class SettingsPanel(tk.Frame):
             return True
 
         def done(_res, exc):
-            if not self.winfo_exists():
+            if self._closed or not self.winfo_exists():
                 return
             self._shortcut_busy = False
             for cb in (getattr(self, "cb_startup", None), getattr(self, "cb_hotkey", None)):
@@ -1091,8 +1416,12 @@ class SettingsPanel(tk.Frame):
         self._run_shortcut_toggle(self.v_hotkey, want, _work, "Could not update launch shortcut.")
 
     def _open_data_folder(self) -> None:
+        store = getattr(self.ctrl, "store", None)
+        folder = str(getattr(store, "dir", "") or "").strip()
+        if not folder or not os.path.isdir(folder):
+            self.lbl_status.config(text="Data folder not found.", fg=RED)
+            return
         try:
-            folder = str(self.ctrl.store.dir)
             if os.name == "nt":
                 os.startfile(folder)  # type: ignore[attr-defined]
             else:
@@ -1320,6 +1649,7 @@ class SettingsPanel(tk.Frame):
                 except tk.TclError:
                     pass
             except Exception as exc:
+                log.warning("Failed to save appearance settings: %s", exc)
                 look = dict(getattr(self.ctrl.cfg, "look", None) or {})
                 try:
                     old_pct = max(50, min(100, int(round(float(look.get("opacity", 0.92)) * 100))))
@@ -1350,8 +1680,8 @@ class SettingsPanel(tk.Frame):
                 if callable(fn):
                     try:
                         fn(look)
-                    except Exception:
-                        pass
+                    except Exception as rb_exc:
+                        log.warning("Failed to rollback look after save error: %s", rb_exc)
                 try:
                     if self.lbl_status.winfo_exists():
                         self.lbl_status.config(text=str(exc) or "Could not save appearance.", fg=RED)
@@ -1361,11 +1691,30 @@ class SettingsPanel(tk.Frame):
             self._opacity_dirty = False
             self._update_appearance_preview()
 
+    @staticmethod
+    def _key_state_display(item: dict) -> tuple[str, str]:
+        st = item.get("state", "ok")
+        if st == "ok":
+            return "OK", GREEN
+        if st == "rate_limited":
+            return f"429 ({item.get('retry_in_s', 0):.0f}s)", AMBER
+        if st == "rejected":
+            return "Invalid", RED
+        return str(st), MUTED
+
+    def _set_remove_buttons_state(self, state: str) -> None:
+        for refs in getattr(self, "_key_row_refs", ()):
+            btn = refs.get("remove_btn")
+            if btn is not None:
+                try:
+                    if btn.winfo_exists():
+                        btn.config(state=state)
+                except tk.TclError:
+                    pass
+
     def refresh_keys_list(self) -> None:
         if not hasattr(self, "keys_list_frame") or not self.keys_list_frame.winfo_exists():
             return
-        for child in list(self.keys_list_frame.winfo_children()):
-            child.destroy()
 
         cad_fn = getattr(self.ctrl, "poll_cadence_info", None)
         cad = cad_fn() if callable(cad_fn) else None
@@ -1400,39 +1749,120 @@ class SettingsPanel(tk.Frame):
                 )
 
         if not items:
-            msg = "Running Demo mode with scripted prices." if is_demo else "No Finnhub API keys yet. Paste a key below to start live prices."
+            struct_sig: tuple = ("empty", is_demo)
+        else:
+            struct_sig = tuple(
+                (
+                    item.get("num"),
+                    item.get("masked", "••••"),
+                    item.get("source", "config.json"),
+                    bool(item.get("removable")),
+                    item.get("config_index"),
+                )
+                for item in items
+            )
+
+        if (
+            struct_sig == self._keys_struct_sig
+            and self.keys_list_frame.winfo_children()
+            and (not items or len(self._key_row_refs) == len(items))
+        ):
+            for refs, item in zip(self._key_row_refs, items):
+                st_txt, st_fg = self._key_state_display(item)
+                calls = int(item.get("calls", 0) or 0)
+                try:
+                    if refs["status_lbl"].winfo_exists():
+                        refs["status_lbl"].config(text=st_txt, fg=st_fg)
+                    if refs["calls_lbl"].winfo_exists():
+                        refs["calls_lbl"].config(text=f"{calls} calls")
+                except tk.TclError:
+                    break
+            return
+
+        for child in list(self.keys_list_frame.winfo_children()):
+            child.destroy()
+        self._key_row_refs = []
+        self._keys_struct_sig = struct_sig
+
+        if not items:
+            msg = (
+                "Running Demo mode with scripted prices."
+                if is_demo
+                else "No Finnhub API keys yet. Paste a key below to start live prices."
+            )
             tk.Label(
-                self.keys_list_frame, text=msg, bg=BG2, fg=MUTED, font=("Segoe UI", 9), anchor="w"
-            ).pack(fill="x", pady=2)
+                self.keys_list_frame,
+                text=msg,
+                bg=SURFACE_CARD,
+                fg=MUTED,
+                font=FONT_SM,
+                anchor="w",
+            ).pack(fill="x", pady=3)
             self._sync_keys_scrollregion()
             self.sync_scroll_viewport()
             self._notify_size_change()
             return
 
         for item in items:
-            row = tk.Frame(self.keys_list_frame, bg=BG, padx=8, pady=4)
-            row.pack(fill="x", pady=1)
-            label(row, f"Key #{item['num']}", fg=FG, bold=True, bg=BG).pack(side="left", padx=(0, 6))
-            tk.Label(row, text=item.get("masked", "••••"), bg=BG, fg=MUTED, font=("Consolas", 9)).pack(side="left", padx=(0, 6))
-            src_txt, src_bg = _KEY_SOURCE_BADGES.get(item.get("source", "config.json"), ("Key", "#374151"))
-            tk.Label(row, text=f" {src_txt} ", bg=src_bg, fg="#F8FAFC", font=("Segoe UI", 7, "bold"), padx=3).pack(side="left", padx=(0, 8))
-
-            st = item.get("state", "ok")
-            if st == "ok":
-                st_txt, st_fg = "OK", GREEN
-            elif st == "rate_limited":
-                st_txt, st_fg = f"429 ({item.get('retry_in_s', 0):.0f}s)", AMBER
-            elif st == "rejected":
-                st_txt, st_fg = "Invalid", RED
-            else:
-                st_txt, st_fg = str(st), MUTED
-            label(row, st_txt, fg=st_fg, bg=BG).pack(side="left", padx=(0, 8))
-            calls = int(item.get("calls", 0) or 0)
-            tk.Label(row, text=f"{calls} calls", bg=BG, fg=DIM, font=("Segoe UI", 8)).pack(side="left")
-
+            row = tk.Frame(
+                self.keys_list_frame,
+                bg=SURFACE_INSET,
+                padx=9,
+                pady=5,
+                highlightthickness=1,
+                highlightbackground=BORDER_INSET,
+                highlightcolor=BORDER_INSET,
+            )
+            row.pack(fill="x", pady=2)
+            rm_btn: Optional[tk.Button] = None
             if item.get("removable") and item.get("config_index") is not None:
                 cidx = int(item["config_index"])
-                button(row, "Remove", lambda idx=cidx: self._on_remove_key(idx), bg="#7F1D1D").pack(side="right")
+                rm_btn = pill_button(
+                    row,
+                    "Remove",
+                    lambda idx=cidx: self._on_remove_key(idx),
+                    danger=True,
+                    image=self._ico_trash,
+                    padx=8,
+                    pady=2,
+                    font=FONT_XS_B,
+                )
+                rm_btn.pack(side="right")
+                if self._adding_keys:
+                    rm_btn.config(state="disabled")
+
+            label(row, f"Key #{item['num']}", fg=FG, bold=True, bg=SURFACE_INSET, font=FONT_SM_B).pack(
+                side="left", padx=(0, 6)
+            )
+            tk.Label(
+                row,
+                text=item.get("masked", "••••"),
+                bg=SURFACE_INSET,
+                fg=MUTED,
+                font=mono_font(9, master=self),
+            ).pack(side="left", padx=(0, 6))
+            src_txt, src_tone = _KEY_SOURCE_TONES.get(item.get("source", "config.json"), ("Key", "neutral"))
+            badge_label(row, src_txt, tone=src_tone, font=ui_font(7, bold=True), padx=5, pady=1).pack(
+                side="left", padx=(0, 8)
+            )
+
+            st_txt, st_fg = self._key_state_display(item)
+            status_lbl = label(row, st_txt, fg=st_fg, bg=SURFACE_INSET, font=FONT_XS_B)
+            status_lbl.pack(side="left", padx=(0, 8))
+            calls = int(item.get("calls", 0) or 0)
+            calls_lbl = tk.Label(
+                row,
+                text=f"{calls} calls",
+                bg=SURFACE_INSET,
+                fg=DIM,
+                font=mono_font(8, master=self),
+            )
+            calls_lbl.pack(side="left")
+            self._key_row_refs.append({
+                "status_lbl": status_lbl,
+                "calls_lbl": calls_lbl,
+                "remove_btn": rm_btn,
+            })
 
         self._sync_keys_scrollregion()
         self.sync_scroll_viewport()
@@ -1453,6 +1883,7 @@ class SettingsPanel(tk.Frame):
         self._adding_keys = True
         self.ent_new_keys.config(state="disabled")
         self.btn_add_keys.config(state="disabled", text="Testing...")
+        self._set_remove_buttons_state("disabled")
         self.lbl_status.config(text="Testing Finnhub API key...", fg=MUTED)
         existing = combine_api_keys(
             getattr(self.ctrl, "env_keys", []),
@@ -1467,9 +1898,10 @@ class SettingsPanel(tk.Frame):
             return ([], 0)
 
         def done(val_res, exc):
-            if not self.winfo_exists():
+            if self._closed or not self.winfo_exists():
                 return
             self._adding_keys = False
+            self._set_remove_buttons_state("normal")
             if not bool(getattr(self.ctrl, "is_demo", False)):
                 self.ent_new_keys.config(state="normal")
                 self.btn_add_keys.config(state="normal", text="Test & Save")
@@ -1535,8 +1967,16 @@ class SettingsPanel(tk.Frame):
                 done(None, exc)
 
     def _on_remove_key(self, config_index: int) -> None:
+        if self._adding_keys:
+            return
         rm_fn = getattr(self.ctrl, "remove_saved_api_key", None)
         if not callable(rm_fn):
+            return
+        if not messagebox.askyesno(
+            "Remove API Key",
+            "Permanently remove this Finnhub API key from your saved settings?",
+            parent=self.winfo_toplevel(),
+        ):
             return
         try:
             res = rm_fn(config_index)
@@ -1576,7 +2016,9 @@ class SettingsPanel(tk.Frame):
                 if callable(get_fn):
                     cp = get_fn() or {}
                     old_k = str(cp.get("provider", DEFAULT_CHART_PROVIDER)).lower()
-                    self.v_chart_provider.set(self._chart_key_to_label.get(old_k, self._chart_key_to_label[DEFAULT_CHART_PROVIDER]))
+                    self.v_chart_provider.set(
+                        self._chart_key_to_label.get(old_k, self._chart_key_to_label[DEFAULT_CHART_PROVIDER])
+                    )
                     self._sync_chart_controls()
                 self.lbl_status.config(text=str(exc) or "Could not save chart provider.", fg=RED)
                 return
@@ -1595,9 +2037,17 @@ class SettingsPanel(tk.Frame):
             self.lbl_status.config(text=str(exc) or "Invalid custom URL.", fg=RED)
 
     def cleanup(self) -> None:
+        if getattr(self, "_closed", False):
+            return
         self._cancel_keys_refresh()
         if getattr(self, "_opacity_dirty", False):
-            self._on_appearance_commit()
+            self._opacity_dirty = False
+            try:
+                if self.winfo_exists():
+                    self._on_appearance_commit()
+            except tk.TclError:
+                pass
+        self._closed = True
 
     def _close(self) -> None:
         self.cleanup()
@@ -1622,12 +2072,12 @@ class SettingsDialog(tk.Toplevel):
         on_test_alert: Optional[Callable[[], None]] = None,
         key_validator: Optional[Callable[[str], tuple[bool, str]]] = None,
     ):
-        super().__init__(parent, bg=BG)
+        super().__init__(parent, bg=SURFACE_SHELL)
         self._closing = False
         self._ready = False
 
         self.title("Settings — Stock Alert Widget")
-        self.configure(bg=BG)
+        self.configure(bg=SURFACE_SHELL)
         self.resizable(False, False)
         set_transient_if_mapped(self, parent)
         try:
@@ -1749,6 +2199,16 @@ class SettingsDialog(tk.Toplevel):
     def on_mousewheel(self, e) -> str:
         return self.panel.on_mousewheel(e)
 
+    def _set_remove_buttons_state(self, state: str) -> None:
+        for refs in getattr(self, "_key_row_refs", ()):
+            btn = refs.get("remove_btn")
+            if btn is not None:
+                try:
+                    if btn.winfo_exists():
+                        btn.config(state=state)
+                except tk.TclError:
+                    pass
+
     def refresh_keys_list(self) -> None:
         self.panel.refresh_keys_list()
 
@@ -1773,7 +2233,7 @@ class SettingsDialog(tk.Toplevel):
 
 
 class FirstRunKeyPanel(tk.Frame):
-    """Plug-and-play setup panel shown when live mode launches with zero Finnhub API keys."""
+    """Plug-and-play Command Bento onboarding card centered inside the 680x580 shell."""
 
     def __init__(
         self,
@@ -1783,63 +2243,240 @@ class FirstRunKeyPanel(tk.Frame):
         validator: Optional[Callable[[str], tuple[bool, str]]] = None,
         on_close: Optional[Callable[[], None]] = None,
     ):
-        super().__init__(parent, bg=BG)
+        super().__init__(parent, bg=SURFACE_SHELL)
         self.ctrl = ctrl
         self._validator = validator
         self._on_close = on_close
         self._busy = False
+        self._closed = False
+        self._max_body_h: Optional[int] = None
+        self._scroll_needed = False
+        self._icon_refs: list[tk.PhotoImage] = []
 
-        body = tk.Frame(self, bg=BG, padx=16, pady=14)
-        body.pack(fill="both", expand=True)
+        self._ico_key = get_icon("key", tone="accent_fg", size=16, master=self)
+        self._ico_ext = get_icon("external_link", tone="accent_fg", size=12, master=self)
+        self._ico_check = get_icon("check", tone="white", size=12, master=self)
+        self._icon_refs.extend([self._ico_key, self._ico_ext, self._ico_check])
 
-        label(body, "Connect Live US Stock Prices", fg=FG, bold=True, bg=BG).pack(anchor="w")
+        # Center a ~460px Command Bento card both horizontally and vertically inside a scrollable viewport
+        self.grid_rowconfigure(0, weight=1)
+        self.grid_columnconfigure(0, weight=1)
+
+        self._scroll_canvas = tk.Canvas(self, bg=SURFACE_SHELL, highlightthickness=0, bd=0)
+        self._scroll_sb = tk.Scrollbar(
+            self,
+            orient="vertical",
+            command=self._scroll_canvas.yview,
+            bg=SURFACE_CTRL,
+            troughcolor=SURFACE_SHELL,
+            activebackground=SURFACE_HOVER,
+            highlightthickness=0,
+            bd=0,
+        )
+        self._scroll_canvas.configure(yscrollcommand=self._scroll_sb.set)
+        self._scroll_canvas.grid(row=0, column=0, sticky="nsew")
+        self._scroll_sb.grid(row=0, column=1, sticky="ns")
+        self._scroll_sb.grid_remove()
+
+        self._scroll_inner = tk.Frame(self._scroll_canvas, bg=SURFACE_SHELL)
+        self._scroll_inner.grid_rowconfigure(0, weight=1)
+        self._scroll_inner.grid_columnconfigure(0, weight=1)
+        self._scroll_win_id = self._scroll_canvas.create_window((0, 0), window=self._scroll_inner, anchor="nw")
+        self._scroll_canvas.bind("<Configure>", lambda _e: self.sync_scroll_viewport())
+        self.bind("<MouseWheel>", self.on_mousewheel)
+
+        self.card = card_frame(self._scroll_inner, padx=22, pady=20)
+        self.card.grid(row=0, column=0, padx=24, pady=24)
+
+        # Lock crisp ~460px outer width (416px inner + 44px padx) without breaking Toplevel reqwidth
+        tk.Frame(self.card, bg=SURFACE_CARD, width=416, height=1, bd=0, highlightthickness=0).pack(fill="x")
+
+        hdr = tk.Frame(self.card, bg=SURFACE_CARD)
+        hdr.pack(fill="x", pady=(0, 12))
+
+        badge_box = tk.Frame(
+            hdr,
+            bg=ACCENT_PILL_BG,
+            width=36,
+            height=36,
+            highlightthickness=1,
+            highlightbackground=ACCENT_PILL_BORDER,
+            highlightcolor=ACCENT_PILL_BORDER,
+        )
+        badge_box.pack_propagate(False)
+        badge_box.pack(side="left", padx=(0, 12))
+        key_lbl = tk.Label(badge_box, image=self._ico_key, bg=ACCENT_PILL_BG, bd=0)
+        key_lbl._icon_ref = self._ico_key
+        key_lbl.place(relx=0.5, rely=0.5, anchor="center")
+
+        title_col = tk.Frame(hdr, bg=SURFACE_CARD)
+        title_col.pack(side="left", fill="x", expand=True)
         tk.Label(
-            body,
-            text="Paste one or more free Finnhub API keys below (comma-separated) to start live quotes & alerts automatically — no terminal setup needed.",
-            bg=BG,
-            fg=MUTED,
-            font=("Segoe UI", 9),
+            title_col,
+            text="FIRST-TIME SETUP",
+            bg=SURFACE_CARD,
+            fg=ACCENT_FG,
+            font=mono_font(7, bold=True, master=self),
+            anchor="w",
+        ).pack(anchor="w")
+        label(
+            title_col,
+            "Connect Live US Stock Prices",
+            fg=FG,
+            bold=True,
+            bg=SURFACE_CARD,
+            font=ui_font(12, bold=True),
+        ).pack(anchor="w")
+
+        tk.Label(
+            self.card,
+            text=(
+                "Paste one or more free Finnhub API keys below (comma-separated) "
+                "to start live quotes & alerts automatically — no terminal setup needed."
+            ),
+            bg=SURFACE_CARD,
+            fg=FG_SUBTLE,
+            font=FONT_SM,
             anchor="w",
             justify="left",
-            wraplength=420,
-        ).pack(fill="x", pady=(4, 8))
+            wraplength=412,
+        ).pack(fill="x", pady=(0, 10))
 
         link_btn = tk.Button(
-            body,
-            text="Get a free API key at finnhub.io ↗",
-            command=lambda: open_chart_url("https://finnhub.io/register"),
-            bg=BG,
-            fg=ACCENT,
-            activebackground=BG,
-            activeforeground="#93C5FD",
+            self.card,
+            text="Get a free API key at finnhub.io ",
+            image=self._ico_ext,
+            compound="right",
+            command=self._open_register_url,
+            bg=SURFACE_CARD,
+            fg=ACCENT_FG,
+            activebackground=SURFACE_CARD,
+            activeforeground=FG,
             relief="flat",
             bd=0,
             padx=0,
-            font=("Segoe UI", 9, "underline"),
+            pady=2,
+            font=FONT_SM_B,
             cursor="hand2",
             anchor="w",
         )
-        link_btn.pack(anchor="w", pady=(0, 8))
+        link_btn._icon_ref = self._ico_ext
+        link_btn.pack(anchor="w", pady=(0, 12))
 
+        label(self.card, "FINNHUB API KEY(S)", fg=MUTED, bold=True, bg=SURFACE_CARD, font=FONT_XS_B).pack(
+            anchor="w", pady=(0, 4)
+        )
         self.v_keys = tk.StringVar(value="")
-        self.ent_keys = entry(body, self.v_keys, 44, show="*")
-        self.ent_keys.pack(fill="x", pady=(0, 8))
+        self.ent_keys = styled_entry(
+            self.card,
+            self.v_keys,
+            width=44,
+            mono=True,
+            show="*",
+            font=mono_font(10, master=self),
+        )
+        self.ent_keys.pack(fill="x", pady=(0, 6))
         self.ent_keys.bind("<Return>", self._on_save)
 
-        self.lbl_status = label(body, "", fg=MUTED, bg=BG, wraplength=420, justify="left")
-        self.lbl_status.pack(fill="x", pady=(0, 10))
+        self.lbl_status = label(
+            self.card,
+            "",
+            fg=MUTED,
+            bg=SURFACE_CARD,
+            font=FONT_XS,
+            wraplength=412,
+            justify="left",
+        )
+        self.lbl_status.pack(fill="x", pady=(0, 12))
 
-        foot = tk.Frame(body, bg=BG)
+        divider(self.card, color=BORDER).pack(fill="x", pady=(0, 12))
+
+        foot = tk.Frame(self.card, bg=SURFACE_CARD)
         foot.pack(fill="x")
-        self.btn_skip = button(foot, "Skip for now", self._close, bg=BTN)
+        self.btn_skip = pill_button(foot, "Skip for now", self._close, padx=12, pady=5, font=FONT_SM_B)
         self.btn_skip.pack(side="left")
-        self.btn_save = button(foot, "Test & Save", self._on_save, bg=ACCENT)
+        self.btn_save = pill_button(
+            foot,
+            "Test & Save",
+            self._on_save,
+            primary=True,
+            image=self._ico_check,
+            padx=14,
+            pady=5,
+            font=FONT_SM_B,
+        )
         self.btn_save.pack(side="right")
 
+        self.bind("<Destroy>", self._on_destroy, add="+")
+        self.sync_scroll_viewport()
         try:
             self.ent_keys.focus_set()
         except tk.TclError:
             pass
+
+    def _on_destroy(self, e) -> None:
+        if e.widget is self:
+            self._closed = True
+
+    def _open_register_url(self) -> None:
+        try:
+            ok = open_chart_url("https://finnhub.io/register")
+        except Exception as exc:
+            log.warning("Failed to open Finnhub registration URL: %s", exc)
+            ok = False
+        if not ok and self.winfo_exists():
+            self.lbl_status.config(
+                text="Could not open browser. Visit https://finnhub.io/register",
+                fg=RED,
+            )
+
+    def sync_scroll_viewport(self, max_body_h: Optional[int] = None) -> None:
+        if max_body_h is not None:
+            self._max_body_h = max(120, int(max_body_h))
+        if getattr(self, "_closed", False) or not hasattr(self, "_scroll_canvas") or not self._scroll_canvas.winfo_exists():
+            return
+        try:
+            self._scroll_inner.update_idletasks()
+            req_w = max(1, int(self.card.winfo_reqwidth()) + 48)
+            req_h = max(1, int(self.card.winfo_reqheight()) + 48)
+            alloc_w = int(self._scroll_canvas.winfo_width() or 0)
+            alloc_h = int(self._scroll_canvas.winfo_height() or 0)
+            win_w = alloc_w if alloc_w > 1 else req_w
+            vis_h = alloc_h if alloc_h > 1 else (
+                min(req_h, self._max_body_h) if self._max_body_h is not None else req_h
+            )
+            inner_h = max(vis_h, req_h)
+            self._scroll_canvas.itemconfigure(self._scroll_win_id, width=win_w, height=inner_h)
+            self._scroll_canvas.configure(scrollregion=(0, 0, win_w, inner_h))
+            need_sb = (req_h > vis_h + 1) if alloc_h > 1 else (
+                self._max_body_h is not None and req_h > self._max_body_h
+            )
+            if alloc_h <= 1:
+                self._scroll_canvas.config(width=win_w, height=vis_h)
+            if need_sb:
+                if not self._scroll_needed:
+                    self._scroll_needed = True
+                    self._scroll_sb.grid()
+            else:
+                if self._scroll_needed:
+                    self._scroll_needed = False
+                    self._scroll_sb.grid_remove()
+                self._scroll_canvas.yview_moveto(0.0)
+        except tk.TclError:
+            pass
+
+    def on_mousewheel(self, event) -> str:
+        delta = int(getattr(event, "delta", 0) or 0)
+        if not delta or getattr(self, "_closed", False) or not hasattr(self, "_scroll_canvas"):
+            return "break"
+        try:
+            if not self._scroll_needed or not self._scroll_canvas.winfo_exists():
+                return "break"
+            steps = int(-delta / 120) or (-1 if delta > 0 else 1)
+            self._scroll_canvas.yview_scroll(steps * 2, "units")
+        except tk.TclError:
+            pass
+        return "break"
 
     def _on_save(self, _event=None) -> None:
         if self._busy:
@@ -1870,7 +2507,7 @@ class FirstRunKeyPanel(tk.Frame):
             return ([], 0)
 
         def done(val_res, exc):
-            if not self.winfo_exists():
+            if self._closed or not self.winfo_exists():
                 return
             self._busy = False
             self.ent_keys.config(state="normal")
@@ -1919,6 +2556,7 @@ class FirstRunKeyPanel(tk.Frame):
                 done(None, exc)
 
     def cleanup(self) -> None:
+        self._closed = True
         return None
 
     def _close(self) -> None:
@@ -1941,10 +2579,10 @@ class FirstRunKeyDialog(tk.Toplevel):
         place_anchor=None,
         validator: Optional[Callable[[str], tuple[bool, str]]] = None,
     ):
-        super().__init__(parent, bg=BG)
+        super().__init__(parent, bg=SURFACE_SHELL)
         self._closing = False
         self.title("Welcome — Setup Finnhub API Key")
-        self.configure(bg=BG, highlightthickness=1, highlightbackground="#444444")
+        self.configure(bg=SURFACE_SHELL, highlightthickness=1, highlightbackground=BORDER)
         self.resizable(False, False)
         set_transient_if_mapped(self, parent)
         try:
@@ -1961,6 +2599,7 @@ class FirstRunKeyDialog(tk.Toplevel):
             on_close=self._close,
         )
         self.panel.pack(fill="both", expand=True)
+        self.bind("<MouseWheel>", self.panel.on_mousewheel)
 
         place_near_widget(self, place_anchor or parent)
         try:

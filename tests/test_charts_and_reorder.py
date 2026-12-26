@@ -252,7 +252,8 @@ def test_popup_inbox_and_stock_editor_chart_buttons(tmp_path, monkeypatch):
         popup = AlertPopup(root, on_open_chart=popup_charts.append)
         popup.show("[HIGH] AAPL · Apple · $211.00 · 20:30 IST (RH)\nPrice greater than $210.00", "HIGH", 10, lambda: acks.append(1))
         root.update()
-        assert popup.chart_btn is not None and popup.chart_btn.cget("text") == "Chart ↗"
+        assert popup.chart_btn is not None and popup.chart_btn.cget("text") == "Chart"
+        assert str(popup.chart_btn.cget("image")) != ""
         popup.chart_btn.invoke()
         assert popup_charts == ["AAPL"]
         assert acks == []
@@ -268,7 +269,8 @@ def test_popup_inbox_and_stock_editor_chart_buttons(tmp_path, monkeypatch):
         inbox = AlertInboxDialog(root, ctrl)
         root.update()
         chart_btn = inbox.cards[0]["buttons"]["chart"]
-        assert chart_btn.cget("text") == "Chart ↗"
+        assert chart_btn.cget("text") == "Chart"
+        assert str(chart_btn.cget("image")) != ""
         chart_btn.invoke()
         assert opened == ["https://www.tradingview.com/chart/?symbol=AAPL"]
         inbox.destroy()
@@ -276,7 +278,8 @@ def test_popup_inbox_and_stock_editor_chart_buttons(tmp_path, monkeypatch):
         # 3. StockEditor has Chart button
         ed = StockEditor(root, ctrl, "TTWO", lambda: T0, lambda: None, lambda: None)
         root.update()
-        assert ed.btn_chart is not None and ed.btn_chart.cget("text") == "Chart ↗"
+        assert ed.btn_chart is not None and ed.btn_chart.cget("text") == "Open Chart"
+        assert str(ed.btn_chart.cget("image")) != ""
         ed.btn_chart.invoke()
         assert opened[-1] == "https://www.tradingview.com/chart/?symbol=TTWO"
         ed.destroy()
@@ -301,43 +304,36 @@ def test_hud_and_mini_tracker_right_click_context_menus(tmp_path, monkeypatch):
         view.render()
         root.update()
 
-        # Verify card_polys count invariant (1 header + 2 rows = 3)
-        card_polys = [
-            i for i in view.canvas.find_all()
-            if view.canvas.type(i) == "polygon"
-            and not any(
-                view.canvas.gettags(i) and tag in str(view.canvas.gettags(i))
-                for tag in ("mini_toggle", "inbox_badge", "settings_gear", "main_filter", "calendar_btn")
-            )
-        ]
-        assert len(card_polys) == 3
+        # Verify Command Bento card + dock counts (2 cards + 1 dock)
+        assert len(view.canvas.find_withtag("bento_card")) == 2
+        assert len(view.canvas.find_withtag("bento_dock")) == 1
 
-        # Hitbox resolves second row (TTWO) and opens right-click popover with actions
-        ry1, ry2, sym = view._row_hitboxes[1]
+        # Hitbox resolves second card (TTWO) in 2D and opens right-click popover with 2x2 actions
+        rx1, ry1, rx2, ry2, sym = view._row_hitboxes[1]
         assert sym == "TTWO"
-        assert view._symbol_at_canvas_y((ry1 + ry2) / 2) == "TTWO"
-        assert view._symbol_at_canvas_y(0.0) is None
+        assert view._symbol_at_canvas_xy((rx1 + rx2) / 2, (ry1 + ry2) / 2) == "TTWO"
+        assert view._symbol_at_canvas_xy(5.0, 5.0) is None
 
-        ev_hud = type("E", (), {"y": (ry1 + ry2) / 2, "x_root": 140, "y_root": 180})()
+        ev_hud = type("E", (), {"x": (rx1 + rx2) / 2, "y": (ry1 + ry2) / 2, "x_root": 140, "y_root": 180})()
         assert view._on_canvas_right_click(ev_hud) == "break"
         assert view._row_popover.is_open
         assert view._row_popover.action_labels() == [
-            "Open Chart (TTWO) ↗",
-            "Edit TTWO...",
-            "---",
+            "Edit Stock",
+            "+ Add Alert",
+            "Open Chart",
             "Filter...",
         ]
-        view._row_popover.invoke(0)
+        view._row_popover.invoke(2)
         assert not view._row_popover.is_open
         assert opened[-1] == "https://www.tradingview.com/chart/?symbol=TTWO"
 
         assert view._on_canvas_right_click(ev_hud) == "break"
-        view._row_popover.invoke(1)
+        view._row_popover.invoke(0)
         root.update()
         assert view.editing and view.panel.open_symbol == "TTWO"
         view.exit_edit()
 
-        # Mini Tracker row right-click opens popover with chart, edit, inbox, filter, and close
+        # Mini Tracker row right-click opens popover with 2x2 grid + inbox + close
         view.toggle_mini()
         root.update()
         assert isinstance(view.mini, MiniTrackerWindow)
@@ -345,14 +341,14 @@ def test_hud_and_mini_tracker_right_click_context_menus(tmp_path, monkeypatch):
         assert view.mini._on_row_right_click(ev_mini, "AAPL") == "break"
         assert view.mini._row_popover.is_open
         assert view.mini._row_popover.action_labels() == [
-            "Open Chart (AAPL) ↗",
-            "Edit AAPL...",
-            "---",
-            "Alerts Inbox",
+            "Edit Stock",
+            "+ Add Alert",
+            "Open Chart",
             "Filter...",
+            "Alerts Inbox",
             "Close Mini Tracker",
         ]
-        view.mini._row_popover.invoke(0)
+        view.mini._row_popover.invoke(2)
         assert not view.mini._row_popover.is_open
         assert opened[-1] == "https://www.tradingview.com/chart/?symbol=AAPL"
         view.cleanup()
@@ -451,7 +447,7 @@ def test_edit_panel_drag_to_reorder_updates_watchlist_hud_and_mini(tmp_path):
 
         view.exit_edit()
         root.update()
-        assert [sym for _, _, sym in view._row_hitboxes] == ["NVDA", "AAPL", "TTWO"]
+        assert [hb[-1] for hb in view._row_hitboxes] == ["NVDA", "AAPL", "TTWO"]
         view.cleanup()
     finally:
         root.destroy()

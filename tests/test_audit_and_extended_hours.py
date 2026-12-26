@@ -880,7 +880,9 @@ def test_extended_hours_ph_rh_ah_columns_rollover_and_icons(tmp_path, tk_root):
         canvas_texts = {view.canvas.itemcget(i, "text")
                         for i in view.canvas.find_all()
                         if view.canvas.type(i) == "text"}
-        assert {"PH", "RH", "AH"}.issubset(canvas_texts)
+        assert "PH" in canvas_texts
+        assert any(t.startswith("RH ") for t in canvas_texts)
+        assert any(t.startswith("AH ") for t in canvas_texts)
 
         view.toggle_mini()
         tk_root.update()
@@ -1189,7 +1191,7 @@ def test_scheduler_poll_once_computes_next_delay_after_fetch():
 
 def test_main_widget_dark_card_theme_headers_dividers_and_edit_buttons(tmp_path, tk_root):
     assert DEFAULT_LOOK["background_mode"] == "panel"
-    assert DEFAULT_LOOK["panel_color"] == "#202020"
+    assert DEFAULT_LOOK["panel_color"] == "#0D0F12"
     assert DEFAULT_LOOK["shadow_offset"] == 0
 
     ctrl, _, _, _ = _setup_controller(
@@ -1210,67 +1212,37 @@ def test_main_widget_dark_card_theme_headers_dividers_and_edit_buttons(tmp_path,
     view = WidgetView(tk_root, ctrl, layer, {}, now_fn=lambda: t_reg)
     try:
         assert view.transparent is False
-        assert view.canvas.cget("bg").upper() == "#202020"
+        assert view.canvas.cget("bg").upper() == "#0D0F12"
         assert int(view.canvas.cget("highlightthickness")) >= 1
-        assert str(view.canvas.cget("highlightbackground")).upper() == "#444444"
+        assert str(view.canvas.cget("highlightbackground")).upper() == "#232730"
 
         for sess, active_hdr in ((Session.PRE, "PH"), (Session.REGULAR, "RH"), (Session.AFTER, "AH")):
             ctrl.session_override = sess
             view.render()
             c = view.canvas
+            texts = [c.itemcget(i, "text") for i in c.find_all() if c.type(i) == "text"]
+            assert active_hdr in texts
+            assert len(c.find_withtag("bento_card")) == 2
+            assert len(c.find_withtag("bento_dock")) == 1
 
-            hdr_items = {
-                c.itemcget(i, "text"): i
-                for i in c.find_all()
-                if c.type(i) == "text" and c.itemcget(i, "text") in ("PH", "RH", "AH")
-            }
-            assert set(hdr_items) == {"PH", "RH", "AH"}
-            for txt, item_id in hdr_items.items():
-                expected_col = ACCENT if txt == active_hdr else GREY
-                assert c.itemcget(item_id, "fill").upper() == expected_col.upper()
-
-            active_bbox = c.bbox(hdr_items[active_hdr])
-            assert active_bbox is not None
-            underlines = [
-                i for i in c.find_all()
-                if c.type(i) == "line"
-                and c.itemcget(i, "fill").upper() == ACCENT.upper()
-                and float(c.itemcget(i, "width")) == 2.0
-            ]
-            assert len(underlines) == 1
-            ux1, uy1, ux2, uy2 = c.coords(underlines[0])
-            assert uy1 == uy2
-            assert abs(ux1 - active_bbox[0]) <= 1 and abs(ux2 - active_bbox[2]) <= 1
-
-            dividers = [
-                i for i in c.find_all()
-                if c.type(i) == "line" and c.itemcget(i, "fill").upper() in ("#333333", "#2A2A2A")
-            ]
-            assert len(dividers) == 2
-            for d_id in dividers:
-                dx1, dy1, dx2, dy2 = c.coords(d_id)
-                assert dy1 == dy2 and dx2 > dx1
-
-            rects = [i for i in c.find_all() if c.type(i) == "rectangle"]
-            assert len(rects) == 0
-
-        # Active session price keeps row color while inactive session prices are MUTED
+        # Active session price keeps bright color while secondary session prices are MUTED inside inset well
         ctrl.session_override = Session.REGULAR
         view.render()
         price_fills = {
             view.canvas.itemcget(i, "text"): view.canvas.itemcget(i, "fill").upper()
             for i in view.canvas.find_all()
-            if view.canvas.type(i) == "text" and view.canvas.itemcget(i, "text") in ("201.00", "207.50", "208.00")
+            if view.canvas.type(i) == "text"
+            and view.canvas.itemcget(i, "text") in ("PH 201.00", "$207.50", "AH 208.00")
         }
-        assert price_fills["201.00"] == MUTED.upper()
-        assert price_fills["208.00"] == MUTED.upper()
-        assert price_fills["207.50"] != MUTED.upper()
+        assert price_fills["PH 201.00"] == MUTED.upper()
+        assert price_fills["AH 208.00"] == MUTED.upper()
+        assert price_fills["$207.50"] != MUTED.upper()
 
-        # Exactly 1 rectangle when 1 row flashes
+        # Exactly 1 alert_flash_card when 1 card flashes
         view.flash("AAPL", 500)
-        rects = [i for i in view.canvas.find_all() if view.canvas.type(i) == "rectangle"]
-        assert len(rects) == 1
-        assert view.canvas.itemcget(rects[0], "fill").upper() == FLASH_BG.upper()
+        flash_cards = view.canvas.find_withtag("alert_flash_card")
+        assert len(flash_cards) == 1
+        assert view.canvas.itemcget(flash_cards[0], "fill").upper() == FLASH_BG.upper()
 
         # EditPanel top bar buttons & "Exit edit mode" ordering (API Keys & Test Alert live inside Settings)
         view.enter_edit()
@@ -1553,7 +1525,7 @@ def test_audit_4_4_popup_wraplength_and_multimonitor_dialog_placement(tmp_path, 
             return out
 
         labels = _all_labels(popup.win)
-        assert any(int(lbl.cget("wraplength")) == 460 for lbl in labels)
+        assert any(300 <= int(lbl.cget("wraplength")) <= 460 for lbl in labels)
         px, py = popup.win.winfo_x(), popup.win.winfo_y()
         pw, ph = popup.win.winfo_reqwidth(), popup.win.winfo_reqheight()
         assert popup_points
@@ -1663,8 +1635,13 @@ def test_audit_4_5_stock_editor_trade_info_and_noisy_toggle(tmp_path, tk_root):
     assert Decimal(ed.v_shares.get()) == Decimal("10")
 
     # Find the "Noisy stock..." Checkbutton and invoke it to test live command wiring
+    def _walk(w):
+        yield w
+        for ch in w.winfo_children():
+            yield from _walk(ch)
+
     noisy_cb = [
-        w for w in ed.winfo_children()[0].winfo_children()
+        w for w in _walk(ed)
         if isinstance(w, tk.Checkbutton) and "Noisy stock" in w.cget("text")
     ][0]
     noisy_cb.invoke()
@@ -1820,9 +1797,9 @@ def test_main_widget_header_gear_row_chips_closed_colors_and_legacy_look(tmp_pat
     migrated = merged_look(legacy)
     assert "time_font" not in migrated and "time_format" not in migrated
     assert migrated["background_mode"] == "panel"
-    assert migrated["panel_color"] == "#202020"
+    assert migrated["panel_color"] == "#0D0F12"
     assert migrated["shadow_offset"] == 0
-    assert migrated["padding"] == 10
+    assert migrated["padding"] == 12
 
     # Explicit non-legacy transparent choice still works
     custom_trans = merged_look({"background_mode": "transparent", "shadow_offset": 2})
@@ -1857,7 +1834,7 @@ def test_main_widget_header_gear_row_chips_closed_colors_and_legacy_look(tmp_pat
         view.render()
         c = view.canvas
 
-        # Settings gear button placed beside Mini toggle & preserves <= 40px constraint
+        # Settings gear button placed beside Mini toggle inside the bottom utility dock
         gear_items = c.find_withtag("status_settings_gear")
         assert len(gear_items) >= 2
         assert "status_settings_gear" in view.tooltips
@@ -1865,30 +1842,23 @@ def test_main_widget_header_gear_row_chips_closed_colors_and_legacy_look(tmp_pat
         gear_bbox = c.bbox("status_settings_gear")
         mini_bbox = c.bbox("status_mini_tracker")
         assert gear_bbox[0] > mini_bbox[2]
-        assert int(float(c.cget("width"))) - mini_bbox[2] <= 40
 
-        # Framed #2D2D2D header + row chips with #444444 outline, and 0 rectangles when not flashing
-        assert len([i for i in c.find_all() if c.type(i) == "rectangle"]) == 0
-        card_polys = [
-            i for i in c.find_all()
-            if c.type(i) == "polygon"
-            and c.itemcget(i, "fill").upper() == BG2.upper()
-            and c.itemcget(i, "outline").upper() == "#444444"
-            and "mini_toggle_track" not in c.gettags(i)
-            and "settings_gear_bg" not in c.gettags(i)
-        ]
-        assert len(card_polys) == 3  # 1 header card + 2 row chips
+        # Command Bento cards & dock
+        bento_cards = c.find_withtag("bento_card")
+        bento_docks = c.find_withtag("bento_dock")
+        assert len(bento_cards) == 2
+        assert len(bento_docks) == 1
 
-        # When CLOSED: PH/RH/AH are uniform CLOSED_FG, tickers are CLOSED_FG, ▲/▼ changes use soft CLOSED_GREEN/CLOSED_RED
+        # When CLOSED: active/secondary prices and tickers use uniform CLOSED_FG, ▲/▼ changes use soft CLOSED_GREEN/CLOSED_RED
         fills_by_text: dict[str, list[str]] = {}
         for i in c.find_all():
             if c.type(i) == "text":
                 fills_by_text.setdefault(c.itemcget(i, "text"), []).append(c.itemcget(i, "fill").upper())
         assert fills_by_text["AAPL"] == [CLOSED_FG.upper()]
         assert fills_by_text["NVDA"] == [CLOSED_FG.upper()]
-        assert fills_by_text["201.00"] == [CLOSED_FG.upper()]
-        assert fills_by_text["207.00"] == [CLOSED_FG.upper()]
-        assert fills_by_text["207.50"] == [CLOSED_FG.upper()]
+        assert fills_by_text["PH 201.00"] == [CLOSED_FG.upper()]
+        assert fills_by_text["$207.00"] == [CLOSED_FG.upper()]
+        assert fills_by_text["AH 207.50"] == [CLOSED_FG.upper()]
         up_chg = next(v[0] for k, v in fills_by_text.items() if k.startswith("▲ "))
         dn_chg = next(v[0] for k, v in fills_by_text.items() if k.startswith("▼ "))
         assert up_chg == CLOSED_GREEN.upper()
@@ -1896,15 +1866,12 @@ def test_main_widget_header_gear_row_chips_closed_colors_and_legacy_look(tmp_pat
         assert up_chg not in (GREEN.upper(), DIM.upper())
         assert dn_chg not in (RED.upper(), DIM.upper())
 
-        # Verify borderless gear background and symmetric card alignment
-        gear_bg = c.find_withtag("settings_gear_bg")[0]
-        assert c.itemcget(gear_bg, "outline") == ""
+        # Verify dock symmetric horizontal alignment
         w_canvas = int(float(c.cget("width")))
-        for poly in card_polys:
-            xs_poly = c.coords(poly)[0::2]
-            assert min(xs_poly) == w_canvas - max(xs_poly)
+        dx_poly = c.coords(bento_docks[0])[0::2]
+        assert min(dx_poly) == w_canvas - max(dx_poly)
 
-        # When REGULAR opens: active column is FG, inactive columns are MUTED, and ▲/▼ turn vivid GREEN/RED
+        # When REGULAR opens: active price is bright white, secondary prices are MUTED, and ▲/▼ turn vivid GREEN/RED
         ctrl.session_override = Session.REGULAR
         t_reg = datetime(2026, 10, 26, 11, 0, tzinfo=ET)
         t_now[0] = t_reg
@@ -1921,9 +1888,9 @@ def test_main_widget_header_gear_row_chips_closed_colors_and_legacy_look(tmp_pat
             if c.type(i) == "text":
                 live_fills.setdefault(c.itemcget(i, "text"), []).append(c.itemcget(i, "fill").upper())
         assert live_fills["AAPL"] == [FG.upper()]
-        assert live_fills["201.00"] == [MUTED.upper()]
-        assert live_fills["207.50"] == [FG.upper()]
-        assert live_fills["208.00"] == [MUTED.upper()]
+        assert live_fills["PH 201.00"] == [MUTED.upper()]
+        assert live_fills["$207.50"] == ["#FFFFFF"]
+        assert live_fills["AH 208.00"] == [MUTED.upper()]
         assert next(v[0] for k, v in live_fills.items() if k.startswith("▲ ")) == GREEN.upper()
         assert next(v[0] for k, v in live_fills.items() if k.startswith("▼ ")) == RED.upper()
 

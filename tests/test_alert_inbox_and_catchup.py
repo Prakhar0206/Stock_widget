@@ -476,7 +476,7 @@ def test_ui_inbox_dialog_widget_badge_and_mini_tracker(tmp_path):
         assert badge_bbox is not None
         assert badge_bbox[2] <= mini_bbox[0]
         assert gear_bbox[0] > mini_bbox[2]
-        assert any("🔔 2" in c.itemcget(i, "text") for i in c.find_withtag("status_inbox_badge")
+        assert any(c.itemcget(i, "text") == "2" for i in c.find_withtag("status_inbox_badge")
                    if c.type(i) == "text")
 
         # Edit Mode Alerts (2) appears before Quit / Exit edit mode; Restart (↻) sits in bottom-right footer
@@ -485,7 +485,8 @@ def test_ui_inbox_dialog_widget_badge_and_mini_tracker(tmp_path):
         top_frame = view.panel.btn_alerts.master
         assert top_frame.winfo_children()[-1].cget("text") == "Exit edit mode"
         assert view.panel.btn_restart.master is not top_frame
-        assert view.panel.btn_restart.cget("text") == "↻"
+        assert view.panel.btn_restart.cget("text") == "Restart"
+        assert str(view.panel.btn_restart.cget("image")) != ""
         view.panel.btn_restart.invoke()
         assert restarts == [1]
         view.exit_edit()
@@ -496,7 +497,8 @@ def test_ui_inbox_dialog_widget_badge_and_mini_tracker(tmp_path):
         view.toggle_mini()
         root.update_idletasks()
         assert view.mini is not None
-        assert view.mini.inbox_btn.cget("text") == "🔔 1"
+        assert view.mini.inbox_btn.cget("text").strip() == "1"
+        assert str(view.mini.inbox_btn.cget("image")) != ""
 
         # Open simplified AlertInboxPanel (in-widget, no filter bar) + 1-click Re-arm + scroll lock
         view.open_alert_inbox()
@@ -664,7 +666,8 @@ def test_h2_yahoo_1m_overnight_uses_period1_period2_and_safe_prev_close():
     t_mon_1500 = datetime(2026, 10, 12, 15, 0, tzinfo=ET).astimezone(timezone.utc)
     t_tue_0945 = datetime(2026, 10, 13, 9, 45, tzinfo=ET).astimezone(timezone.utc)
     t_fri_1500 = datetime(2026, 10, 16, 15, 0, tzinfo=ET).astimezone(timezone.utc)
-    ts_bar = int((t_mon_1500 + timedelta(minutes=30)).timestamp())
+    ts_mon = int((t_mon_1500 + timedelta(minutes=30)).timestamp())
+    ts_tue = int((t_tue_0945 - timedelta(minutes=10)).timestamp())
 
     prov = FinnhubProvider(api_key="k1", now_fn=lambda: t_tue_0945)
     try:
@@ -672,9 +675,13 @@ def test_h2_yahoo_1m_overnight_uses_period1_period2_and_safe_prev_close():
             "NVDA": _FakeResponse(200, {
                 "chart": {
                     "result": [{
-                        "meta": {"chartPreviousClose": 100.0, "previousClose": 150.0},
-                        "timestamp": [ts_bar],
-                        "indicators": {"quote": [{"open": [149.0], "high": [152.0], "low": [148.5], "close": [151.0]}]},
+                        "meta": {
+                            "chartPreviousClose": 100.0,
+                            "previousClose": 150.0,
+                            "regularMarketTime": ts_tue,
+                        },
+                        "timestamp": [ts_mon, ts_tue],
+                        "indicators": {"quote": [{"open": [149.0, 151.0], "high": [152.0, 153.0], "low": [148.5, 150.5], "close": [151.0, 152.5]}]},
                     }]
                 }
             }),
@@ -682,7 +689,7 @@ def test_h2_yahoo_1m_overnight_uses_period1_period2_and_safe_prev_close():
                 "chart": {
                     "result": [{
                         "meta": {"chartPreviousClose": 100.0},
-                        "timestamp": [ts_bar],
+                        "timestamp": [ts_mon],
                         "indicators": {"quote": [{"open": [149.0], "high": [152.0], "low": [148.5], "close": [151.0]}]},
                     }]
                 }
@@ -691,10 +698,12 @@ def test_h2_yahoo_1m_overnight_uses_period1_period2_and_safe_prev_close():
         prov._yahoo_s = fake_yahoo
         prov._uses_real_http = True
 
-        # Overnight <=20h gap uses period1/period2 (never range=1d) and prefers previousClose
+        # Overnight <=20h gap uses period1/period2 (never range=1d): Monday bar must NOT get
+        # Tuesday's future meta_pc (150.0), while Tuesday bar gets Monday's regular close (151.0).
         bars = prov.fetch_intraday_bars(["NVDA"], t_mon_1500, t_tue_0945)
-        assert len(bars["NVDA"]) == 1
-        assert bars["NVDA"][0].prev_close == Dc("150")
+        assert len(bars["NVDA"]) == 2
+        assert bars["NVDA"][0].prev_close is None
+        assert bars["NVDA"][1].prev_close == Dc("151.0")
         _url, params, _hdrs = fake_yahoo.calls[0]
         assert "range" not in params
         assert params["period1"] == int(t_mon_1500.timestamp()) - 60

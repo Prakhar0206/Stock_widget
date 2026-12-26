@@ -26,7 +26,7 @@ class QuoteProvider(ABC):
     name = "provider"
 
     @abstractmethod
-    def fetch_quotes(self, symbols: list) -> list:
+    def fetch_quotes(self, symbols: list, session: Optional[str] = None) -> list:
         """Return a list of PriceTick. A price of 0 means unknown symbol / no data."""
 
     def fetch_market_status(self) -> Optional[dict]:

@@ -206,14 +206,12 @@ def test_ticker_only_hud_and_hover_company_name(tmp_path):
         view.render()
         texts = _canvas_texts(view.canvas)
         assert "AAPL" in texts and "TTWO" in texts
-        assert "Apple" not in texts
-        assert "Take-Two" not in texts
 
         # No row hover popup binding on HUD canvas; right-click opens dark popover card with company name
         assert not view.canvas.bind("<Motion>")
-        ry1, ry2, sym = view._row_hitboxes[0]
+        rx1, ry1, rx2, ry2, sym = view._row_hitboxes[0]
         assert sym == "AAPL"
-        view._on_canvas_right_click(type("E", (), {"y": (ry1 + ry2) / 2, "x_root": 100, "y_root": 100})())
+        view._on_canvas_right_click(type("E", (), {"x": (rx1 + rx2) / 2, "y": (ry1 + ry2) / 2, "x_root": 100, "y_root": 100})())
         assert view._row_popover.is_open
         assert view._row_popover._lbl_title.cget("text") == "AAPL · Apple"
         view._hide_row_popover()
@@ -291,13 +289,13 @@ def test_main_hud_row_double_click_opens_edit_and_hotkeys_dispatch(tmp_path, mon
         ctrl = AppController(Config(), st, MockProvider({}), notifier, now_fn=lambda: T0)
         view = WidgetView(root, ctrl, _FakeLayer(), {}, now_fn=lambda: T0)
         view.render()
-        ry1, ry2, sym = view._row_hitboxes[1]
+        rx1, ry1, rx2, ry2, sym = view._row_hitboxes[1]
         assert sym == "TTWO"
 
-        # Double-clicking header area y=0 ignores edit mode; double-clicking TTWO row opens Edit Mode on TTWO
-        assert view._on_canvas_double_click(type("E", (), {"y": 0.0})()) is None
+        # Double-clicking empty top-left corner ignores edit mode; double-clicking TTWO card opens Edit Mode on TTWO
+        assert view._on_canvas_double_click(type("E", (), {"x": 0.0, "y": 0.0})()) is None
         assert view.editing is False
-        assert view._on_canvas_double_click(type("E", (), {"y": (ry1 + ry2) / 2})()) == "break"
+        assert view._on_canvas_double_click(type("E", (), {"x": (rx1 + rx2) / 2, "y": (ry1 + ry2) / 2})()) == "break"
         root.update()
         assert view.editing is True and view.panel.open_symbol == "TTWO"
         view.exit_edit()

@@ -251,6 +251,17 @@ def _is_valid_in_ipo_entry(
     return True
 
 
+_INDIA_MARKET_HOLIDAYS: frozenset[date] = frozenset({
+    # Fixed NSE/BSE market holidays (2025-2027)
+    date(2025, 1, 26), date(2025, 4, 14), date(2025, 5, 1),
+    date(2025, 8, 15), date(2025, 10, 2), date(2025, 12, 25),
+    date(2026, 1, 26), date(2026, 4, 14), date(2026, 5, 1),
+    date(2026, 8, 15), date(2026, 10, 2), date(2026, 12, 25),
+    date(2027, 1, 26), date(2027, 4, 14), date(2027, 5, 1),
+    date(2027, 8, 15), date(2027, 10, 2), date(2027, 12, 25),
+})
+
+
 def _normalize_in_status(
     raw: str,
     *,
@@ -261,11 +272,24 @@ def _normalize_in_status(
 ) -> str:
     s = _clean_str(raw).lower()
     today_s = today.isoformat() if today is not None else ""
+    if "withdraw" in s:
+        return "withdrawn"
+    neg_listed = any(k in s for k in ("unlisted", "delisted", "not listed", "to be listed"))
+    neg_open = any(k in s for k in ("not open", "pre-open", "opening soon"))
+    if today_s:
+        if open_date and open_date > today_s:
+            return "upcoming"
+        if close_date and close_date < today_s:
+            return "listed" if (listing_date and listing_date <= today_s) else "closed"
+    if neg_listed:
+        if today_s and open_date and close_date and open_date <= today_s <= close_date:
+            return "open"
+        return "upcoming"
+    if neg_open:
+        return "upcoming"
     if "list" in s and "await" not in s and "yet" not in s and "pre" not in s:
         return "listed"
     if any(k in s for k in ("open", "live", "active", "bidding")):
-        if close_date and today_s and close_date < today_s:
-            return "listed" if (listing_date and listing_date <= today_s) else "closed"
         return "open"
     if any(k in s for k in ("upcoming", "forthcoming", "announced", "filed", "scheduled")):
         if open_date and close_date and today_s and open_date <= today_s <= close_date:
@@ -280,10 +304,6 @@ def _normalize_in_status(
             return "listed"
         if open_date and close_date and open_date <= today_s <= close_date:
             return "open"
-        if open_date and open_date > today_s:
-            return "upcoming"
-        if close_date and close_date < today_s:
-            return "closed"
     return "upcoming"
 
 
@@ -680,7 +700,7 @@ def two_week_bounds(today: date, week_offset: int = 0) -> tuple[date, date]:
 
 
 def india_ipo_bidding_days(ipo: IpoItem) -> list[str]:
-    """Return sorted ISO bidding dates for an India IPO, skipping Sat/Sun between open and close."""
+    """Return sorted ISO bidding dates for an India IPO, skipping weekends/holidays between open and close."""
     open_s = _parse_iso_date_str(ipo.open_date)
     close_s = _parse_iso_date_str(ipo.close_date)
     if open_s and close_s:
@@ -694,7 +714,7 @@ def india_ipo_bidding_days(ipo: IpoItem) -> list[str]:
         days: list[str] = []
         cur = open_d
         while cur <= close_d:
-            if cur.weekday() < 5 or cur == open_d or cur == close_d:
+            if (cur.weekday() < 5 and cur not in _INDIA_MARKET_HOLIDAYS) or cur == open_d or cur == close_d:
                 days.append(cur.isoformat())
             cur += timedelta(days=1)
         return days
@@ -837,7 +857,7 @@ def collect_calendar_events(
 
                 bid_days = india_ipo_bidding_days(ipo)
                 for d_iso in bid_days:
-                    if d_iso == ipo.close_date and ipo.close_date != ipo.open_date:
+                    if d_iso == ipo.close_date:
                         _emit_in(d_iso, "in_close", 1)
                     elif d_iso == ipo.open_date:
                         _emit_in(d_iso, "in_open", 2)
@@ -893,11 +913,16 @@ def calendar_badge_summary(
     snapshot: CalendarSnapshot,
     watchlist_symbols: set[str],
     today: date,
+    *,
+    today_in: Optional[date] = None,
 ) -> dict:
     """Build HUD badge urgency state and hover tooltip from the calendar snapshot."""
     wl = {_normalize_earnings_symbol(s) for s in (watchlist_symbols or set()) if s}
     today_s = today.isoformat()
     tomorrow_s = (today + timedelta(days=1)).isoformat()
+    eff_today_in = today_in if today_in is not None else today
+    today_in_s = eff_today_in.isoformat()
+    is_in_trading_day = eff_today_in.weekday() < 5 and eff_today_in not in _INDIA_MARKET_HOLIDAYS
 
     wl_soon: set[str] = set()
     for item in snapshot.earnings:
@@ -908,12 +933,16 @@ def calendar_badge_summary(
     in_closing: set[str] = set()
     in_open_ids: set[str] = set()
     for ipo in snapshot.in_ipos:
-        if ipo.close_date == today_s:
+        if ipo.close_date == today_in_s:
             in_closing.add(ipo.name)
-        is_open = (
-            (ipo.open_date and ipo.close_date and ipo.open_date <= today_s <= ipo.close_date)
-            or (ipo.status == "open" and not (ipo.close_date and ipo.close_date < today_s))
-        )
+        is_open = False
+        if ipo.open_date and ipo.close_date and ipo.open_date <= today_in_s <= ipo.close_date:
+            if ipo.open_date < today_in_s < ipo.close_date:
+                is_open = is_in_trading_day
+            else:
+                is_open = True
+        elif ipo.status == "open" and not (ipo.close_date and ipo.close_date < today_in_s):
+            is_open = is_in_trading_day
         if is_open:
             in_open_ids.add(ipo.id or ipo.name)
 
@@ -1375,16 +1404,46 @@ class CalendarFeedService:
         cache_path: Path,
         *,
         get_api_key: Callable[[], Optional[str]] = lambda: None,
+        get_api_keys: Optional[Callable[[], list[str]]] = None,
         fetcher=None,
     ):
         self.cache_path = Path(cache_path)
         self._get_api_key = get_api_key
+        self._get_api_keys = get_api_keys
         self._fetcher = fetcher
         self._lock = threading.RLock()
-        self._session = None
+        self._thread_local = threading.local()
+        self._all_sessions: list = []
+        self._in_flight: set[str] = set()
         self._snapshot: CalendarSnapshot = self._load_cache()
         self._last_error_at: dict[str, float] = {}
         self._last_attempt_key_fp: dict[str, str] = {}
+
+    def _get_api_keys_list(self) -> list[str]:
+        keys: list[str] = []
+        if self._get_api_keys is not None:
+            try:
+                raw_list = self._get_api_keys() or []
+            except Exception:
+                raw_list = []
+            for item in raw_list:
+                k = _clean_str(item)
+                if k and k not in keys:
+                    keys.append(k)
+        if not keys:
+            try:
+                k = _clean_str(self._get_api_key())
+            except Exception:
+                k = ""
+            if k:
+                keys.append(k)
+        return keys
+
+    def _scrub_secrets(self, text: str, secrets: list[str]) -> str:
+        out = str(text or "")
+        for s in secrets:
+            out = _scrub_secret(out, s)
+        return _scrub_secret(out, "")
 
     def _load_cache(self) -> CalendarSnapshot:
         try:
@@ -1409,49 +1468,103 @@ class CalendarFeedService:
             log.warning("could not save calendar_cache.json (%s)", type(exc).__name__)
 
     def _get_session(self):
-        with self._lock:
-            if self._session is None:
-                import requests
-                sess = requests.Session()
-                sess.headers.update({
-                    "User-Agent": _USER_AGENT,
-                    "Accept": "application/json, text/plain, */*",
-                })
-                self._session = sess
-            return self._session
+        sess = getattr(self._thread_local, "session", None)
+        if sess is None:
+            import requests
+            sess = requests.Session()
+            sess.headers.update({
+                "User-Agent": _USER_AGENT,
+                "Accept": "application/json, text/plain, */*",
+            })
+            self._thread_local.session = sess
+            with self._lock:
+                self._all_sessions.append(sess)
+        return sess
 
-    def _http_get_json(self, url: str, params: Optional[dict] = None, secret: str = "") -> tuple[Optional[object], str]:
-        """Fetch JSON payload safely. Returns ``(payload, error_msg)`` without leaking secrets."""
+    def _http_get_json_ex(
+        self,
+        url: str,
+        params: Optional[dict] = None,
+        headers: Optional[dict[str, str]] = None,
+        secret: str = "",
+    ) -> tuple[Optional[object], str, int]:
+        """Fetch JSON payload safely. Returns ``(payload, error_msg, status_code)`` without leaking secrets."""
+        req_headers = {"User-Agent": _USER_AGENT}
+        if headers:
+            req_headers.update(headers)
         try:
             if self._fetcher is not None:
-                resp = self._fetcher(url, params=params, headers={"User-Agent": _USER_AGENT}, timeout=_HTTP_TIMEOUT)
+                resp = self._fetcher(url, params=params, headers=req_headers, timeout=_HTTP_TIMEOUT)
                 if isinstance(resp, (dict, list)):
-                    return resp, ""
+                    if isinstance(resp, dict) and resp.get("error"):
+                        return None, _scrub_secret(f"Feed error: {resp.get('error')}", secret), 200
+                    return resp, "", 200
                 status = int(getattr(resp, "status_code", 200))
                 if status in (401, 403):
-                    return None, "Finnhub API key was rejected."
+                    return None, "Finnhub API key was rejected.", status
                 if status == 429:
-                    return None, "Rate limit reached; retrying later."
+                    return None, "Rate limit reached; retrying later.", status
                 if status != 200:
-                    return None, f"Feed returned HTTP {status}."
+                    return None, f"Feed returned HTTP {status}.", status
                 data = resp.json()
-                return data, ""
+                if isinstance(data, dict) and data.get("error"):
+                    return None, _scrub_secret(f"Feed error: {data.get('error')}", secret), status
+                return data, "", status
             sess = self._get_session()
-            resp = sess.get(url, params=params, timeout=_HTTP_TIMEOUT)
+            resp = sess.get(url, params=params, headers=req_headers, timeout=_HTTP_TIMEOUT)
             status = int(getattr(resp, "status_code", 0))
             if status in (401, 403):
-                return None, "Finnhub API key was rejected."
+                return None, "Finnhub API key was rejected.", status
             if status == 429:
-                return None, "Rate limit reached; retrying later."
+                return None, "Rate limit reached; retrying later.", status
             if status != 200:
-                return None, f"Feed returned HTTP {status}."
-            return resp.json(), ""
+                return None, f"Feed returned HTTP {status}.", status
+            data = resp.json()
+            if isinstance(data, dict) and data.get("error"):
+                return None, _scrub_secret(f"Feed error: {data.get('error')}", secret), status
+            return data, "", status
         except ValueError:
-            return None, "Feed returned invalid JSON."
+            return None, "Feed returned invalid JSON.", 0
         except Exception as exc:
             err_name = type(exc).__name__
             log.warning("calendar fetch failed (%s)", _scrub_secret(err_name, secret))
-            return None, _scrub_secret(f"Could not reach feed ({err_name}).", secret)
+            return None, _scrub_secret(f"Could not reach feed ({err_name}).", secret), 0
+
+    def _http_get_json(
+        self,
+        url: str,
+        params: Optional[dict] = None,
+        headers: Optional[dict[str, str]] = None,
+        secret: str = "",
+    ) -> tuple[Optional[object], str]:
+        """Fetch JSON payload safely. Returns ``(payload, error_msg)`` without leaking secrets."""
+        payload, err, _status = self._http_get_json_ex(
+            url, params=params, headers=headers, secret=secret
+        )
+        return payload, err
+
+    def _fetch_finnhub_with_failover(
+        self,
+        url: str,
+        params: dict,
+        keys: list[str],
+    ) -> tuple[Optional[object], str]:
+        """Try healthy Finnhub keys in order using X-Finnhub-Token header, failing over on 401/403/429."""
+        last_err = ""
+        for idx, k in enumerate(keys):
+            payload, err, status = self._http_get_json_ex(
+                url,
+                params=params,
+                headers={"X-Finnhub-Token": k},
+                secret=k,
+            )
+            if not err:
+                return payload, ""
+            last_err = self._scrub_secrets(err, keys)
+            if status in (401, 403, 429) and idx + 1 < len(keys):
+                continue
+            break
+        return None, last_err
 
     def _needs_refresh(
         self,
@@ -1467,11 +1580,17 @@ class CalendarFeedService:
     ) -> bool:
         if force:
             return True
-        if feed_name in ("earnings", "us_ipos") and feed_name in self._last_attempt_key_fp:
+        if (
+            feed_name in ("earnings", "us_ipos")
+            and feed_name in self._last_attempt_key_fp
+            and (bool(error_msg) or not fetched_at)
+        ):
             if key_fp != self._last_attempt_key_fp[feed_name]:
                 return True
-        err_at = self._last_error_at.get(feed_name)
-        if err_at is not None and error_msg:
+        if error_msg:
+            err_at = self._last_error_at.get(feed_name)
+            if err_at is None:
+                return True
             return (now_mono - err_at) >= ERROR_RETRY_S
         if not fetched_at:
             return True
@@ -1480,6 +1599,38 @@ class CalendarFeedService:
             return True
         age_s = (now_utc - dt).total_seconds()
         return age_s >= ttl_s
+
+    def needs_any_refresh(
+        self,
+        today_et: date,
+        today_in: Optional[date] = None,
+        *,
+        now: Optional[datetime] = None,
+    ) -> bool:
+        """Read-only check: True if any non-in-flight feed is stale or needs retry."""
+        _ = today_et, today_in
+        keys = self._get_api_keys_list()
+        key_fp = _key_fingerprint("\n".join(sorted(set(keys)))) if keys else ""
+        now_utc = now if now is not None else datetime.now(timezone.utc)
+        now_mono = time.monotonic()
+        with self._lock:
+            snap = self._snapshot
+            if "earnings" not in self._in_flight and self._needs_refresh(
+                "earnings", snap.earnings_fetched_at, snap.earnings_error, EARNINGS_TTL_S,
+                key_fp=key_fp, now_utc=now_utc, now_mono=now_mono, force=False,
+            ):
+                return True
+            if "us_ipos" not in self._in_flight and self._needs_refresh(
+                "us_ipos", snap.us_ipos_fetched_at, snap.us_ipos_error, US_IPO_TTL_S,
+                key_fp=key_fp, now_utc=now_utc, now_mono=now_mono, force=False,
+            ):
+                return True
+            if "in_ipos" not in self._in_flight and self._needs_refresh(
+                "in_ipos", snap.in_ipos_fetched_at, snap.in_ipos_error, INDIA_IPO_TTL_S,
+                key_fp="", now_utc=now_utc, now_mono=now_mono, force=False,
+            ):
+                return True
+        return False
 
     def get_snapshot(self) -> CalendarSnapshot:
         with self._lock:
@@ -1501,6 +1652,7 @@ class CalendarFeedService:
         self,
         today: date,
         *,
+        today_in: Optional[date] = None,
         force: bool = False,
         demo: bool = False,
         allow_network: bool = True,
@@ -1511,32 +1663,39 @@ class CalendarFeedService:
         if not allow_network:
             return self.get_snapshot()
 
-        raw_key = ""
-        try:
-            raw_key = _clean_str(self._get_api_key())
-        except Exception:
-            raw_key = ""
-        has_key = bool(raw_key)
-        key_fp = _key_fingerprint(raw_key)
+        eff_today_in = today_in if today_in is not None else today
+        keys = self._get_api_keys_list()
+        has_key = bool(keys)
+        key_fp = _key_fingerprint("\n".join(sorted(set(keys)))) if keys else ""
         now_utc = datetime.now(timezone.utc)
         now_mono = time.monotonic()
 
         with self._lock:
             snap = self._snapshot
-            want_earnings = self._needs_refresh(
+            want_earnings = ("earnings" not in self._in_flight) and self._needs_refresh(
                 "earnings", snap.earnings_fetched_at, snap.earnings_error, EARNINGS_TTL_S,
                 key_fp=key_fp, now_utc=now_utc, now_mono=now_mono, force=force,
             )
-            want_us_ipos = self._needs_refresh(
+            want_us_ipos = ("us_ipos" not in self._in_flight) and self._needs_refresh(
                 "us_ipos", snap.us_ipos_fetched_at, snap.us_ipos_error, US_IPO_TTL_S,
                 key_fp=key_fp, now_utc=now_utc, now_mono=now_mono, force=force,
             )
-            want_in_ipos = self._needs_refresh(
+            want_in_ipos = ("in_ipos" not in self._in_flight) and self._needs_refresh(
                 "in_ipos", snap.in_ipos_fetched_at, snap.in_ipos_error, INDIA_IPO_TTL_S,
                 key_fp="", now_utc=now_utc, now_mono=now_mono, force=force,
             )
+            claimed: list[str] = []
+            if want_earnings:
+                self._in_flight.add("earnings")
+                claimed.append("earnings")
+            if want_us_ipos:
+                self._in_flight.add("us_ipos")
+                claimed.append("us_ipos")
+            if want_in_ipos:
+                self._in_flight.add("in_ipos")
+                claimed.append("in_ipos")
 
-        if not (want_earnings or want_us_ipos or want_in_ipos):
+        if not claimed:
             return self.get_snapshot()
 
         # Perform network calls outside self._lock so UI reads stay instantaneous.
@@ -1545,101 +1704,108 @@ class CalendarFeedService:
         in_res = None
         now_s = now_utc.isoformat(timespec="seconds")
 
-        if want_earnings:
-            if not has_key:
-                earn_res = (None, _NO_KEY_EARNINGS_MSG, "")
-            else:
-                params = {
-                    "from": (today - timedelta(days=7)).isoformat(),
-                    "to": (today + timedelta(days=35)).isoformat(),
-                    "token": raw_key,
-                }
-                payload, err = self._http_get_json(FINNHUB_EARNINGS_URL, params=params, secret=raw_key)
-                if err:
-                    earn_res = (None, _scrub_secret(err, raw_key), key_fp)
+        try:
+            if want_earnings:
+                if not has_key:
+                    earn_res = (None, _NO_KEY_EARNINGS_MSG, "")
                 else:
-                    earn_res = (_parse_finnhub_earnings(payload), "", key_fp)
+                    params = {
+                        "from": (today - timedelta(days=7)).isoformat(),
+                        "to": (today + timedelta(days=35)).isoformat(),
+                    }
+                    payload, err = self._fetch_finnhub_with_failover(FINNHUB_EARNINGS_URL, params, keys)
+                    if err:
+                        earn_res = (None, self._scrub_secrets(err, keys), key_fp)
+                    else:
+                        earn_res = (_parse_finnhub_earnings(payload), "", key_fp)
 
-        if want_us_ipos:
-            if not has_key:
-                us_res = (None, _NO_KEY_US_IPO_MSG, "")
-            else:
-                params = {
-                    "from": (today - timedelta(days=7)).isoformat(),
-                    "to": (today + timedelta(days=60)).isoformat(),
-                    "token": raw_key,
-                }
-                payload, err = self._http_get_json(FINNHUB_IPO_URL, params=params, secret=raw_key)
-                if err:
-                    us_res = (None, _scrub_secret(err, raw_key), key_fp)
+            if want_us_ipos:
+                if not has_key:
+                    us_res = (None, _NO_KEY_US_IPO_MSG, "")
                 else:
-                    us_res = (_parse_finnhub_ipos(payload), "", key_fp)
+                    params = {
+                        "from": (today - timedelta(days=7)).isoformat(),
+                        "to": (today + timedelta(days=60)).isoformat(),
+                    }
+                    payload, err = self._fetch_finnhub_with_failover(FINNHUB_IPO_URL, params, keys)
+                    if err:
+                        us_res = (None, self._scrub_secrets(err, keys), key_fp)
+                    else:
+                        us_res = (_parse_finnhub_ipos(payload), "", key_fp)
 
-        if want_in_ipos:
-            payload, err = self._http_get_json(THEIPOLIST_URL)
-            items = _parse_theipolist_ipos(payload, today) if not err else []
-            if items:
-                in_res = (items, "")
-            else:
-                fb_payload, fb_err = self._http_get_json(IPOS_MARKETS_URL)
-                fb_items = _parse_ipos_markets_ipos(fb_payload, today) if not fb_err else []
-                if fb_items:
-                    in_res = (fb_items, "")
+            if want_in_ipos:
+                payload, err = self._http_get_json(THEIPOLIST_URL)
+                items = _parse_theipolist_ipos(payload, eff_today_in) if not err else []
+                if items:
+                    in_res = (items, "")
                 else:
-                    msg = fb_err or err or "Could not load India IPO calendar."
-                    in_res = (None, msg)
+                    fb_payload, fb_err = self._http_get_json(IPOS_MARKETS_URL)
+                    fb_items = _parse_ipos_markets_ipos(fb_payload, eff_today_in) if not fb_err else []
+                    if fb_items:
+                        in_res = (fb_items, "")
+                    elif err == "" and fb_err == "":
+                        in_res = ([], "")
+                    else:
+                        msg = fb_err or err or "Could not load India IPO calendar."
+                        in_res = (None, msg)
 
-        changed = False
-        done_mono = time.monotonic()
-        with self._lock:
-            cur = self._snapshot
-            if earn_res is not None:
-                items, err, used_fp = earn_res
-                self._last_attempt_key_fp["earnings"] = used_fp
-                if err:
-                    cur.earnings_error = err
-                    self._last_error_at["earnings"] = done_mono
-                else:
-                    cur.earnings = items or []
-                    cur.earnings_fetched_at = now_s
-                    cur.earnings_error = ""
-                    self._last_error_at.pop("earnings", None)
-                changed = True
+            changed = False
+            done_mono = time.monotonic()
+            with self._lock:
+                cur = self._snapshot
+                if earn_res is not None:
+                    items, err, used_fp = earn_res
+                    self._last_attempt_key_fp["earnings"] = used_fp
+                    if err:
+                        cur.earnings_error = err
+                        self._last_error_at["earnings"] = done_mono
+                    else:
+                        cur.earnings = items or []
+                        cur.earnings_fetched_at = now_s
+                        cur.earnings_error = ""
+                        self._last_error_at.pop("earnings", None)
+                    changed = True
 
-            if us_res is not None:
-                items, err, used_fp = us_res
-                self._last_attempt_key_fp["us_ipos"] = used_fp
-                if err:
-                    cur.us_ipos_error = err
-                    self._last_error_at["us_ipos"] = done_mono
-                else:
-                    cur.us_ipos = items or []
-                    cur.us_ipos_fetched_at = now_s
-                    cur.us_ipos_error = ""
-                    self._last_error_at.pop("us_ipos", None)
-                changed = True
+                if us_res is not None:
+                    items, err, used_fp = us_res
+                    self._last_attempt_key_fp["us_ipos"] = used_fp
+                    if err:
+                        cur.us_ipos_error = err
+                        self._last_error_at["us_ipos"] = done_mono
+                    else:
+                        cur.us_ipos = items or []
+                        cur.us_ipos_fetched_at = now_s
+                        cur.us_ipos_error = ""
+                        self._last_error_at.pop("us_ipos", None)
+                    changed = True
 
-            if in_res is not None:
-                items, err = in_res
-                if err:
-                    cur.in_ipos_error = err
-                    self._last_error_at["in_ipos"] = done_mono
-                else:
-                    cur.in_ipos = items or []
-                    cur.in_ipos_fetched_at = now_s
-                    cur.in_ipos_error = ""
-                    self._last_error_at.pop("in_ipos", None)
-                changed = True
+                if in_res is not None:
+                    items, err = in_res
+                    if err:
+                        cur.in_ipos_error = err
+                        self._last_error_at["in_ipos"] = done_mono
+                    else:
+                        cur.in_ipos = items or []
+                        cur.in_ipos_fetched_at = now_s
+                        cur.in_ipos_error = ""
+                        self._last_error_at.pop("in_ipos", None)
+                    changed = True
 
-            if changed:
-                self._save_cache(cur)
+                if changed:
+                    self._save_cache(cur)
+        finally:
+            with self._lock:
+                for feed in claimed:
+                    self._in_flight.discard(feed)
         return self.get_snapshot()
 
     def close(self) -> None:
         with self._lock:
-            sess = self._session
-            self._session = None
-        if sess is not None:
+            sessions = list(self._all_sessions)
+            self._all_sessions.clear()
+        if hasattr(self._thread_local, "session"):
+            self._thread_local.session = None
+        for sess in sessions:
             try:
                 sess.close()
             except Exception:

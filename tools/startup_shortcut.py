@@ -1,8 +1,9 @@
 """Create or remove a Startup-folder or Ctrl+Alt+S Start Menu shortcut (no console window).
-    python tools\\startup_shortcut.py create     (alias: --install)
-    python tools\\startup_shortcut.py remove     (alias: --remove)
-    python tools\\startup_shortcut.py status     (alias: --status)
-Not enabled by default; run it yourself if you want autostart."""
+    python tools\\startup_shortcut.py create [--launch|--all]   (alias: --install)
+    python tools\\startup_shortcut.py remove [--launch|--all]   (alias: --remove)
+    python tools\\startup_shortcut.py status [--launch|--all]   (alias: --status)
+On live first run, the app auto-bootstraps both the Windows Startup shortcut and the
+Ctrl+Alt+S Start Menu launch shortcut (configurable in Settings -> General)."""
 import os
 import subprocess
 import sys
@@ -129,21 +130,54 @@ def status() -> str:
     return f"Startup shortcut ({lnk}): {'INSTALLED' if lnk.exists() else 'NOT INSTALLED'}"
 
 
+def launch_status() -> str:
+    lnk = launch_shortcut_path()
+    return f"Start Menu launch shortcut ({lnk}, {LAUNCH_HOTKEY}): {'CONFIGURED' if lnk.exists() else 'MISSING'}"
+
+
 def main(argv=None) -> int:
-    argv = [ALIASES.get(a, a) for a in (sys.argv[1:] if argv is None else argv)]
-    if len(argv) != 1 or argv[0] not in ("create", "remove", "status"):
-        print("usage: python tools\\startup_shortcut.py create|remove|status")
+    raw = [ALIASES.get(a, a) for a in (sys.argv[1:] if argv is None else argv)]
+    if len(raw) not in (1, 2) or raw[0] not in ("create", "remove", "status"):
+        print("usage: python tools\\startup_shortcut.py create|remove|status [--launch|--all]")
         return 2
-    cmd = argv[0]
+    cmd = raw[0]
+    scope = "startup"
+    if len(raw) == 2:
+        if raw[1] == "--launch":
+            scope = "launch"
+        elif raw[1] == "--all":
+            scope = "all"
+        else:
+            print("usage: python tools\\startup_shortcut.py create|remove|status [--launch|--all]")
+            return 2
+
     if cmd == "status":
-        print(status())
+        if scope in ("startup", "all"):
+            print(status())
+        if scope in ("launch", "all"):
+            print(launch_status())
     elif cmd == "remove":
-        print(f"Startup shortcut {'removed' if remove() else 'was not present'}: {shortcut_path()}")
+        if scope in ("startup", "all"):
+            print(f"Startup shortcut {'removed' if remove() else 'was not present'}: {shortcut_path()}")
+        if scope in ("launch", "all"):
+            print(
+                f"Start Menu launch shortcut {'removed' if remove_launch_shortcut() else 'was not present'}: "
+                f"{launch_shortcut_path()}"
+            )
     else:
         if sys.platform != "win32":
             print("Creating the shortcut only works on Windows.")
             return 1
-        print(f"Created {create()}")
+        try:
+            if scope == "startup":
+                print(f"Created {create()}")
+            elif scope == "launch":
+                print(f"Created {create_launch_shortcut()}")
+            else:
+                print(f"Created {create()}")
+                print(f"Created {create_launch_shortcut()}")
+        except (FileNotFoundError, RuntimeError) as exc:
+            sys.exit(str(exc))
     return 0
 
 

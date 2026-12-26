@@ -729,10 +729,12 @@ def test_replacing_rejected_key_bypasses_cooldown(tmp_path: Path, monkeypatch):
     calls = []
 
     def fetcher(url, params=None, headers=None, timeout=None):
-        calls.append((url, (params or {}).get("token")))
+        assert "token" not in (params or {})
+        tok = (headers or {}).get("X-Finnhub-Token")
+        calls.append((url, tok))
         if url == THEIPOLIST_URL:
             return _FakeResponse(200, [])
-        if (params or {}).get("token") == "BAD_KEY_111111":
+        if tok == "BAD_KEY_111111":
             return _FakeResponse(401)
         if url == FINNHUB_EARNINGS_URL:
             return _FakeResponse(200, {"earningsCalendar": [{"symbol": "NVDA", "date": "2026-12-24"}]})

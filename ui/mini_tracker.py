@@ -25,26 +25,87 @@ except ImportError:
     work_area_for_point = None
 
 try:
-    from ui.common import ACCENT, AMBER, BG, BG2, BTN, FG, GREEN, GREY, MUTED, RED, StockRowPopover
+    from ui.common import (
+        ACCENT,
+        ACCENT_BTN,
+        ACCENT_BTN_HOVER,
+        AMBER,
+        AMBER_PILL_BG,
+        AMBER_PILL_BORDER,
+        AMBER_SOLID,
+        BG,
+        BG2,
+        BORDER,
+        BTN,
+        CLOSED_SILVER,
+        FG,
+        FG_WHITE,
+        GREEN,
+        GREEN_SOLID,
+        GREEN_TICK_BG,
+        GREY,
+        MUTED,
+        RED,
+        RED_PILL_BG,
+        RED_PILL_BORDER,
+        RED_SOLID,
+        SURFACE_HOVER,
+        StockRowPopover,
+        resolve_mono_family,
+    )
+    from ui.icons import get_icon
 except ImportError:
-    from .common import ACCENT, AMBER, BG, BG2, BTN, FG, GREEN, GREY, MUTED, RED, StockRowPopover
+    from .common import (
+        ACCENT,
+        ACCENT_BTN,
+        ACCENT_BTN_HOVER,
+        AMBER,
+        AMBER_PILL_BG,
+        AMBER_PILL_BORDER,
+        AMBER_SOLID,
+        BG,
+        BG2,
+        BORDER,
+        BTN,
+        CLOSED_SILVER,
+        FG,
+        FG_WHITE,
+        GREEN,
+        GREEN_SOLID,
+        GREEN_TICK_BG,
+        GREY,
+        MUTED,
+        RED,
+        RED_PILL_BG,
+        RED_PILL_BORDER,
+        RED_SOLID,
+        SURFACE_HOVER,
+        StockRowPopover,
+        resolve_mono_family,
+    )
+    from .icons import get_icon
 
 MARGIN = 24
 HEADER_H = 30
 ROW_H = 24
 ROW_GAP = 2
 PAD = 4
-WIDTH = 252
-MIN_WIDTH = 240
+WIDTH = 256
+MIN_WIDTH = 248
 INDICATOR_W = 14
 ALPHA = 0.92
-BORDER = "#444444"
-FLASH_BG = "#4B5563"
+FLASH_BG = AMBER_PILL_BG
+TICK_DOWN_BG = "#231216"
 TICK_FLASH_MS = 700
-TICK_FLASH_UP = "#4ADE80"
-TICK_FLASH_DOWN = "#F87171"
+TICK_FLASH_UP = GREEN
+TICK_FLASH_DOWN = RED
+RAIL_W = 2
+RAIL_COLORS = {"HOLD": ACCENT, "BUY": GREEN_SOLID, "SELL": RED_SOLID, "WATCH": "#2D3340"}
+CLOSED_FG = CLOSED_SILVER
+CLOSED_GREEN = "#5A9E74"
+CLOSED_RED = "#B56A6A"
 UP, DOWN, FLAT = GREEN, RED, GREY
-CATEGORIES = ["ALL", "SELL", "HOLD", "BUY", "WATCH"]
+CATEGORIES = ["ALL", "HOLD", "WATCH", "BUY", "SELL"]
 DEFAULTS = {"enabled": False, "pos_x": None, "pos_y": None,
             "category_filter": "ALL", "selected_symbols": [], "empty_by_deletion": False}
 
@@ -130,24 +191,76 @@ class PillButton(tk.Canvas):
 
     def __init__(self, parent, text, command=None, parent_bg=BG, fill=BTN,
                  fg=FG, outline=BORDER, hover="#4B4B4B", padx=10, pady=3, font=FONT_PILL):
-        f = tkfont.Font(font=font)
+        f = tkfont.Font(root=parent, font=font)
         w, h = f.measure(text) + 2 * padx, f.metrics("linespace") + 2 * pady
-        super().__init__(parent, width=w, height=h, bg=parent_bg, highlightthickness=0, cursor="hand2")
+        super().__init__(
+            parent, width=w, height=h, bg=parent_bg,
+            highlightthickness=0, cursor="hand2", takefocus=1,
+        )
         self._fill, self._hover, self._command = fill, hover, command
+        self._outline = outline
+        self._hovered = False
+        self._pressed = False
         self.shape = self.create_polygon(rounded_rect_points(1, 1, w - 1, h - 1, (h - 2) // 2),
                                          smooth=True, fill=fill, outline=outline)
         self.label = self.create_text(w // 2, h // 2, text=text, fill=fg, font=font)
-        self.bind("<Button-1>", lambda e: self._command and self._command())
-        self.bind("<Enter>", lambda e: self.itemconfig(self.shape, fill=self._hover))
-        self.bind("<Leave>", lambda e: self.itemconfig(self.shape, fill=self._fill))
+        self.bind("<ButtonPress-1>", self._on_press)
+        self.bind("<ButtonRelease-1>", self._on_release)
+        self.bind("<Enter>", self._on_enter)
+        self.bind("<Leave>", self._on_leave)
+        self.bind("<Return>", self._on_key_activate)
+        self.bind("<space>", self._on_key_activate)
+
+    def _on_enter(self, _e=None):
+        self._hovered = True
+        try:
+            self.itemconfig(self.shape, fill=self._hover)
+        except tk.TclError:
+            pass
+
+    def _on_leave(self, _e=None):
+        self._hovered = False
+        self._pressed = False
+        try:
+            self.itemconfig(self.shape, fill=self._fill)
+        except tk.TclError:
+            pass
+
+    def _on_press(self, _e=None):
+        self._pressed = True
+
+    def _on_release(self, e):
+        was_pressed = self._pressed
+        self._pressed = False
+        if not was_pressed:
+            return
+        try:
+            inside = 0 <= e.x <= max(1, self.winfo_width()) and 0 <= e.y <= max(1, self.winfo_height())
+        except tk.TclError:
+            return
+        if inside and self._command:
+            self._command()
+
+    def _on_key_activate(self, _e=None):
+        if self._command:
+            self._command()
 
     def restyle(self, fill, fg, outline=None, hover=None):
         """Update pill fill, text color, and optional outline/hover colors."""
         self._fill = fill
         if hover is not None:
             self._hover = hover
-        self.itemconfig(self.shape, fill=fill, **({"outline": outline} if outline is not None else {}))
-        self.itemconfig(self.label, fill=fg)
+        if outline is not None:
+            self._outline = outline
+        try:
+            self.itemconfig(
+                self.shape,
+                fill=self._hover if self._hovered else fill,
+                **({"outline": outline} if outline is not None else {}),
+            )
+            self.itemconfig(self.label, fill=fg)
+        except tk.TclError:
+            pass
 
 
 def _bind_wheel(widget, handler):
@@ -181,10 +294,22 @@ def _bind_icon_button(btn, cmd):
         if 0 <= e.x <= max(1, btn.winfo_width()) and 0 <= e.y <= max(1, btn.winfo_height()):
             cmd()
 
+    def _on_enter(_e):
+        kw = {"bg": SURFACE_HOVER, "fg": FG_WHITE}
+        if hasattr(btn, "_icon_hover_ref"):
+            kw["image"] = btn._icon_hover_ref
+        btn.config(**kw)
+
+    def _on_leave(_e):
+        kw = {"bg": BG2, "fg": getattr(btn, "_base_fg", MUTED)}
+        if hasattr(btn, "_icon_ref"):
+            kw["image"] = btn._icon_ref
+        btn.config(**kw)
+
     btn.bind("<ButtonPress-1>", lambda _e: "break")
     btn.bind("<ButtonRelease-1>", _on_release)
-    btn.bind("<Enter>", lambda _e: btn.config(fg="#FFFFFF", bg=BTN))
-    btn.bind("<Leave>", lambda _e: btn.config(fg=MUTED, bg=BG2))
+    btn.bind("<Enter>", _on_enter)
+    btn.bind("<Leave>", _on_leave)
 
 
 def _make_overflow_indicators(parent, on_scroll):
@@ -225,8 +350,13 @@ class MiniTrackerWindow(tk.Toplevel):
                  acknowledge, on_closed=None, get_alert_tooltip=None,
                  on_row_double_click=None, hidden: bool = False,
                  on_open_inbox=None, get_unacked_count=None,
-                 on_open_chart=None, alpha: float = ALPHA):
+                 on_open_chart=None, on_add_alert=None, alpha: float = ALPHA,
+                 look: dict | None = None):
         super().__init__(master, bg=BG)
+        try:
+            self.withdraw()
+        except tk.TclError:
+            pass
         self._get_state, self._set_state = get_state, set_state
         self._get_rows, self._get_alerts = get_rows, get_alerts
         self._acknowledge, self._on_closed = acknowledge, on_closed
@@ -235,7 +365,14 @@ class MiniTrackerWindow(tk.Toplevel):
         self._on_open_inbox = on_open_inbox
         self._get_unacked_count = get_unacked_count
         self._on_open_chart = on_open_chart
-        self._alpha = max(0.5, min(1.0, float(alpha)))
+        self._on_add_alert = on_add_alert
+        init_alpha = alpha
+        if isinstance(look, dict) and "opacity" in look:
+            try:
+                init_alpha = float(look["opacity"])
+            except (TypeError, ValueError):
+                pass
+        self._alpha = max(0.5, min(1.0, float(init_alpha)))
         self._last_prices: dict[str, float] = {}
         self._tick_flash: dict[str, tuple[str, float]] = {}
         self._tick_flash_job: str | None = None
@@ -251,8 +388,11 @@ class MiniTrackerWindow(tk.Toplevel):
         self._visible, self._badges = [], []
         self._row_widgets: list[dict] = []
         self._rendered_sig = None
+        self._last_autosize_sig = None
+        self._last_alert_pill_sig = None
         self._prev_known_symbols: set[str] = set()
-        self._empty_by_deletion: bool = bool(self._state().get("empty_by_deletion", False))
+        self._last_state_ebd: bool = bool(self._state().get("empty_by_deletion", False))
+        self._empty_by_deletion: bool = self._last_state_ebd
         self._tip_win = None
         self._tip_lbl = None
         self._alerting = False
@@ -260,9 +400,27 @@ class MiniTrackerWindow(tk.Toplevel):
         self._privacy_hidden = bool(hidden)
         self._placed = False
         self._body_h = self._content_h = 0
-        self._ui_font = tkfont.Font(self, family=FONT_UI[0], size=FONT_UI[1], weight="bold")
-        self._row_font = tkfont.Font(self, family=FONT_ROW[0], size=FONT_ROW[1])
-        self._pill_font = tkfont.Font(self, family=FONT_PILL[0], size=FONT_PILL[1], weight="bold")
+        mono_fam = resolve_mono_family(self)
+        ui_fam, ui_sz = FONT_UI[0], FONT_UI[1]
+        row_sz = FONT_ROW[1]
+        pill_fam, pill_sz = FONT_PILL[0], FONT_PILL[1]
+        if isinstance(look, dict):
+            raw_fam = str(look.get("font") or "").strip()
+            if raw_fam:
+                ui_fam = raw_fam
+                pill_fam = raw_fam
+            raw_sz = look.get("size")
+            if raw_sz is not None:
+                try:
+                    base_sz = int(raw_sz)
+                    row_sz = max(8, min(14, base_sz - 1))
+                    ui_sz = max(8, min(14, base_sz - 2))
+                    pill_sz = max(7, min(13, base_sz - 3))
+                except (TypeError, ValueError):
+                    pass
+        self._ui_font = tkfont.Font(self, family=ui_fam, size=ui_sz, weight="bold")
+        self._row_font = tkfont.Font(self, family=mono_fam, size=row_sz)
+        self._pill_font = tkfont.Font(self, family=pill_fam, size=pill_sz, weight="bold")
         self._header_h = max(HEADER_H, self._ui_font.metrics("linespace") + 12)
         self._row_h = max(ROW_H, self._row_font.metrics("linespace") + 8)
         self._current_width: int = WIDTH
@@ -277,11 +435,6 @@ class MiniTrackerWindow(tk.Toplevel):
         except tk.TclError:
             pass
         apply_panel_style(self, self._alpha)
-        if self._privacy_hidden:
-            try:
-                self.withdraw()
-            except tk.TclError:
-                pass
 
         self.shell = tk.Frame(self, bg=BG, highlightthickness=1,
                               highlightbackground=BORDER, highlightcolor=BORDER)
@@ -309,6 +462,11 @@ class MiniTrackerWindow(tk.Toplevel):
             self.refresh()
             self._place_initial(st)
             self._placed = True
+            try:
+                self.deiconify()
+                self.lift()
+            except tk.TclError:
+                pass
         self._sync_flash_timer()
 
     # -- state helpers
@@ -327,16 +485,22 @@ class MiniTrackerWindow(tk.Toplevel):
         self.header.pack(fill="x", padx=PAD, pady=(PAD, ROW_GAP))
         self.header.pack_propagate(False)
 
-        self.close_btn = self._icon("✕", self._close)
-        self.gear_btn = self._icon("⚙", self.open_settings)
+        self.close_btn = self._icon("x", self._close)
+        self.gear_btn = self._icon("settings", self.open_settings)
 
-        self.inbox_btn = tk.Label(self.header, text="🔔", font=("Segoe UI", 9), bg=BG2, fg=MUTED,
-                                  cursor="hand2", padx=4)
+        ico_bell = get_icon("bell", tone="muted", size=12, master=self)
+        ico_bell_hov = get_icon("bell", tone="white", size=12, master=self)
+        self.inbox_btn = tk.Label(self.header, text="", image=ico_bell, compound="left",
+                                  font=self._pill_font, bg=BG2, fg=MUTED,
+                                  cursor="hand2", padx=6)
+        self.inbox_btn._icon_ref = ico_bell
+        self.inbox_btn._icon_hover_ref = ico_bell_hov
+        self.inbox_btn._base_fg = MUTED
         self.inbox_btn.pack(side="left", fill="y")
         _bind_icon_button(self.inbox_btn, self._open_inbox)
 
         self.center = tk.Label(self.header, text="Mini Tracker", font=self._ui_font,
-                               bg=BG2, fg=FG)
+                               bg=BG2, fg=FG, bd=0, highlightthickness=0)
         self.center.pack(side="left", expand=True)
 
         # Bind drag before _center_click so an alerting click checks _alerting before refresh() clears it.
@@ -347,9 +511,14 @@ class MiniTrackerWindow(tk.Toplevel):
         self.center.bind("<Leave>", self._hide_alert_tooltip, add="+")
         _bind_wheel(self.header, self._on_wheel)
 
-    def _icon(self, text, cmd):
-        b = tk.Label(self.header, text=text, font=FONT_ICON, bg=BG2, fg=MUTED,
+    def _icon(self, icon_name: str, cmd):
+        ico = get_icon(icon_name, tone="muted", size=12, master=self)
+        ico_hov = get_icon(icon_name, tone="white", size=12, master=self)
+        b = tk.Label(self.header, text="", image=ico, bg=BG2, fg=MUTED,
                      cursor="hand2", padx=7)
+        b._icon_ref = ico
+        b._icon_hover_ref = ico_hov
+        b._base_fg = MUTED
         b.pack(side="right", fill="y")
         _bind_icon_button(b, cmd)
         return b
@@ -404,11 +573,11 @@ class MiniTrackerWindow(tk.Toplevel):
         pct_w = self._row_font.measure("0" * pct_chars)
         raw_badge_w = max((self._pill_font.measure(b) for b in badges), default=0)
         badge_w = max(self._pill_font.measure("[ALERT]"), raw_badge_w) if badges else 0
-        badge_reserve = (badge_w + 22) if badges else 0
+        badge_reserve = (badge_w + 26) if badges else 0
 
-        row_inner = 10 + sym_w + 14 + price_w + 14 + pct_w + (badge_reserve if badges else 10)
+        row_inner = RAIL_W + 8 + sym_w + 12 + price_w + 12 + pct_w + (badge_reserve if badges else 10)
         chrome = 2 + 2 * PAD + 2 + (INDICATOR_W if overflow else 0)
-        hdr_min = self._ui_font.measure("Mini Tracker") + self._ui_font.measure("🔔⚙✕") + 52
+        hdr_min = self._ui_font.measure("Mini Tracker") + 96
         base_min = max(MIN_WIDTH, hdr_min)
         win_w = max(base_min + (INDICATOR_W if overflow else 0), row_inner + chrome)
         return int(win_w), sym_chars, pct_chars, badge_reserve
@@ -488,8 +657,10 @@ class MiniTrackerWindow(tk.Toplevel):
         sel = list(st.get("selected_symbols") or [])
         cat = st.get("category_filter", "ALL")
         known = {r.get("symbol") for r in rows if r.get("symbol")}
+        st_ebd = bool(st.get("empty_by_deletion", False))
         if sel:
             self._empty_by_deletion = False
+            self._last_state_ebd = st_ebd
             if rows:
                 pruned = [s for s in sel if s in known]
                 if pruned != sel:
@@ -498,10 +669,12 @@ class MiniTrackerWindow(tk.Toplevel):
                     # until Clear/edit resets the filter.
                     empty_by_del = bool(not pruned and any(s in self._prev_known_symbols for s in sel))
                     self._empty_by_deletion = empty_by_del
+                    self._last_state_ebd = empty_by_del
                     self._set_state({"selected_symbols": pruned, "empty_by_deletion": empty_by_del})
                     sel = pruned
-        elif self._empty_by_deletion and st.get("empty_by_deletion") is False:
-            self._empty_by_deletion = False
+        elif st_ebd != self._last_state_ebd:
+            self._empty_by_deletion = st_ebd
+            self._last_state_ebd = st_ebd
         if rows:
             self._prev_known_symbols = known
         if sel:
@@ -630,32 +803,52 @@ class MiniTrackerWindow(tk.Toplevel):
             self._badges = []
             for w, r in zip(self._row_widgets, self._visible):
                 arrow, color, pct = _fmt_row(r.get("price"), r.get("change_pct"))
-                row_bg = FLASH_BG if r.get("flashing") else BG2
+                cat = str(r.get("category") or "WATCH").upper()
+                rail_col = RAIL_COLORS.get(cat, "#2D3340")
                 is_stale = bool(r.get("stale") or r.get("color") == "amber")
-                tf_dir = None if (r.get("flashing") or is_stale) else active_tfs.get(r["symbol"])
-                price_fg = AMBER if is_stale else (TICK_FLASH_UP if tf_dir == "up" else (TICK_FLASH_DOWN if tf_dir == "down" else FG))
-                pct_fg = AMBER if (is_stale and color != FLAT) else color
+                is_closed = (not is_stale and r.get("color") == "dim")
+                is_alert_flash = bool(r.get("flashing"))
+                tf_dir = None if (is_alert_flash or is_stale or is_closed) else active_tfs.get(r["symbol"])
+                if is_alert_flash:
+                    row_bg, row_border, rail_col = FLASH_BG, AMBER_SOLID, AMBER_SOLID
+                elif tf_dir == "up":
+                    row_bg, row_border, rail_col = GREEN_TICK_BG, GREEN_SOLID, GREEN_SOLID
+                elif tf_dir == "down":
+                    row_bg, row_border, rail_col = TICK_DOWN_BG, RED_SOLID, RED_SOLID
+                else:
+                    row_bg, row_border = BG2, BORDER
+                sym_fg = AMBER if is_stale else (CLOSED_FG if is_closed else FG)
+                price_fg = AMBER if is_stale else (CLOSED_FG if is_closed else (TICK_FLASH_UP if tf_dir == "up" else (TICK_FLASH_DOWN if tf_dir == "down" else FG)))
+                if is_stale and color != FLAT:
+                    pct_fg = AMBER
+                elif is_closed:
+                    pct_fg = CLOSED_GREEN if arrow == "▲" else (CLOSED_RED if arrow == "▼" else MUTED)
+                else:
+                    pct_fg = color
                 price = _fmt_price(r.get("price"))
                 w["symbol"] = r["symbol"]
-                w["frame"].config(bg=row_bg)
-                w["sym_lbl"].config(text=r["symbol"], width=sym_chars, bg=row_bg, fg=FG)
+                w["frame"].config(bg=row_bg, highlightbackground=row_border, highlightcolor=row_border)
+                if w.get("rail") is not None:
+                    w["rail"].config(bg=rail_col)
+                w["sym_lbl"].config(text=r["symbol"], width=sym_chars, bg=row_bg, fg=sym_fg)
                 w["price_lbl"].config(text=price, bg=row_bg, fg=price_fg)
                 w["pct_lbl"].config(text=f"{arrow} {pct}", width=pct_chars, bg=row_bg, fg=pct_fg)
                 if w["badge_lbl"] is not None:
-                    w["badge_lbl"].config(text=f"[{r['alert']}]", bg=row_bg, fg=AMBER)
+                    w["badge_lbl"].config(text=f"[{r['alert']}]", bg=AMBER_PILL_BG, fg=AMBER)
                     self._badges.append(w["badge_lbl"])
         else:
             for w in self.rows_frame.winfo_children():
                 w.destroy()
             self._badges = []
             self._row_widgets = []
+            self._last_autosize_sig = None
             if not self._visible:
                 chip = self._chip(2 * self._row_h, bg=BG2)
                 chip.pack(fill="x")
                 if not rows:
                     empty_txt = "No stocks in watchlist"
                 elif self._empty_by_deletion:
-                    empty_txt = "Selected stocks removed (click ⚙ Filter)"
+                    empty_txt = "Selected stocks removed (click Filter)"
                 else:
                     empty_txt = "No stocks matching filter"
                 tk.Label(chip, text=empty_txt, font=("Segoe UI", 8),
@@ -664,35 +857,60 @@ class MiniTrackerWindow(tk.Toplevel):
                     _bind_drag(it, self._drag_start, self._drag_move, self._drag_end)
             for i, r in enumerate(self._visible):
                 arrow, color, pct = _fmt_row(r.get("price"), r.get("change_pct"))
-                row_bg = FLASH_BG if r.get("flashing") else BG2
+                cat = str(r.get("category") or "WATCH").upper()
+                rail_col = RAIL_COLORS.get(cat, "#2D3340")
                 is_stale = bool(r.get("stale") or r.get("color") == "amber")
-                tf_dir = None if (r.get("flashing") or is_stale) else active_tfs.get(r["symbol"])
-                price_fg = AMBER if is_stale else (TICK_FLASH_UP if tf_dir == "up" else (TICK_FLASH_DOWN if tf_dir == "down" else FG))
-                pct_fg = AMBER if (is_stale and color != FLAT) else color
+                is_closed = (not is_stale and r.get("color") == "dim")
+                is_alert_flash = bool(r.get("flashing"))
+                tf_dir = None if (is_alert_flash or is_stale or is_closed) else active_tfs.get(r["symbol"])
+                if is_alert_flash:
+                    row_bg, row_border, rail_col = FLASH_BG, AMBER_SOLID, AMBER_SOLID
+                elif tf_dir == "up":
+                    row_bg, row_border, rail_col = GREEN_TICK_BG, GREEN_SOLID, GREEN_SOLID
+                elif tf_dir == "down":
+                    row_bg, row_border, rail_col = TICK_DOWN_BG, RED_SOLID, RED_SOLID
+                else:
+                    row_bg, row_border = BG2, BORDER
+                sym_fg = AMBER if is_stale else (CLOSED_FG if is_closed else FG)
+                price_fg = AMBER if is_stale else (CLOSED_FG if is_closed else (TICK_FLASH_UP if tf_dir == "up" else (TICK_FLASH_DOWN if tf_dir == "down" else FG)))
+                if is_stale and color != FLAT:
+                    pct_fg = AMBER
+                elif is_closed:
+                    pct_fg = CLOSED_GREEN if arrow == "▲" else (CLOSED_RED if arrow == "▼" else MUTED)
+                else:
+                    pct_fg = color
                 # Intentional: Mini Tracker rows have no hover tooltips/highlights; use right-click StockRowPopover.
                 row = self._chip(bg=row_bg)
+                row.config(highlightbackground=row_border, highlightcolor=row_border)
                 row.pack(fill="x", pady=(ROW_GAP if i else 0, 0))
+                rail = tk.Frame(row, bg=rail_col, width=RAIL_W)
+                rail.pack(side="left", fill="y")
                 badge_lbl = None
                 # Pack right-side elements first so left columns never clip them.
                 if r.get("alert"):
-                    badge_lbl = tk.Label(row, text=f"[{r['alert']}]", font=self._pill_font,
-                                         bg=row_bg, fg=AMBER, bd=0, padx=2)
+                    badge_lbl = tk.Label(
+                        row, text=f"[{r['alert']}]", font=self._pill_font,
+                        bg=AMBER_PILL_BG, fg=AMBER, bd=0, padx=3,
+                        highlightthickness=1, highlightbackground=AMBER_PILL_BORDER,
+                        highlightcolor=AMBER_PILL_BORDER,
+                    )
                     badge_lbl.pack(side="right", padx=(8, 10))
                     self._badges.append(badge_lbl)
                 price = _fmt_price(r.get("price"))
                 pct_padx_r = 10 if not has_any_badge else (0 if badge_lbl else badge_reserve)
                 pct_lbl = tk.Label(row, text=f"{arrow} {pct}", font=self._row_font, bg=row_bg,
                                    fg=pct_fg, width=pct_chars, anchor="e", bd=0, padx=0)
-                pct_lbl.pack(side="right", padx=(14, pct_padx_r))
+                pct_lbl.pack(side="right", padx=(12, pct_padx_r))
                 sym_lbl = tk.Label(row, text=r["symbol"], font=self._row_font, bg=row_bg,
-                                   fg=FG, width=sym_chars, anchor="w", bd=0, padx=0)
-                sym_lbl.pack(side="left", padx=(10, 0))
+                                   fg=sym_fg, width=sym_chars, anchor="w", bd=0, padx=0)
+                sym_lbl.pack(side="left", padx=(8, 0))
                 price_lbl = tk.Label(row, text=price, font=self._row_font, bg=row_bg,
                                      fg=price_fg, anchor="e", bd=0, padx=0)
-                price_lbl.pack(side="left", fill="x", expand=True, padx=(14, 0))
+                price_lbl.pack(side="left", fill="x", expand=True, padx=(12, 0))
                 entry = {
                     "symbol": r["symbol"],
                     "frame": row,
+                    "rail": rail,
                     "sym_lbl": sym_lbl,
                     "price_lbl": price_lbl,
                     "pct_lbl": pct_lbl,
@@ -738,23 +956,48 @@ class MiniTrackerWindow(tk.Toplevel):
             else:
                 self._hide_row_popover()
         self._update_alert_pill()
-        self._autosize()
-        self.body.yview_moveto(y0 if self._overflow else 0)
-        self._update_overflow_indicators()
+        autosize_sig = (
+            len(self._visible),
+            has_any_badge,
+            sym_chars,
+            pct_chars,
+            badge_reserve,
+            self._row_h,
+            self._header_h,
+            self._layout_metrics(self._visible, overflow=self._overflow)[0],
+        )
+        if not can_reuse or autosize_sig != self._last_autosize_sig:
+            self._autosize()
+            self._last_autosize_sig = (
+                len(self._visible),
+                has_any_badge,
+                sym_chars,
+                pct_chars,
+                badge_reserve,
+                self._row_h,
+                self._header_h,
+                self._current_width,
+            )
+            self.body.yview_moveto(y0 if self._overflow else 0)
+            self._update_overflow_indicators()
         self._sync_flash_timer()
+
+    def _row_popover_grid_actions(self, symbol: str) -> list[dict]:
+        grid: list[dict] = []
+        if callable(self._on_row_double_click):
+            grid.append({"label": "Edit Stock", "cmd": lambda s=symbol: self._on_row_double_click(s), "icon": "pencil", "highlight": False})
+        if callable(self._on_add_alert):
+            grid.append({"label": "+ Add Alert", "cmd": lambda s=symbol: self._on_add_alert(s), "icon": "plus", "highlight": True})
+        if callable(self._on_open_chart):
+            grid.append({"label": "Open Chart", "cmd": lambda s=symbol: self._on_open_chart(s), "icon": "external_link", "highlight": False})
+        grid.append({"label": "Filter...", "cmd": self.open_settings, "icon": "filter", "highlight": False})
+        return grid
 
     def _row_popover_actions(self, symbol: str) -> list:
         actions: list = []
-        if callable(self._on_open_chart):
-            actions.append((f"Open Chart ({symbol}) ↗", lambda s=symbol: self._on_open_chart(s)))
-        if callable(self._on_row_double_click):
-            actions.append((f"Edit {symbol}...", lambda s=symbol: self._on_row_double_click(s)))
-        if actions:
-            actions.append(None)
         if callable(self._on_open_inbox):
-            actions.append(("Alerts Inbox", self._open_inbox))
-        actions.append(("Filter...", self.open_settings))
-        actions.append(("Close Mini Tracker", self._close))
+            actions.append(("Alerts Inbox", self._open_inbox, "bell"))
+        actions.append(("Close Mini Tracker", self._close, "x"))
         return actions
 
     def _on_row_right_click(self, e, symbol: str) -> str:
@@ -764,6 +1007,7 @@ class MiniTrackerWindow(tk.Toplevel):
         p, lo, hi, cname, rlbl = self._row_range_data.get(symbol, (None, None, None, "", "Day Range"))
         self._row_popover.show(
             symbol, p, lo, hi, int(e.x_root), int(e.y_root),
+            grid_actions=self._row_popover_grid_actions(symbol),
             actions=self._row_popover_actions(symbol),
             work_area_fn=lambda px, py: _work_area_for_rect(px, py, 1, 1),
             company_name=cname,
@@ -778,26 +1022,60 @@ class MiniTrackerWindow(tk.Toplevel):
             self._on_open_inbox()
 
     def _update_alert_pill(self):
-        if callable(self._get_unacked_count):
+        ucount = 0
+        has_ucount_fn = callable(self._get_unacked_count)
+        if has_ucount_fn:
             try:
                 ucount = int(self._get_unacked_count() or 0)
             except Exception:
                 ucount = 0
+        count, level = (self._get_alerts() or (0, "warn"))
+        pill_sig = (ucount if has_ucount_fn else None, int(count or 0), str(level or "warn"))
+        if pill_sig == self._last_alert_pill_sig:
+            return
+        self._last_alert_pill_sig = pill_sig
+        if has_ucount_fn:
+            ico = get_icon("bell", tone="amber" if ucount > 0 else "muted", size=12, master=self)
+            self.inbox_btn._icon_ref = ico
+            self.inbox_btn._base_fg = AMBER if ucount > 0 else MUTED
             self.inbox_btn.config(
-                text=f"🔔 {ucount}" if ucount > 0 else "🔔",
+                image=ico,
+                text=f" {ucount}" if ucount > 0 else "",
                 fg=AMBER if ucount > 0 else MUTED,
             )
-        count, level = (self._get_alerts() or (0, "warn"))
         if count > 0:
-            col = RED if level == "critical" else AMBER
-            icon = "🚨" if level == "critical" else "🔔"
-            label = f"{icon} {count} Alert{'s' if count != 1 else ''}"
-            self.center.config(text=f" {label} ", bg=col, fg="#111111", cursor="hand2",
-                               padx=8, pady=1)
+            is_crit = (level == "critical")
+            ico_p = get_icon("alert_triangle" if is_crit else "bell", tone="red" if is_crit else "amber", size=12, master=self)
+            bg_p = RED_PILL_BG if is_crit else AMBER_PILL_BG
+            fg_p = RED if is_crit else AMBER
+            bd_p = RED_PILL_BORDER if is_crit else AMBER_PILL_BORDER
+            self.center._icon_ref = ico_p
+            self.center.config(
+                image=ico_p,
+                compound="left",
+                text=f" {count} Alert{'s' if count != 1 else ''}",
+                bg=bg_p,
+                fg=fg_p,
+                highlightthickness=1,
+                highlightbackground=bd_p,
+                highlightcolor=bd_p,
+                cursor="hand2",
+                padx=8,
+                pady=1,
+            )
             self._alerting = True
         else:
-            self.center.config(text="Mini Tracker", bg=BG2, fg=FG, cursor="",
-                               padx=0, pady=0)
+            self.center._icon_ref = None
+            self.center.config(
+                image="",
+                text="Mini Tracker",
+                bg=BG2,
+                fg=FG,
+                highlightthickness=0,
+                cursor="",
+                padx=0,
+                pady=0,
+            )
             self._alerting = False
             self._hide_alert_tooltip()
 
@@ -813,6 +1091,7 @@ class MiniTrackerWindow(tk.Toplevel):
         try:
             if self._tip_win is None or not self._tip_win.winfo_exists():
                 self._tip_win = tk.Toplevel(self, bg=BORDER)
+                self._tip_win.withdraw()
                 self._tip_win.overrideredirect(True)
                 try:
                     self._tip_win.attributes("-topmost", True)
@@ -880,7 +1159,7 @@ class MiniTrackerWindow(tk.Toplevel):
         self._flash_on = not self._flash_on
         for b in list(self._badges):
             try:
-                b.config(fg=AMBER if self._flash_on else "#7A5208")
+                b.config(fg=AMBER if self._flash_on else "#B47B17")
             except tk.TclError:
                 pass
         if self.winfo_exists():
@@ -922,6 +1201,7 @@ class MiniTrackerWindow(tk.Toplevel):
                 self.attributes("-topmost", True)
             except tk.TclError:
                 pass
+            self._last_autosize_sig = None
             self.refresh()
             st = self._state()
             if not self._placed or st.get("pos_x") is None or st.get("pos_y") is None:
@@ -946,6 +1226,7 @@ class MiniTrackerWindow(tk.Toplevel):
 
         def _apply(**kw):
             self._empty_by_deletion = False
+            self._last_state_ebd = False
             kw["empty_by_deletion"] = False
             self._save(**kw)
             self.refresh()
@@ -1008,6 +1289,7 @@ class MiniTrackerWindow(tk.Toplevel):
             except tk.TclError:
                 pass
             self._rendered_sig = None
+            self._last_autosize_sig = None
             if not self._privacy_hidden:
                 self.refresh()
 
@@ -1051,9 +1333,14 @@ class MiniTrackerSettingsDialog(tk.Toplevel):
     def __init__(self, parent, state, get_rows, on_apply, *,
                  title: str = "Mini Tracker Filter", align: str = "bottom", alpha: float = 0.95):
         super().__init__(parent, bg=BG)
+        try:
+            self.withdraw()
+        except tk.TclError:
+            pass
         self._on_apply = on_apply
         self._drag = None
         self._alpha = max(0.5, min(1.0, float(alpha)))
+        self._empty_by_deletion = bool((state or {}).get("empty_by_deletion", False))
         self.overrideredirect(True)
         try:
             self.attributes("-topmost", True)
@@ -1078,8 +1365,13 @@ class MiniTrackerSettingsDialog(tk.Toplevel):
         hdr.pack_propagate(False)
         title_lbl = tk.Label(hdr, text=title, font=FONT_UI, bg=BG2, fg=FG)
         title_lbl.pack(side="left", padx=(8, 0))
-        close_btn = tk.Label(hdr, text="✕", font=FONT_ICON, bg=BG2, fg=MUTED,
+        ico_x = get_icon("x", tone="muted", size=12, master=self)
+        ico_x_hov = get_icon("x", tone="white", size=12, master=self)
+        close_btn = tk.Label(hdr, text="", image=ico_x, bg=BG2, fg=MUTED,
                              cursor="hand2", padx=7)
+        close_btn._icon_ref = ico_x
+        close_btn._icon_hover_ref = ico_x_hov
+        close_btn._base_fg = MUTED
         close_btn.pack(side="right", fill="y")
         _bind_icon_button(close_btn, self.destroy)
         self.close_btn = close_btn
@@ -1132,11 +1424,11 @@ class MiniTrackerSettingsDialog(tk.Toplevel):
         btns = tk.Frame(card, bg=BG)
         btns.pack(fill="x", padx=10, pady=(6, 10))
         PillButton(btns, "Done", self.destroy, parent_bg=BG,
-                   fill=ACCENT, fg="#FFFFFF", outline=ACCENT, hover="#2563EB").pack(side="right", padx=3)
+                   fill=ACCENT_BTN, fg="#FFFFFF", outline=ACCENT, hover=ACCENT_BTN_HOVER).pack(side="right", padx=3)
         PillButton(btns, "Clear", self._clear, parent_bg=BG,
-                   fill=BTN, fg=FG, outline=BORDER).pack(side="right", padx=3)
+                   fill=BTN, fg=FG, outline=BORDER, hover=SURFACE_HOVER).pack(side="right", padx=3)
         PillButton(btns, "All", self._select_all, parent_bg=BG,
-                   fill=BTN, fg=FG, outline=BORDER).pack(side="right", padx=3)
+                   fill=BTN, fg=FG, outline=BORDER, hover=SURFACE_HOVER).pack(side="right", padx=3)
 
         self.update_idletasks()
         w = self.winfo_reqwidth()
@@ -1158,6 +1450,10 @@ class MiniTrackerSettingsDialog(tk.Toplevel):
             y0 = max(t, parent.winfo_y() + parent.winfo_height() - h)
         x0, y0 = _clamp_to_work_area(x0, y0, w, h)
         self.geometry(f"{w}x{h}+{x0}+{y0}")
+        try:
+            self.deiconify()
+        except tk.TclError:
+            pass
         self._update_overflow_indicators()
         self.bind("<Escape>", lambda e: self.destroy())
         self.focus_force()
@@ -1173,6 +1469,11 @@ class MiniTrackerSettingsDialog(tk.Toplevel):
 
     def _update_overflow_indicators(self):
         overflow = self._content_h > self._list_viewport_h()
+        if not overflow:
+            try:
+                self.list_canvas.yview_moveto(0)
+            except tk.TclError:
+                pass
         try:
             cw = max(230, self.list_canvas.winfo_width() or int(self.list_canvas.cget("width")))
             self.list_canvas.itemconfig(self._inner_win, width=cw - (INDICATOR_W if overflow else 0))
@@ -1221,6 +1522,9 @@ class MiniTrackerSettingsDialog(tk.Toplevel):
         if sig == self._row_sig:
             return
         sel = {s for s, v in self.vars.items() if v.get()}
+        avail = {r.get("symbol") for r in rows}
+        if sel and not (sel & avail):
+            self._empty_by_deletion = True
         self._populate_rows(rows, sel)
         self.update_idletasks()
         x0, y0 = self.winfo_x(), self.winfo_y()
@@ -1261,7 +1565,7 @@ class MiniTrackerSettingsDialog(tk.Toplevel):
                 fill=ACCENT if on else BTN,
                 fg="#FFFFFF" if on else MUTED,
                 outline=ACCENT if on else BORDER,
-                hover="#2563EB" if on else "#4B4B4B",
+                hover=ACCENT_BTN_HOVER if on else SURFACE_HOVER,
             )
         if apply:
             self._push()
@@ -1271,6 +1575,8 @@ class MiniTrackerSettingsDialog(tk.Toplevel):
         total = len(self.vars)
         if total == 0:
             self.count_lbl.config(text="0 stocks in watchlist")
+        elif n == 0 and self._empty_by_deletion:
+            self.count_lbl.config(text="0 shown — selected stock removed (click Clear to show all)")
         elif n == 0:
             self.count_lbl.config(text=f"0 of {total} selected (Clear = show all)")
         else:
@@ -1290,6 +1596,7 @@ class MiniTrackerSettingsDialog(tk.Toplevel):
         self._push()
 
     def _push(self):
+        self._empty_by_deletion = False
         self._update_count()
         self._on_apply(category_filter=self.cat.get(),
                        selected_symbols=[s for s, v in self.vars.items() if v.get()])

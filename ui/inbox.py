@@ -1,4 +1,4 @@
-"""Unacknowledged Alerts Inbox UI (Item 6.1): clean dark-card panel and dialog wrapper."""
+"""Unacknowledged Alerts Inbox UI (Item 6.1): Command Bento panel and dialog wrapper."""
 from __future__ import annotations
 
 import tkinter as tk
@@ -11,22 +11,63 @@ from models import ValidationError
 from positions import q2
 from ui.common import (
     ACCENT,
+    ACCENT_PILL_BG,
+    ACCENT_PILL_BORDER,
     AMBER,
-    BG,
-    BG2,
-    BTN,
+    AMBER_PILL_BG,
+    AMBER_PILL_BORDER,
+    AMBER_SOLID,
+    BORDER,
+    BORDER_CTRL,
     DIM,
     FG,
-    FONT,
+    FG_SECONDARY,
+    FG_WHITE,
+    FONT_B,
+    FONT_SM,
+    FONT_SM_B,
+    FONT_XS_B,
     GREEN,
+    GREEN_PILL_BG,
+    GREEN_PILL_BORDER,
     MUTED,
-    PRIO_COLORS,
     RED,
-    button,
+    RED_PILL_BG,
+    RED_PILL_BORDER,
+    RED_SOLID,
+    SURFACE_CARD,
+    SURFACE_CTRL,
+    SURFACE_DOCK,
+    SURFACE_HOVER,
+    SURFACE_SHELL,
+    badge_label,
+    divider,
     label,
+    mono_font,
+    pill_button,
     set_transient_if_mapped,
 )
 from ui.editor import place_near_widget
+from ui.icons import get_icon
+
+_PRIO_RAIL = {
+    "HIGH": RED_SOLID,
+    "MEDIUM": AMBER_SOLID,
+    "LOW": ACCENT,
+    "CUSTOM": ACCENT,
+}
+
+_PRIO_TONE = {
+    "HIGH": "high",
+    "MEDIUM": "medium",
+    "LOW": "low",
+    "CUSTOM": "accent",
+}
+
+
+def _strip_back_arrow(text: str) -> str:
+    cleaned = str(text or "").lstrip("←").strip()
+    return cleaned or "Back"
 
 
 def _fmt_price(raw) -> str:
@@ -66,7 +107,7 @@ def _format_price_line(rec: dict) -> str:
 
 
 class AlertInboxPanel(tk.Frame):
-    """Compact, scrollable dark-themed Inbox panel showing unacknowledged live & offline alerts."""
+    """Compact, scrollable Command Bento Inbox panel showing unacknowledged live & offline alerts."""
 
     def __init__(
         self,
@@ -80,7 +121,7 @@ class AlertInboxPanel(tk.Frame):
         back_label: str = "← Stocks",
         show_header_back: bool = True,
     ):
-        super().__init__(parent, bg=BG)
+        super().__init__(parent, bg=SURFACE_SHELL)
         self.ctrl = ctrl
         self._on_edit_rule = on_edit_rule
         self._on_change = on_change
@@ -90,32 +131,118 @@ class AlertInboxPanel(tk.Frame):
         self.cards: list[dict] = []
         self._price_refresh_job: Optional[str] = None
         self._refresh_target: Optional[Callable[[], None]] = None
+        self._last_render_key: Optional[tuple] = None
         self.btn_back: Optional[tk.Button] = None
+        self._icon_refs: list[tk.PhotoImage] = []
 
-        top = tk.Frame(self, bg=BG)
-        top.pack(fill="x", padx=12, pady=(12, 8))
+        self._ico_back = get_icon("arrow_left", tone="secondary", size=12, master=self)
+        self._ico_bell = get_icon("bell", tone="amber", size=14, master=self)
+        self._ico_ack_green = get_icon("check", tone="green", size=12, master=self)
+        self._ico_ack_dim = get_icon("check", tone="dim", size=12, master=self)
+        self._ico_ack_card = get_icon("check", tone="secondary", size=12, master=self)
+        self._ico_check_empty = get_icon("check", tone="green", size=14, master=self)
+        self._ico_rearm = get_icon("rotate_ccw", tone="white", size=12, master=self)
+        self._ico_chart = get_icon("external_link", tone="secondary", size=12, master=self)
+        self._ico_edit = get_icon("pencil", tone="secondary", size=12, master=self)
+        self._icon_refs.extend([
+            self._ico_back,
+            self._ico_bell,
+            self._ico_ack_green,
+            self._ico_ack_dim,
+            self._ico_ack_card,
+            self._ico_check_empty,
+            self._ico_rearm,
+            self._ico_chart,
+            self._ico_edit,
+        ])
+
+        # ---- Header Dock ----
+        hdr = tk.Frame(self, bg=SURFACE_DOCK, padx=12, pady=9)
+        hdr.pack(fill="x")
         if self._show_header_back:
-            self.btn_back = button(top, back_label, self._close, bg=BTN)
-            self.btn_back.pack(side="left", padx=(0, 8))
-            label(top, "🔔 Alerts Inbox", fg=FG, bold=True, bg=BG).pack(side="left")
-            self.lbl_summary = label(top, "", fg=MUTED, bg=BG)
-            self.lbl_summary.pack(side="left", padx=(10, 0))
-            self.btn_ack_all = button(top, "✓ Acknowledge All", self._ack_all, bg="#166534")
+            self.btn_back = pill_button(
+                hdr,
+                _strip_back_arrow(back_label),
+                self._close,
+                image=self._ico_back,
+                padx=8,
+                pady=3,
+                font=FONT_SM_B,
+            )
+            self.btn_back.pack(side="left", padx=(0, 10))
+            bell_lbl = tk.Label(hdr, image=self._ico_bell, bg=SURFACE_DOCK, bd=0)
+            bell_lbl._icon_ref = self._ico_bell
+            bell_lbl.pack(side="left", padx=(0, 5))
+            label(hdr, "Alerts Inbox", fg=FG, bold=True, bg=SURFACE_DOCK, font=FONT_B).pack(side="left")
+            self.lbl_summary = badge_label(hdr, "", tone="amber", font=FONT_XS_B, padx=7, pady=2)
+            self.lbl_summary.pack(side="left", padx=(8, 0))
+            self.btn_ack_all = pill_button(
+                hdr,
+                "Acknowledge All",
+                self._ack_all,
+                image=self._ico_ack_green,
+                padx=10,
+                pady=3,
+                font=FONT_SM_B,
+            )
             self.btn_ack_all.pack(side="right")
         else:
-            label(top, "🔔 Alerts Inbox", fg=FG, bold=True, bg=BG).pack(side="left")
-            self.lbl_summary = label(top, "", fg=MUTED, bg=BG)
-            self.lbl_summary.pack(side="left", padx=(10, 0))
-            button(top, "Close", self._close, bg=BTN).pack(side="right")
-            self.btn_ack_all = button(top, "✓ Acknowledge All", self._ack_all, bg="#166534")
+            bell_lbl = tk.Label(hdr, image=self._ico_bell, bg=SURFACE_DOCK, bd=0)
+            bell_lbl._icon_ref = self._ico_bell
+            bell_lbl.pack(side="left", padx=(0, 5))
+            label(hdr, "Alerts Inbox", fg=FG, bold=True, bg=SURFACE_DOCK, font=FONT_B).pack(side="left")
+            self.lbl_summary = badge_label(hdr, "", tone="amber", font=FONT_XS_B, padx=7, pady=2)
+            self.lbl_summary.pack(side="left", padx=(8, 0))
+            pill_button(hdr, "Close", self._close, padx=10, pady=3, font=FONT_SM_B).pack(side="right")
+            self.btn_ack_all = pill_button(
+                hdr,
+                "Acknowledge All",
+                self._ack_all,
+                image=self._ico_ack_green,
+                padx=10,
+                pady=3,
+                font=FONT_SM_B,
+            )
             self.btn_ack_all.pack(side="right", padx=(0, 8))
 
-        self.wrap = tk.Frame(self, bg=BG)
-        self.wrap.pack(fill="both", expand=True, padx=12, pady=(0, 12))
-        self.canvas = tk.Canvas(self.wrap, bg=BG, highlightthickness=0, bd=0, width=540, height=300)
-        self.sb = tk.Scrollbar(self.wrap, orient="vertical", command=self.canvas.yview)
+        self._ack_all_enabled = True
+        self._bind_ack_all_hover()
+
+        divider(self, color=BORDER).pack(fill="x")
+
+        # ---- Inline Error Strip (hidden unless an action fails) ----
+        self.lbl_error = tk.Label(
+            self,
+            text="",
+            bg=RED_PILL_BG,
+            fg=RED,
+            font=FONT_SM,
+            anchor="w",
+            justify="left",
+            padx=12,
+            pady=5,
+            wraplength=520,
+            highlightthickness=1,
+            highlightbackground=RED_PILL_BORDER,
+            highlightcolor=RED_PILL_BORDER,
+        )
+
+        # ---- Scrollable Body ----
+        self.wrap = tk.Frame(self, bg=SURFACE_SHELL)
+        self.wrap.pack(fill="both", expand=True, padx=12, pady=10)
+        self.canvas = tk.Canvas(self.wrap, bg=SURFACE_SHELL, highlightthickness=0, bd=0, width=540, height=300)
+        self.sb = tk.Scrollbar(
+            self.wrap,
+            orient="vertical",
+            command=self.canvas.yview,
+            bg=SURFACE_CTRL,
+            troughcolor=SURFACE_SHELL,
+            activebackground=SURFACE_HOVER,
+            highlightthickness=0,
+            bd=0,
+        )
         self.canvas.configure(yscrollcommand=self.sb.set)
-        self.inner = tk.Frame(self.canvas, bg=BG)
+        self.inner = tk.Frame(self.canvas, bg=SURFACE_SHELL)
         self._win_id = self.canvas.create_window((0, 0), window=self.inner, anchor="nw")
         self.canvas.pack(side="left", fill="both", expand=True)
 
@@ -125,6 +252,51 @@ class AlertInboxPanel(tk.Frame):
         self.bind("<Destroy>", self._on_destroy, add="+")
 
         self.refresh()
+
+    def _bind_ack_all_hover(self) -> None:
+        btn = self.btn_ack_all
+
+        def _enter(_e=None):
+            if self._ack_all_enabled:
+                try:
+                    btn.config(bg="#17382A", fg=FG_WHITE)
+                except tk.TclError:
+                    pass
+
+        def _leave(_e=None):
+            self._apply_ack_all_style(self._ack_all_enabled)
+
+        btn.bind("<Enter>", _enter)
+        btn.bind("<Leave>", _leave)
+
+    def _apply_ack_all_style(self, enabled: bool) -> None:
+        self._ack_all_enabled = bool(enabled)
+        try:
+            if enabled:
+                self.btn_ack_all.config(
+                    state="normal",
+                    bg=GREEN_PILL_BG,
+                    fg=GREEN,
+                    activebackground="#17382A",
+                    activeforeground=FG_WHITE,
+                    highlightbackground=GREEN_PILL_BORDER,
+                    highlightcolor=GREEN_PILL_BORDER,
+                    image=self._ico_ack_green,
+                )
+                self.btn_ack_all._icon_ref = self._ico_ack_green
+            else:
+                self.btn_ack_all.config(
+                    state="disabled",
+                    bg=SURFACE_CTRL,
+                    fg=DIM,
+                    disabledforeground=DIM,
+                    highlightbackground=BORDER_CTRL,
+                    highlightcolor=BORDER_CTRL,
+                    image=self._ico_ack_dim,
+                )
+                self.btn_ack_all._icon_ref = self._ico_ack_dim
+        except tk.TclError:
+            pass
 
     def _on_destroy(self, e) -> None:
         if e.widget is self:
@@ -153,15 +325,25 @@ class AlertInboxPanel(tk.Frame):
                     cw = int(self.canvas.cget("width"))
             except Exception:
                 cw = 540
-        wrap = max(240, int(cw) - 36)
+        wrap = max(240, int(cw) - 44)
+        title_wrap = max(140, int(cw) - 210)
+        err_lbl = getattr(self, "lbl_error", None)
+        if err_lbl is not None:
+            try:
+                err_wrap = max(220, int(cw) - 24)
+                if err_lbl.winfo_exists() and int(float(err_lbl.cget("wraplength"))) != err_wrap:
+                    err_lbl.config(wraplength=err_wrap)
+            except tk.TclError:
+                pass
         for card_info in self.cards:
-            lbl = card_info.get("cond_lbl")
-            if lbl is not None:
-                try:
-                    if lbl.winfo_exists() and int(float(lbl.cget("wraplength"))) != wrap:
-                        lbl.config(wraplength=wrap)
-                except tk.TclError:
-                    pass
+            for key, target_w in (("cond_lbl", wrap), ("price_lbl", wrap), ("title_lbl", title_wrap)):
+                lbl = card_info.get(key)
+                if lbl is not None:
+                    try:
+                        if lbl.winfo_exists() and int(float(lbl.cget("wraplength"))) != target_w:
+                            lbl.config(wraplength=target_w)
+                    except tk.TclError:
+                        pass
 
     def _sync_scrollregion(self) -> None:
         if not self.winfo_exists():
@@ -244,13 +426,37 @@ class AlertInboxPanel(tk.Frame):
         else:
             self.refresh()
 
+    def _show_error(self, message: str) -> None:
+        if not self.winfo_exists():
+            return
+        try:
+            self.lbl_error.config(text=message)
+            if not self.lbl_error.winfo_manager():
+                self.lbl_error.pack(fill="x", before=self.wrap)
+        except tk.TclError:
+            pass
+
+    def _clear_error(self) -> None:
+        if not self.winfo_exists():
+            return
+        try:
+            self.lbl_error.config(text="")
+            if self.lbl_error.winfo_manager():
+                self.lbl_error.pack_forget()
+        except tk.TclError:
+            pass
+
     def _ack_one(self, event_id: str) -> None:
         if self.ctrl.acknowledge_alert(event_id):
+            self._clear_error()
+            self._last_render_key = None
             self._do_refresh()
             self._notify_parent()
 
     def _ack_all(self) -> None:
         if self.ctrl.acknowledge_all_alerts("all"):
+            self._clear_error()
+            self._last_render_key = None
             self._do_refresh()
             self._notify_parent()
 
@@ -258,9 +464,10 @@ class AlertInboxPanel(tk.Frame):
         try:
             self.ctrl.rearm_alert(symbol, alert_id)
         except (ValidationError, ValueError, OSError) as exc:
-            if self.winfo_exists():
-                self.lbl_summary.config(text=str(exc) or "Could not re-arm alert.", fg=RED)
+            self._show_error(str(exc) or "Could not re-arm alert.")
             return
+        self._clear_error()
+        self._last_render_key = None
         self._do_refresh()
         self._notify_parent()
 
@@ -280,6 +487,7 @@ class AlertInboxPanel(tk.Frame):
         cur_ids = [c.get("event_id") for c in self.cards]
         new_ids = [r.get("event_id") for r in records]
         if cur_ids != new_ids:
+            self._last_render_key = None
             self._do_refresh()
             return
         by_id = {r.get("event_id"): r for r in records if r.get("event_id")}
@@ -294,6 +502,7 @@ class AlertInboxPanel(tk.Frame):
                 or bool(rec.get("can_rearm")) != bool(old_rec.get("can_rearm"))
                 or bool(rec.get("rule_exists")) != bool(old_rec.get("rule_exists"))
             ):
+                self._last_render_key = None
                 self._do_refresh()
                 return
             card_info["rec"] = rec
@@ -315,37 +524,96 @@ class AlertInboxPanel(tk.Frame):
         records = self.ctrl.unacked_alerts("all")
         total = len(records)
 
-        self.lbl_summary.config(
-            text=f"{total} unacknowledged" if total > 0 else "All caught up",
-            fg=AMBER if total > 0 else GREEN,
-        )
         if total > 0:
-            self.btn_ack_all.config(state="normal", bg="#166534", fg=FG)
+            self.lbl_summary.config(
+                text=f"{total} unread",
+                fg=AMBER,
+                bg=AMBER_PILL_BG,
+                highlightbackground=AMBER_PILL_BORDER,
+                highlightcolor=AMBER_PILL_BORDER,
+            )
+            self._apply_ack_all_style(True)
         else:
-            self.btn_ack_all.config(state="disabled", bg=BG2, fg=DIM)
+            self.lbl_summary.config(
+                text="All caught up",
+                fg=GREEN,
+                bg=GREEN_PILL_BG,
+                highlightbackground=GREEN_PILL_BORDER,
+                highlightcolor=GREEN_PILL_BORDER,
+            )
+            self._apply_ack_all_style(False)
+
+        render_key = tuple(
+            (
+                r.get("event_id"),
+                r.get("alert_status"),
+                bool(r.get("can_rearm")),
+                bool(r.get("rule_exists")),
+                bool(r.get("offline")),
+                r.get("priority"),
+                r.get("condition") or r.get("operator"),
+                str(r.get("trigger_price")),
+                str(r.get("peak_price")),
+                r.get("name"),
+                r.get("session"),
+            )
+            for r in records
+        )
+        if (
+            self._last_render_key == render_key
+            and self.inner.winfo_children()
+            and (not records or len(self.cards) == len(records))
+        ):
+            by_id = {r.get("event_id"): r for r in records if r.get("event_id")}
+            for card_info in self.cards:
+                rec = by_id.get(card_info.get("event_id"))
+                if rec is None:
+                    continue
+                card_info["rec"] = rec
+                lbl = card_info.get("price_lbl")
+                if lbl is not None:
+                    try:
+                        if lbl.winfo_exists():
+                            lbl.config(text=_format_price_line(rec))
+                    except tk.TclError:
+                        pass
+            return
+        self._last_render_key = render_key
 
         for child in list(self.inner.winfo_children()):
             child.destroy()
         self.cards.clear()
 
         if not records:
-            empty = tk.Frame(self.inner, bg=BG2, highlightbackground="#383838", highlightthickness=1)
-            empty.pack(fill="x", padx=2, pady=8)
+            empty = tk.Frame(
+                self.inner,
+                bg=SURFACE_CARD,
+                highlightbackground=BORDER,
+                highlightthickness=1,
+            )
+            empty.pack(fill="x", padx=2, pady=12)
+            erow = tk.Frame(empty, bg=SURFACE_CARD)
+            erow.pack(anchor="w", padx=16, pady=(16, 4))
+            chk_lbl = tk.Label(erow, image=self._ico_check_empty, bg=SURFACE_CARD, bd=0)
+            chk_lbl._icon_ref = self._ico_check_empty
+            chk_lbl.pack(side="left", padx=(0, 7))
             label(
-                empty,
-                "✓ All caught up — no unacknowledged alerts.",
+                erow,
+                "All caught up — no unacknowledged alerts.",
                 fg=GREEN,
                 bold=True,
-                bg=BG2,
-            ).pack(anchor="w", padx=14, pady=(12, 4))
+                bg=SURFACE_CARD,
+                font=FONT_B,
+            ).pack(side="left")
             label(
                 empty,
                 "Missed live pop-ups and offline laptop-closed alerts appear here.",
                 fg=MUTED,
-                bg=BG2,
+                bg=SURFACE_CARD,
+                font=FONT_SM,
                 wraplength=490,
                 justify="left",
-            ).pack(anchor="w", padx=14, pady=(0, 12))
+            ).pack(anchor="w", padx=16, pady=(0, 16))
             self._sync_scrollregion()
             return
 
@@ -359,7 +627,7 @@ class AlertInboxPanel(tk.Frame):
                 pass
 
     def _build_card(self, rec: dict) -> None:
-        prio = rec.get("priority", "MEDIUM")
+        prio = str(rec.get("priority", "MEDIUM") or "MEDIUM").upper()
         is_off = bool(rec.get("offline"))
         sym = rec.get("symbol", "")
         aid = rec.get("alert_id", "")
@@ -367,82 +635,145 @@ class AlertInboxPanel(tk.Frame):
 
         card = tk.Frame(
             self.inner,
-            bg=BG2,
-            highlightbackground="#444444",
+            bg=SURFACE_CARD,
+            highlightbackground=BORDER,
             highlightthickness=1,
+            bd=0,
         )
         card.pack(fill="x", padx=2, pady=4)
 
-        head = tk.Frame(card, bg=BG2)
-        head.pack(fill="x", padx=10, pady=(8, 4))
+        # 4px semantic left rail (RED_SOLID HIGH, AMBER_SOLID MEDIUM, ACCENT CUSTOM/LOW)
+        rail_col = _PRIO_RAIL.get(prio, ACCENT)
+        tk.Frame(card, bg=rail_col, width=4, bd=0, highlightthickness=0).pack(side="left", fill="y")
 
-        prio_bg = PRIO_COLORS.get(prio, "#374151")
-        tk.Label(
+        body = tk.Frame(card, bg=SURFACE_CARD)
+        body.pack(side="left", fill="both", expand=True)
+
+        head = tk.Frame(body, bg=SURFACE_CARD)
+        head.pack(fill="x", padx=11, pady=(9, 4))
+
+        badge_label(
             head,
-            text=f" {prio} ",
-            bg=prio_bg,
-            fg=FG,
-            font=("Segoe UI", 8, "bold"),
-            padx=4,
+            prio,
+            tone=_PRIO_TONE.get(prio, "accent"),
+            font=FONT_XS_B,
+            padx=6,
             pady=1,
         ).pack(side="left")
 
         title = sym if not rec.get("name") else f"{sym} · {rec['name']}"
         sess = f" · {rec['session']}" if rec.get("session") else ""
         t_lbl = _fmt_trigger_time(rec.get("trigger_time", "")) + sess
-        tk.Label(head, text=t_lbl, bg=BG2, fg=MUTED, font=FONT).pack(side="right", padx=(8, 0))
+        tk.Label(
+            head,
+            text=t_lbl,
+            bg=SURFACE_CARD,
+            fg=MUTED,
+            font=mono_font(8, master=self),
+        ).pack(side="right", padx=(8, 0))
 
         if is_off:
-            tk.Label(
+            badge_label(
                 head,
-                text=" Offline ",
-                bg="#1E3A8A",
-                fg="#93C5FD",
-                font=("Segoe UI", 8, "bold"),
-                padx=4,
+                "Offline",
+                tone="accent",
+                bg=ACCENT_PILL_BG,
+                border=ACCENT_PILL_BORDER,
+                font=FONT_XS_B,
+                padx=6,
                 pady=1,
             ).pack(side="right", padx=(6, 0))
 
-        title_lbl = label(head, title, fg=FG, bold=True, bg=BG2)
+        title_lbl = label(head, title, fg=FG, bold=True, bg=SURFACE_CARD, font=FONT_B, wraplength=320, justify="left")
         title_lbl.pack(side="left", fill="x", expand=True, padx=(8, 6))
 
         cond = rec.get("condition") or rec.get("operator") or ""
         status_txt = rec.get("alert_status", "")
         cond_line = f"{cond}   [{status_txt}]" if status_txt and status_txt != "Active" else cond
-        cond_lbl = label(card, cond_line, fg=FG, bg=BG2, wraplength=500, justify="left")
-        cond_lbl.pack(fill="x", padx=10, pady=(0, 4))
+        cond_lbl = label(
+            body,
+            cond_line,
+            fg=FG_SECONDARY,
+            bg=SURFACE_CARD,
+            font=FONT_SM,
+            wraplength=490,
+            justify="left",
+        )
+        cond_lbl.pack(fill="x", padx=11, pady=(0, 4))
 
-        prow = tk.Frame(card, bg=BG2)
-        prow.pack(fill="x", padx=10, pady=(0, 4))
-        price_lbl = label(prow, _format_price_line(rec), fg=MUTED, bg=BG2)
+        prow = tk.Frame(body, bg=SURFACE_CARD)
+        prow.pack(fill="x", padx=11, pady=(0, 6))
+        price_lbl = label(
+            prow,
+            _format_price_line(rec),
+            fg=MUTED,
+            bg=SURFACE_CARD,
+            font=mono_font(9, master=self),
+            wraplength=490,
+            justify="left",
+        )
         price_lbl.pack(side="left", fill="x", expand=True)
 
-        foot = tk.Frame(card, bg=BG2)
-        foot.pack(fill="x", padx=10, pady=(0, 8))
+        foot = tk.Frame(body, bg=SURFACE_CARD)
+        foot.pack(fill="x", padx=11, pady=(0, 9))
 
         btns: dict[str, tk.Button] = {}
-        b_ack = button(foot, "✓ Ack", lambda e=eid: self._ack_one(e), bg=BTN)
+        b_ack = pill_button(
+            foot,
+            "Ack",
+            lambda e=eid: self._ack_one(e),
+            image=self._ico_ack_card,
+            padx=9,
+            pady=3,
+            font=FONT_SM_B,
+        )
         b_ack.pack(side="right")
         btns["ack"] = b_ack
 
         if rec.get("rule_exists") and callable(self._on_edit_rule):
-            b_edit = button(foot, "Edit", lambda s=sym, a=aid: self._edit_rule(s, a), bg=BTN)
+            b_edit = pill_button(
+                foot,
+                "Edit",
+                lambda s=sym, a=aid: self._edit_rule(s, a),
+                image=self._ico_edit,
+                padx=9,
+                pady=3,
+                font=FONT_SM_B,
+            )
             b_edit.pack(side="right", padx=(0, 6))
             btns["edit"] = b_edit
 
         if rec.get("can_rearm"):
-            b_rearm = button(foot, "↻ Re-arm", lambda s=sym, a=aid: self._rearm(s, a), bg=ACCENT)
+            b_rearm = pill_button(
+                foot,
+                "Re-arm",
+                lambda s=sym, a=aid: self._rearm(s, a),
+                primary=True,
+                image=self._ico_rearm,
+                padx=9,
+                pady=3,
+                font=FONT_SM_B,
+            )
             b_rearm.pack(side="right", padx=(0, 6))
             btns["rearm"] = b_rearm
 
         if sym and callable(self._on_open_chart):
-            b_chart = button(foot, "Chart ↗", lambda s=sym: self._open_chart(s), bg=BTN)
+            b_chart = pill_button(
+                foot,
+                "Chart",
+                lambda s=sym: self._open_chart(s),
+                image=self._ico_chart,
+                padx=9,
+                pady=3,
+                font=FONT_SM_B,
+            )
             b_chart.pack(side="right", padx=(0, 6))
             btns["chart"] = b_chart
 
         self.cards.append({
             "event_id": eid,
             "frame": card,
+            "title_lbl": title_lbl,
             "cond_lbl": cond_lbl,
             "price_lbl": price_lbl,
             "buttons": btns,
@@ -462,10 +793,10 @@ class AlertInboxDialog(tk.Toplevel):
         place_anchor=None,
         on_open_chart: Optional[Callable[[str], None]] = None,
     ):
-        super().__init__(parent, bg=BG)
+        super().__init__(parent, bg=SURFACE_SHELL)
         self._closing = False
         self.title("Alerts Inbox — Unacknowledged")
-        self.configure(bg=BG)
+        self.configure(bg=SURFACE_SHELL)
         set_transient_if_mapped(self, parent)
         try:
             self.attributes("-topmost", True)
@@ -513,6 +844,10 @@ class AlertInboxDialog(tk.Toplevel):
     @property
     def lbl_summary(self):
         return self.panel.lbl_summary
+
+    @property
+    def lbl_error(self):
+        return self.panel.lbl_error
 
     @property
     def btn_ack_all(self):

@@ -117,7 +117,8 @@ def test_all_six_screens_open_in_widget_without_extra_toplevels(tmp_path):
         root.update_idletasks()
         assert _stack_kinds(view) == ["inbox"]
         assert isinstance(view.inbox_dlg, AlertInboxPanel)
-        assert view.inbox_dlg.btn_back.cget("text") == "← Stocks"
+        assert view.inbox_dlg.btn_back.cget("text") == "Stocks"
+        assert str(view.inbox_dlg.btn_back.cget("image")) != ""
         assert set(_toplevel_children(root)) == base_tops
         view.inbox_dlg._close()
         assert _stack_kinds(view) == []
@@ -310,7 +311,8 @@ def test_inbox_from_edit_mode_and_edit_card_opens_alert_editor(tmp_path):
         view.panel.btn_alerts.invoke()
         root.update_idletasks()
         assert _stack_kinds(view) == ["edit", "inbox"]
-        assert view.inbox_dlg.btn_back.cget("text") == "← Edit Mode"
+        assert view.inbox_dlg.btn_back.cget("text") == "Edit Mode"
+        assert str(view.inbox_dlg.btn_back.cget("image")) != ""
         assert len(view.inbox_dlg.cards) >= 1
 
         # Live quote update updates price label in-place
@@ -564,7 +566,8 @@ def test_open_alert_editor_same_alert_and_missing_alert_no_blank_window(tmp_path
         view.open_alert_inbox()
         root.update_idletasks()
         assert _stack_kinds(view) == ["edit", "alert_editor", "inbox"]
-        assert view.inbox_dlg.btn_back.cget("text") == "← Alert Editor"
+        assert view.inbox_dlg.btn_back.cget("text") == "Alert Editor"
+        assert str(view.inbox_dlg.btn_back.cget("image")) != ""
 
         view.open_alert_editor("AAPL", "repro-a1")
         root.update_idletasks()
@@ -579,7 +582,8 @@ def test_open_alert_editor_same_alert_and_missing_alert_no_blank_window(tmp_path
         view.open_alert_inbox()
         root.update_idletasks()
         assert _stack_kinds(view) == ["edit", "settings", "inbox"]
-        assert view.inbox_dlg.btn_back.cget("text") == "← Settings"
+        assert view.inbox_dlg.btn_back.cget("text") == "Settings"
+        assert str(view.inbox_dlg.btn_back.cget("image")) != ""
 
         view.open_alert_editor("AAPL", "repro-a1")
         root.update_idletasks()
@@ -741,7 +745,8 @@ def test_onboarding_dismissed_by_edit_calendar_and_inbox(tmp_path):
         root.update_idletasks()
         assert _stack_kinds(view) == ["inbox"]
         assert view._onboarding_dlg is None
-        assert view.inbox_dlg.btn_back.cget("text") == "← Stocks"
+        assert view.inbox_dlg.btn_back.cget("text") == "Stocks"
+        assert str(view.inbox_dlg.btn_back.cget("image")) != ""
         view.inbox_dlg._close()
         assert _stack_kinds(view) == []
 

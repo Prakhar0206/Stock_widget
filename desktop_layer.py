@@ -83,6 +83,51 @@ EnumDisplayMonitors = _proto(user32.EnumDisplayMonitors, wintypes.BOOL, wintypes
                              ctypes.POINTER(wintypes.RECT), MONITORENUMPROC, wintypes.LPARAM)
 GetSystemMetrics = _proto(user32.GetSystemMetrics, ctypes.c_int, ctypes.c_int)
 GetAsyncKeyState = _proto(user32.GetAsyncKeyState, wintypes.SHORT, ctypes.c_int)
+INPUT_KEYBOARD = 1
+
+
+class MOUSEINPUT(ctypes.Structure):
+    _fields_ = [
+        ("dx", wintypes.LONG),
+        ("dy", wintypes.LONG),
+        ("mouseData", wintypes.DWORD),
+        ("dwFlags", wintypes.DWORD),
+        ("time", wintypes.DWORD),
+        ("dwExtraInfo", ctypes.c_size_t),
+    ]
+
+
+class KEYBDINPUT(ctypes.Structure):
+    _fields_ = [
+        ("wVk", wintypes.WORD),
+        ("wScan", wintypes.WORD),
+        ("dwFlags", wintypes.DWORD),
+        ("time", wintypes.DWORD),
+        ("dwExtraInfo", ctypes.c_size_t),
+    ]
+
+
+class HARDWAREINPUT(ctypes.Structure):
+    _fields_ = [
+        ("uMsg", wintypes.DWORD),
+        ("wParamL", wintypes.WORD),
+        ("wParamH", wintypes.WORD),
+    ]
+
+
+class _INPUT_UNION(ctypes.Union):
+    _fields_ = [
+        ("mi", MOUSEINPUT),
+        ("ki", KEYBDINPUT),
+        ("hi", HARDWAREINPUT),
+    ]
+
+
+class INPUT(ctypes.Structure):
+    _fields_ = [("type", wintypes.DWORD), ("u", _INPUT_UNION)]
+
+
+SendInput = _proto(user32.SendInput, wintypes.UINT, wintypes.UINT, ctypes.POINTER(INPUT), ctypes.c_int)
 keybd_event = _proto(user32.keybd_event, None, wintypes.BYTE, wintypes.BYTE,
                      wintypes.DWORD, ctypes.c_size_t)
 SetWindowsHookExW = _proto(user32.SetWindowsHookExW, ctypes.c_void_p, ctypes.c_int,
@@ -121,6 +166,7 @@ SW_SHOWNOACTIVATE = 4
 WM_CLOSE, WM_ENDSESSION, WM_MOUSEACTIVATE, WM_WINDOWPOSCHANGING = 0x0010, 0x0016, 0x0021, 0x0046
 WM_SETTINGCHANGE, WM_DISPLAYCHANGE, WM_NCHITTEST = 0x001A, 0x007E, 0x0084
 WM_SYSCOMMAND, WM_QUIT = 0x0112, 0x0012
+WM_MASK_ALT = 0x8001
 PM_NOREMOVE = 0x0000
 WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP = 0x100, 0x101, 0x104, 0x105
 MA_NOACTIVATE, HTCLIENT = 3, 1
@@ -250,6 +296,9 @@ class HotkeyListener(threading.Thread):
             return
         # A message loop is required for low-level hooks to be called.
         while GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+            if msg.message == WM_MASK_ALT:
+                self._mask_alt()
+                continue
             TranslateMessage(ctypes.byref(msg))
             DispatchMessageW(ctypes.byref(msg))
         UnhookWindowsHookEx(hook)
@@ -266,6 +315,16 @@ class HotkeyListener(threading.Thread):
     def _mask_alt():
         # Injecting a dummy key stops "Alt tapped alone" from opening app menus
         # after we swallowed the W. (Same technique AutoHotkey uses.)
+        try:
+            inputs = (INPUT * 2)()
+            inputs[0].type = INPUT_KEYBOARD
+            inputs[0].u.ki = KEYBDINPUT(VK_MASK, 0, 0, 0, 0)
+            inputs[1].type = INPUT_KEYBOARD
+            inputs[1].u.ki = KEYBDINPUT(VK_MASK, 0, KEYEVENTF_KEYUP, 0, 0)
+            if SendInput(2, inputs, ctypes.sizeof(INPUT)) == 2:
+                return
+        except Exception:
+            pass
         keybd_event(VK_MASK, 0, 0, 0)
         keybd_event(VK_MASK, 0, KEYEVENTF_KEYUP, 0)
 
@@ -289,7 +348,10 @@ class HotkeyListener(threading.Thread):
                                 self._swallowing = True
                                 self._peek_key_down = True
                             if need_mask:
-                                self._mask_alt()
+                                if self._thread_id:
+                                    PostThreadMessageW(self._thread_id, WM_MASK_ALT, 0, 0)
+                                else:
+                                    self._mask_alt()
                             return 1                       # swallow
                         if not down:
                             swallowed = False
@@ -304,7 +366,10 @@ class HotkeyListener(threading.Thread):
                           and alt and ctrl and shift):
                         with self._state_lock:
                             self._quit_requested = True
-                        self._mask_alt()
+                        if self._thread_id:
+                            PostThreadMessageW(self._thread_id, WM_MASK_ALT, 0, 0)
+                        else:
+                            self._mask_alt()
                         return 1
         except Exception:
             pass
@@ -551,6 +616,8 @@ class DesktopLayer:
         self.raw_zorder = False       # bypass z-order rewriting (internal use)
         self.reposition_pending = False
         self.dpi_changed_pending = False
+        self.dragging = False
+        self._pending_dpi_rect = None
         self.on_dpi_change = None     # optional callback() invoked after WM_DPICHANGED
         self.on_session_end = None    # optional callback() invoked on WM_ENDSESSION
         self.wake_pending = False     # lock/unlock, resume, remote-desktop reconnect
@@ -756,6 +823,12 @@ class DesktopLayer:
         x, y = self._target_position()
         self._apply_geometry(x, y)
 
+    def set_dragging(self, active: bool) -> None:
+        """Track drag state so WM_DPICHANGED defers repositioning until the drag completes."""
+        self.dragging = bool(active)
+        if not self.dragging and self._pending_dpi_rect is not None:
+            self.reposition_pending = True
+
     def move_to(self, x: int, y: int) -> None:
         """Live-move the window during drag without persisting pos_x/pos_y yet."""
         if self.hwnd is None:
@@ -783,6 +856,8 @@ class DesktopLayer:
         clamped_x, clamped_y = fit_in_rect(ix, iy, self.width, self.height, area)
         self.look["pos_x"] = clamped_x
         self.look["pos_y"] = clamped_y
+        self._pending_dpi_rect = None
+        self.reposition_pending = False
         if self.hwnd is not None:
             self._reposition()
         return clamped_x, clamped_y
@@ -791,6 +866,8 @@ class DesktopLayer:
         """Clear any explicit position and snap back to the default anchor on the default monitor."""
         self.look["pos_x"] = None
         self.look["pos_y"] = None
+        self._pending_dpi_rect = None
+        self.reposition_pending = False
         idx = self._monitor_index()
         try:
             area = work_area(index=idx) if idx is not None else work_area()
@@ -816,9 +893,10 @@ class DesktopLayer:
             else:
                 ex &= ~WS_EX_TRANSPARENT                     # don't keep a stale click-through flag
         SetWindowLongW(self.hwnd, GWL_EXSTYLE, ex)
-        if not was_layered and (ex & WS_EX_LAYERED):
+        if not was_layered and (ex & WS_EX_LAYERED) and self.look.get("background_mode") != "transparent":
             # Tk drops WS_EX_LAYERED when alpha == 1.0 and no transparent colour;
             # a layered window needs attributes set or it is invisible.
+            # Do not call LWA_ALPHA alone in transparent mode or it clobbers Tk's colorkey.
             SetLayeredWindowAttributes(self.hwnd, 0, int(self._opacity() * 255), LWA_ALPHA)
         SetWindowPos(self.hwnd, 0, 0, 0, 0, 0,
                      SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED)
@@ -863,8 +941,18 @@ class DesktopLayer:
                 self.pending_hotkeys.append(int(wparam))
                 return 0
             elif msg == WM_DPICHANGED:
-                self.reposition_pending = True
+                if lparam:
+                    try:
+                        rect = wintypes.RECT.from_address(lparam)
+                        self._pending_dpi_rect = (
+                            int(rect.left), int(rect.top), int(rect.right), int(rect.bottom)
+                        )
+                    except Exception:
+                        self._pending_dpi_rect = None
                 self.dpi_changed_pending = True
+                if not self.dragging:
+                    self.reposition_pending = True
+                return 0
             elif msg == WM_DISPLAYCHANGE or (msg == WM_SETTINGCHANGE and wparam == SPI_SETWORKAREA):
                 self.reposition_pending = True
             elif msg == WM_WTSSESSION_CHANGE and wparam in (WTS_SESSION_UNLOCK, WTS_REMOTE_CONNECT, WTS_CONSOLE_CONNECT):
@@ -1133,14 +1221,28 @@ class DesktopLayer:
         if self._poll_elapsed >= ZORDER_CHECK_MS:
             self._poll_elapsed = 0
             if not self.interactive and (not self.hidden or self.peeking):
-                if self.dpi_changed_pending:
+                if self.dpi_changed_pending and not self.dragging:
                     self.dpi_changed_pending = False
                     if callable(self.on_dpi_change):
                         try:
                             self.on_dpi_change()
                         except Exception:
                             pass
-                if self.reposition_pending:
+                if self.reposition_pending and not self.dragging:
                     self.reposition_pending = False
-                    self._reposition()
+                    pending_rect = self._pending_dpi_rect
+                    self._pending_dpi_rect = None
+                    has_explicit_pos = (
+                        self.look.get("pos_x") is not None
+                        and self.look.get("pos_y") is not None
+                    )
+                    if (
+                        has_explicit_pos
+                        and pending_rect is not None
+                        and pending_rect[2] > pending_rect[0]
+                        and pending_rect[3] > pending_rect[1]
+                    ):
+                        self._apply_geometry(pending_rect[0], pending_rect[1])
+                    else:
+                        self._reposition()
                 self.enforce_zorder()

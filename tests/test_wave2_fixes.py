@@ -501,7 +501,8 @@ def test_h14_h15_m17_m18_m23_m24_m26_companions_and_settings(tmp_path, monkeypat
             assert card["buttons"]["chart"].winfo_width() >= 40
         monkeypatch.setattr(ctrl, "rearm_alert", lambda _s, _a: (_ for _ in ()).throw(OSError("disk full")))
         inbox._rearm("AAPL", "i1")
-        assert "disk full" in inbox.lbl_summary.cget("text")
+        assert "disk full" in inbox.lbl_error.cget("text")
+        assert "unread" in inbox.lbl_summary.cget("text")
         inbox.cards[0]["rec"]["alert_status"] = "StaleStatus"
         rebuilt = []
         orig_ref = inbox.refresh
@@ -546,14 +547,9 @@ def test_h14_h15_m17_m18_m23_m24_m26_companions_and_settings(tmp_path, monkeypat
         pop.show("AAPL", 200.0, 198.0, 202.0, 100, 100)
         assert pop.is_open is True
         assert pop._outside_click_job is not None
-        top_btns = [
-            w for parent in pop.win.winfo_children()
-            for sub in parent.winfo_children()
-            for w in sub.winfo_children()
-            if isinstance(w, tk.Button) and w.cget("text") == "✕"
-        ]
-        assert len(top_btns) == 1
-        top_btns[0].invoke()
+        assert pop._btn_close is not None
+        assert str(pop._btn_close.cget("image")) != ""
+        pop._btn_close.invoke()
         assert pop.is_open is False
         assert pop._outside_click_job is None
         pop.destroy()

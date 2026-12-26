@@ -71,18 +71,17 @@ def texts(canvas):
 def test_normal_view_draws_header_rows_and_fits(app):
     root, ctrl, view, layer, st, quits = app
     t = texts(view.canvas)
-    assert any(icon in t for icon in ("☀️", "🌙"))
+    assert view.canvas.find_withtag("status_sun_moon")
     assert any("IST" in s for s in t)
-    assert "AAPL" in t and "TTWO" in t and "207.50" in t
-    assert layer.fits and layer.fits[-1][0] > 300 and layer.fits[-1][1] > 60
+    assert "AAPL" in t and "TTWO" in t and any("207.50" in s for s in t)
+    assert layer.fits and layer.fits[-1][0] == 680 and layer.fits[-1][1] > 60
 
 
 def test_flash_highlights_row_then_clears(app):
     root, ctrl, view, layer, st, quits = app
     view.flash("AAPL", 80)
     assert "AAPL" in view.flashing()
-    rects = [i for i in view.canvas.find_all() if view.canvas.type(i) == "rectangle"]
-    assert len(rects) == 1
+    assert len(view.canvas.find_withtag("alert_flash_card")) == 1
     root.update(); root.after(200, root.quit); root.mainloop()
     assert "AAPL" not in view.flashing()
 
@@ -413,7 +412,7 @@ def test_privacy_hide_and_show_keeps_background_alerts_running(app):
     view.toggle_hidden()
     assert view.hidden is False
     assert layer_hidden_calls == [True, False]
-    assert "215.00" in texts(view.canvas)
+    assert any("215.00" in s for s in texts(view.canvas))
 
     # Entering edit mode while hidden automatically unhides first
     view.set_hidden(True)
@@ -440,18 +439,18 @@ def test_peek_while_hidden_refreshes_prices_and_hides_again_on_release(app):
     # Tick arrives while hidden -> canvas is stale until peek starts
     ctrl.on_ticks([tick("222.50", "AAPL", T0, 200)], T0)
     view.refresh()
-    assert "222.50" not in texts(view.canvas)
+    assert not any("222.50" in s for s in texts(view.canvas))
 
     # Hold Alt+W -> renders fresh 222.50, live ticks update to 224.00, while hidden stays True and Mini Tracker stays withdrawn
     layer.peeking = True
     layer.on_peek_change(True)
-    assert "222.50" in texts(view.canvas)
+    assert any("222.50" in s for s in texts(view.canvas))
     assert view.hidden is True
     assert view.mini.state() == "withdrawn"
 
     ctrl.on_ticks([tick("224.00", "AAPL", T0, 200)], T0)
     view.refresh()
-    assert "224.00" in texts(view.canvas)
+    assert any("224.00" in s for s in texts(view.canvas))
     assert view.mini.state() == "withdrawn"
 
     # Release Alt+W -> clears tooltip/pulse, stays hidden
@@ -464,7 +463,7 @@ def test_peek_while_hidden_refreshes_prices_and_hides_again_on_release(app):
 
     ctrl.on_ticks([tick("226.00", "AAPL", T0, 200)], T0)
     view.refresh()
-    assert "226.00" not in texts(view.canvas)
+    assert not any("226.00" in s for s in texts(view.canvas))
 
 
 def test_h12_alert_dialog_choice_cancel_never_saves_after_price_move(app):
@@ -619,7 +618,7 @@ def test_m16_edit_panel_refreshes_stock_editor_alerts_only_when_changed(app):
         for ch in row.winfo_children()
         if isinstance(ch, tk.Label)
     ]
-    assert "[Triggered]" in row_labels
+    assert "Triggered" in row_labels
     view.exit_edit(force=True)
 
 
@@ -787,17 +786,16 @@ def test_m20_refresh_skips_redundant_redraw_preserves_pulse_and_caps_height_and_
     assert deletes == []
     assert any("09:32 ET" in txt or "15:02" in txt or "20:32 IST" in txt for txt in texts(view.canvas))
 
-    # Nickname column is omitted from Main HUD (ticker-only); long names are capped cleanly in right-click popover
+    # Long nicknames are ellipsized cleanly in the Bento card and capped in right-click popover
     stk = ctrl.stock("AAPL")
     stk.nickname = "VeryLongAppleCorporationNicknameThatWouldOverflow"
     ctrl.update_stock(stk)
     view.render()
     rendered_texts = texts(view.canvas)
     assert not any(t == stk.nickname for t in rendered_texts)
-    assert not any("VeryLongApple" in t for t in rendered_texts)
-    ry1, ry2, sym = view._row_hitboxes[0]
+    rx1, ry1, rx2, ry2, sym = view._row_hitboxes[0]
     assert sym == "AAPL"
-    view._on_canvas_right_click(type("E", (), {"y": (ry1 + ry2) / 2, "x_root": 100, "y_root": 100})())
+    view._on_canvas_right_click(type("E", (), {"x": (rx1 + rx2) / 2, "y": (ry1 + ry2) / 2, "x_root": 100, "y_root": 100})())
     pop_title = view._row_popover._lbl_title.cget("text")
     assert pop_title.startswith("AAPL · ") and pop_title.endswith("…") and len(pop_title) <= 35
     view._hide_row_popover()
@@ -940,11 +938,13 @@ def test_l14_inbox_focus_scroll_preserve_and_dynamic_wraplength(app, monkeypatch
     dlg.update_idletasks()
     assert dlg.canvas.yview()[0] > 0.0
 
-    # Dynamic wraplength tracks canvas width changes
+    # Dynamic wraplength tracks canvas width changes (map root so Tk emits <Configure>)
+    root.deiconify()
     root.geometry("420x320")
     root.update()
     wraps = [int(float(c["cond_lbl"].cget("wraplength"))) for c in dlg.cards]
     assert all(w < 420 for w in wraps)
+    root.withdraw()
     dlg._close()
 
 
@@ -983,7 +983,8 @@ def test_edit_panel_settings_dialog_toggles_shortcuts_and_session_alerts(app, mo
     monkeypatch.setattr(startup_shortcut, "remove_launch_shortcut", lambda: (ops_state.__setitem__("hotkey", False), ops_state["calls"].append("remove_hotkey"))[0])
 
     view.enter_edit()
-    assert view.panel.btn_settings.cget("text") == "⚙ Settings"
+    assert view.panel.btn_settings.cget("text") == "Settings"
+    assert str(view.panel.btn_settings.cget("image")) != ""
     view.panel.btn_settings.invoke()
     root.update()
     dlg = view.panel._settings_dlg
@@ -1043,10 +1044,12 @@ def test_move_mode_drag_persist_reset_and_invariants(app, monkeypatch):
     view.enter_edit()
     top = view.panel.winfo_children()[0]
     assert top.winfo_children()[-1].cget("text") == "Exit edit mode"
-    assert view.panel.btn_settings.cget("text") == "⚙ Settings"
-    assert view.panel.btn_move.cget("text") == "✥ Move"
+    assert view.panel.btn_settings.cget("text") == "Settings"
+    assert view.panel.btn_move.cget("text") == "Move"
     assert view.panel.btn_reset_pos.cget("text") == "Reset position"
-    assert view.panel.btn_restart.cget("text") == "↻"
+    assert view.panel.btn_restart.cget("text") == "Restart"
+    for _b in (view.panel.btn_settings, view.panel.btn_move, view.panel.btn_reset_pos, view.panel.btn_restart):
+        assert str(_b.cget("image")) != ""
 
     # Clicking Move opens live HUD Move Mode with floating Move bar & outline
     view.panel.btn_move.invoke()

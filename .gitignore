@@ -18,6 +18,12 @@ htmlcov/
 
 # Logs and user data
 *.log
+.env
+config.json
+watchlist.json
+watchlist.last_good.json
+alerts_archive/
+calendar_cache.json
 local_config.json
 state.json
 alerts_log.jsonl

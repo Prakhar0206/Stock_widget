@@ -103,8 +103,10 @@ def test_edit_panel_help_button_opens_3_tab_guide_and_reuses_window(tmp_path):
         root.update_idletasks()
         top = view.panel.winfo_children()[0]
         assert top.winfo_children()[-1].cget("text") == "Exit edit mode"
-        assert view.panel.btn_help.cget("text") == "? Help"
-        assert view.panel.btn_restart.cget("text") == "↻"
+        assert view.panel.btn_help.cget("text") == "Help"
+        assert str(view.panel.btn_help.cget("image")) != ""
+        assert view.panel.btn_restart.cget("text") == "Restart"
+        assert str(view.panel.btn_restart.cget("image")) != ""
         assert view.panel.btn_help.master is view.panel.btn_restart.master
 
         view.panel.btn_help.invoke()

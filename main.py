@@ -18,13 +18,12 @@ import threading
 import time
 import traceback
 from dataclasses import dataclass, field, replace
-from datetime import timedelta
 from pathlib import Path
 from typing import Optional
 
 from config import (BudgetError, Config, check_budget, combine_api_keys, data_dir,
                     get_api_keys, load_config, min_poll_seconds)
-from market_clock import ET, Session
+from market_clock import Session
 
 log = logging.getLogger("saw.main")
 HK_EDIT, HK_ACK, HK_MUTE, HK_HIDE, HK_RESTART, HK_MINI = (
@@ -108,7 +107,7 @@ def watchlist_size(folder: Path) -> Optional[int]:
     """Best-effort symbol count of watchlist.json. None when the file is missing or its layout is not
     recognised: the caller then simply skips the extra budget check."""
     try:
-        data = json.loads((Path(folder) / "watchlist.json").read_text(encoding="utf-8"))
+        data = json.loads((Path(folder) / "watchlist.json").read_text(encoding="utf-8-sig"))
     except Exception:
         return None
     if isinstance(data, list):
@@ -141,6 +140,10 @@ def forward_pool_notices(provider, warnings: list) -> None:
     pop = getattr(provider, "pop_notices", None)
     if callable(pop):
         for msg in pop():
+            if "works again and is back in rotation" in msg:
+                # Drop matching stale "was rejected" warning for the same key #N
+                prefix = msg.split(" works again", 1)[0]
+                warnings[:] = [w for w in warnings if not (prefix in w and "was rejected" in w)]
             if msg not in warnings:
                 warnings.append(msg)
 
@@ -276,12 +279,43 @@ class _LoggingStream(io.TextIOBase):
                 self._logger.error("stderr: %s", line)
 
 
+class _NullStream(io.TextIOBase):
+    """Discard writes without opening an OS devnull fd (prevents ResourceWarning leaks)."""
+    def writable(self) -> bool:
+        return True
+
+    def write(self, s: str) -> int:
+        return len(s) if s else 0
+
+    def flush(self) -> None:
+        pass
+
+
+def _win32_event_api():
+    """Return kernel32 with explicit 64-bit-safe HANDLE prototypes for event IPC."""
+    import ctypes
+    from ctypes import wintypes
+
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.CreateEventW.argtypes = [wintypes.LPVOID, wintypes.BOOL, wintypes.BOOL, wintypes.LPCWSTR]
+    k32.CreateEventW.restype = wintypes.HANDLE
+    k32.OpenEventW.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.LPCWSTR]
+    k32.OpenEventW.restype = wintypes.HANDLE
+    k32.SetEvent.argtypes = [wintypes.HANDLE]
+    k32.SetEvent.restype = wintypes.BOOL
+    k32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    k32.WaitForSingleObject.restype = wintypes.DWORD
+    k32.CloseHandle.argtypes = [wintypes.HANDLE]
+    k32.CloseHandle.restype = wintypes.BOOL
+    return k32
+
+
 def _fix_pythonw_streams() -> Optional[io.StringIO]:
     """Under pythonw there is no console: sys.stdout/stderr are None and argparse would crash.
     Capture sys.stderr in an in-memory buffer instead of discarding to os.devnull so early
     startup errors before setup_logging() remain visible."""
     if sys.stdout is None:
-        sys.stdout = open(os.devnull, "w", encoding="utf-8")
+        sys.stdout = _NullStream()
     if sys.stderr is None:
         buf = io.StringIO()
         sys.stderr = buf
@@ -343,12 +377,24 @@ def run(argv=None) -> None:
         folder = resolve_data_dir(args)
         raw_mutex = dl.single_instance(resolve_mutex_name(args))
         if raw_mutex is None:
+            # Signal an already-running (possibly privacy-hidden) instance to unhide.
+            if sys.platform == "win32":
+                try:
+                    k32 = _win32_event_api()
+                    ev_name = f"{resolve_mutex_name(args)}_Unhide"
+                    h_ev = k32.OpenEventW(0x0002, False, ev_name)
+                    if h_ev:
+                        k32.SetEvent(h_ev)
+                        k32.CloseHandle(h_ev)
+                except Exception:
+                    pass
             return                                  # a second copy exits silently
     except BaseException as exc:
         _record_early_startup_failure(early_stderr, exc, folder)
         raise
-    res = {"mutex": MutexGuard(raw_mutex), "ws": None, "sched": None, "layer": None, "ctrl": None, "root": None,
-           "provider": None, "notifier": None, "view": None, "q": None, "done": False, "restart": False}
+    res = {"mutex": MutexGuard(raw_mutex), "unhide_evt": None, "ws": None, "sched": None, "layer": None,
+           "ctrl": None, "root": None, "provider": None, "notifier": None, "view": None, "q": None,
+           "done": False, "restart": False}
 
     def step(label, fn):                        # one failing teardown step must not skip the rest
         try:
@@ -375,6 +421,8 @@ def run(argv=None) -> None:
             b = getattr(n, "b", None)
             if b is not None and callable(getattr(b, "popup_close", None)):
                 b.popup_close()
+            if b is not None and callable(getattr(b, "close", None)):
+                b.close()
 
         step("notifier", _stop_notifier)
         if res["view"] is not None:
@@ -409,6 +457,13 @@ def run(argv=None) -> None:
             step("save state", res["ctrl"].mark_shutdown)
         if res["root"] is not None:
             step("window", res["root"].destroy)
+        if res["unhide_evt"]:
+            def _close_unhide_evt():
+                h = res["unhide_evt"]
+                res["unhide_evt"] = None
+                if h and sys.platform == "win32":
+                    _win32_event_api().CloseHandle(h)
+            step("unhide event", _close_unhide_evt)
         step("mutex", res["mutex"].close)
 
     logging_ready = False
@@ -421,7 +476,7 @@ def run(argv=None) -> None:
             pre_keys = list(get_api_keys())
             cfg_file = Path(folder) / "config.json"
             if cfg_file.exists():
-                raw_cfg = json.loads(cfg_file.read_text(encoding="utf-8"))
+                raw_cfg = json.loads(cfg_file.read_text(encoding="utf-8-sig"))
                 if isinstance(raw_cfg, dict):
                     raw_ak = raw_cfg.get("api_keys")
                     if isinstance(raw_ak, str):
@@ -459,7 +514,10 @@ def run(argv=None) -> None:
             make_window=dl.make_popup_window,
             on_open_chart=lambda sym: holder["ctrl"].open_chart(sym) if "ctrl" in holder else None,
         )
-        backends = WindowsBackends(popup=popup, flash_cb=lambda s, ms: holder["view"].flash(s, ms))
+        backends = WindowsBackends(
+            popup=popup,
+            flash_cb=lambda s, ms: holder["view"].flash(s, ms) if "view" in holder else None,
+        )
         notifier = Notifier(cfg, backends, TkTimers(root), utcnow)
         res["notifier"] = notifier
         q = queue.Queue()
@@ -509,20 +567,20 @@ def run(argv=None) -> None:
             res["ws"] = ws_stream
             ctrl.ws_stream = ws_stream
             sched.ws_live_fn = ws_stream.is_streaming_live
-            ctrl.on_ws_setting_changed = lambda on: (ws_stream.set_enabled(on), sched.request_now())
-            ctrl.on_symbols_changed = ws_stream.sync_symbols
+            ctrl.on_ws_setting_changed = lambda on: (ws_stream.set_enabled(on, blocking=False), sched.request_now())
+            ctrl.on_symbols_changed = lambda: ws_stream.sync_symbols(blocking=False)
             if start_now:
                 ws_stream.start()
 
+        _last_poll_cfg = [(cfg.poll_seconds, cfg.extended_hours, cfg.adaptive_polling, cfg.max_symbols)]
+
         def _on_config_changed(new_cfg: Config):
+            prev_poll = _last_poll_cfg[0]
+            cur_poll = (new_cfg.poll_seconds, new_cfg.extended_hours, new_cfg.adaptive_polling, new_cfg.max_symbols)
+            _last_poll_cfg[0] = cur_poll
             sched.cfg = new_cfg
-            if sched.is_alive() and not getattr(sched, "paused", False):
+            if cur_poll != prev_poll and sched.is_alive() and not getattr(sched, "paused", False):
                 sched.request_now()
-            if callable(getattr(ctrl, "refresh_calendar", None)):
-                try:
-                    ctrl.refresh_calendar()
-                except Exception:
-                    log.exception("calendar refresh on key update failed")
             v = holder.get("view")
             if v is not None:
                 v.refresh(force=False)
@@ -554,7 +612,11 @@ def run(argv=None) -> None:
                             pass
                 ctrl.server_down = False
                 ctrl._notified_invalid_keys.clear()
+                ctrl.warnings[:] = [w for w in ctrl.warnings if "was rejected" not in w]
+                was_polling = bool(ctrl.polling_enabled)
                 ctrl.polling_enabled = True
+                if not was_polling:
+                    ctrl.feed.reset_clock(utcnow())
                 ctrl.feed_kind = "ok"
                 sched.cfg = ctrl.cfg
                 sched.set_paused(False)
@@ -566,7 +628,7 @@ def run(argv=None) -> None:
                     _start_ws_stream(start_now=True)
                 else:
                     try:
-                        res["ws"].reconnect()
+                        res["ws"].reconnect(blocking=False)
                     except Exception:
                         pass
             else:
@@ -577,6 +639,7 @@ def run(argv=None) -> None:
                 ctrl.server_down = False
                 ctrl._using_yahoo_fallback = False
                 ctrl._notified_invalid_keys.clear()
+                ctrl.warnings[:] = [w for w in ctrl.warnings if "was rejected" not in w]
                 ctrl.polling_enabled = False
                 ctrl.feed_kind = "nokey"
                 ws = res["ws"]
@@ -619,7 +682,7 @@ def run(argv=None) -> None:
         res["view"] = view
         w, h = view.render()
         bw = 0 if view.transparent else 1
-        layer.on_session_end = ctrl.mark_shutdown
+        layer.on_session_end = lambda: ctrl.mark_shutdown(fast=True)
         layer.attach(w + 2 * bw, h + 2 * bw, hook=cfg.hotkeys_enabled)
         if cfg.hotkeys_enabled:
             failed = layer.register_hotkeys({
@@ -657,31 +720,62 @@ def run(argv=None) -> None:
             if not res["done"]:
                 root.after(ms, fn)
 
-        def pump():                                 # hotkeys, peek, z-order
+        unhide_evt = None
+        k32_evt = None
+        if sys.platform == "win32":
             try:
+                k32_evt = _win32_event_api()
+                unhide_name = f"{resolve_mutex_name(args)}_Unhide"
+                unhide_evt = k32_evt.CreateEventW(None, False, False, unhide_name)
+                res["unhide_evt"] = unhide_evt
+            except Exception:
+                unhide_evt = None
+
+        def pump():                                 # hotkeys, peek, z-order
+            if res["done"]:
+                return
+            rearmed = False
+            try:
+                if unhide_evt and k32_evt is not None:
+                    try:
+                        if k32_evt.WaitForSingleObject(unhide_evt, 0) == 0:
+                            if getattr(view, "hidden", False):
+                                view.toggle_hidden()
+                    except Exception:
+                        pass
                 layer.poll()
-                for hid in layer.pop_hotkeys():
-                    if hid == HK_EDIT:
-                        view.toggle_edit()
-                    elif hid == HK_ACK:
-                        notifier.acknowledge_latest()
-                    elif hid == HK_MUTE:
-                        notifier.toggle_mute()
-                        view.refresh()
-                    elif hid == HK_HIDE:
-                        view.toggle_hidden()
-                    elif hid == HK_RESTART:
-                        view._on_restart_click()
-                        if res["done"]:
-                            return
-                    elif hid == HK_MINI:
-                        view.toggle_mini()
+                hotkeys = layer.pop_hotkeys()
+                # Re-arm BEFORE running hotkey handlers so modal confirmations never freeze pump().
+                rearm(PUMP_MS, pump)
+                rearmed = True
+                for hid in hotkeys:
+                    if res["done"]:
+                        return
+                    try:
+                        if hid == HK_EDIT:
+                            view.toggle_edit()
+                        elif hid == HK_ACK:
+                            notifier.acknowledge_latest()
+                        elif hid == HK_MUTE:
+                            notifier.toggle_mute()
+                            view.refresh()
+                        elif hid == HK_HIDE:
+                            view.toggle_hidden()
+                        elif hid == HK_RESTART:
+                            view._on_restart_click()
+                            if res["done"]:
+                                return
+                        elif hid == HK_MINI:
+                            view.toggle_mini()
+                    except Exception:
+                        log.exception("hotkey %s handler failed", hid)
                 if layer.quit_requested:
                     quit_app()
                     return
             except Exception:
                 log.exception("pump failure")
-            rearm(PUMP_MS, pump)
+            if not rearmed and not res["done"]:
+                rearm(PUMP_MS, pump)
 
         def _handle_wake():
             layer.wake_pending = False
@@ -690,7 +784,12 @@ def run(argv=None) -> None:
             if callable(on_wake_fn):
                 on_wake_fn()
             if res["ws"] is not None:
-                res["ws"].on_wake()
+                res["ws"].on_wake(blocking=False)
+            if callable(getattr(ctrl, "supports_live_calendar", None)) and ctrl.supports_live_calendar():
+                try:
+                    ctrl.refresh_calendar(force=False)
+                except Exception:
+                    log.exception("calendar wake refresh failure")
 
         def drain():                                # everything from the poller thread
             try:
@@ -700,9 +799,6 @@ def run(argv=None) -> None:
                     _handle_wake()
                 if not q.empty():
                     ctrl.drain(q)
-                    if rt.session_override is None:
-                        sched.provider_status = ctrl.provider_status
-                        sched.provider_status_at = ctrl.provider_status_at
                     view.refresh(force=False)
             except Exception:
                 log.exception("drain failure")
@@ -749,7 +845,11 @@ def run(argv=None) -> None:
         shutdown()                              # also runs after a crash or an early exit
         if res.get("restart"):
             try:
-                relaunch_self()
+                import inspect
+                if argv is not None and "argv" in inspect.signature(relaunch_self).parameters:
+                    relaunch_self(argv=argv)
+                else:
+                    relaunch_self()
             except Exception as exc:
                 log.warning("widget relaunch failed: %s", type(exc).__name__)
 

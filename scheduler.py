@@ -2,6 +2,7 @@
 only drains the queue. `poll_once()` is synchronous so tests can drive it."""
 from __future__ import annotations
 
+import inspect
 import logging
 import queue
 import random
@@ -47,11 +48,15 @@ class Scheduler(threading.Thread):
     def __init__(self, provider: QuoteProvider, get_symbols: Callable[[], list], out: queue.Queue,
                  cfg: Config, calendar: MarketCalendar = None, now_fn=utcnow,
                  jitter_fn=lambda: random.uniform(0, 2.0), epoch_fn=time.time,
-                 ws_live_fn: Optional[Callable[[], bool]] = None):
+                 ws_live_fn: Optional[Callable[[], bool]] = None,
+                 mono_fn: Optional[Callable[[], float]] = None):
         super().__init__(daemon=True, name="poller")
         self.provider, self.get_symbols, self.out, self.cfg = provider, get_symbols, out, cfg
         self.calendar = calendar or MarketCalendar()
         self.now_fn, self.jitter_fn, self.epoch_fn = now_fn, jitter_fn, epoch_fn
+        # Use monotonic clock when caller relies on default wall-clock epoch_fn;
+        # preserve custom injected epoch_fn in unit tests.
+        self._mono_fn = mono_fn if mono_fn is not None else (time.monotonic if epoch_fn is time.time else epoch_fn)
         self.ws_live_fn = ws_live_fn
         self.backoff = Backoff()
         self._wake = threading.Event()
@@ -64,7 +69,9 @@ class Scheduler(threading.Thread):
         self._last_session: Optional[Session] = None
         self._completed_polls: int = 0
         self.current_poll_seconds: int = int(cfg.poll_seconds)
+        self._pool_lock = threading.Lock()
         self._call_pool: Optional[ThreadPoolExecutor] = None
+        self._fetch_session_cache: tuple[int, bool] | None = None
 
     def _ws_reconcile_active(self, session: Session) -> bool:
         if self._completed_polls < 1 or session != Session.REGULAR or not callable(self.ws_live_fn):
@@ -119,9 +126,10 @@ class Scheduler(threading.Thread):
     def close(self):
         """Stop polling and release the provider's HTTP session. Idempotent; never raises."""
         self.stop()
-        pool = getattr(self, "_call_pool", None)
-        if pool is not None:
+        with self._pool_lock:
+            pool = getattr(self, "_call_pool", None)
             self._call_pool = None
+        if pool is not None:
             try:
                 pool.shutdown(wait=False, cancel_futures=True)
             except Exception:
@@ -156,14 +164,17 @@ class Scheduler(threading.Thread):
                 self.out.put(("call", callback, fn(), None))
             except Exception as exc:
                 self.out.put(("call", callback, None, exc))
-        if self._stop_evt.is_set():
-            return
-        if self._call_pool is None:
-            self._call_pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="call")
+        with self._pool_lock:
+            if self._stop_evt.is_set():
+                return
+            if self._call_pool is None:
+                self._call_pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="call")
+            pool = self._call_pool
         try:
-            self._call_pool.submit(work)
+            pool.submit(work)
         except RuntimeError:
-            threading.Thread(target=work, daemon=True, name="call").start()
+            if not self._stop_evt.is_set():
+                threading.Thread(target=work, daemon=True, name="call").start()
 
     def _emit_invalid_keys(self, now: datetime) -> None:
         pop_fn = getattr(self.provider, "pop_invalid_key_events", None)
@@ -176,8 +187,26 @@ class Scheduler(threading.Thread):
         if partial:
             self.out.put(("ticks", partial, now))
 
+    def _provider_accepts_session(self) -> bool:
+        fn = getattr(self.provider, "fetch_quotes", None)
+        fid = id(fn)
+        cached = self._fetch_session_cache
+        if cached is not None and cached[0] == fid:
+            return cached[1]
+        accepts = False
+        if callable(fn):
+            try:
+                sig = inspect.signature(fn)
+                accepts = "session" in sig.parameters or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                )
+            except (TypeError, ValueError):
+                accepts = False
+        self._fetch_session_cache = (fid, accepts)
+        return accepts
+
     def poll_once(self) -> float:
-        cycle_start = self.epoch_fn()
+        cycle_start = self._mono_fn()
         now = self.now_fn()
         session = self.provider_session or resolve_session(
             self.calendar,
@@ -227,7 +256,7 @@ class Scheduler(threading.Thread):
         def _adaptive_wait() -> float:
             target_s = self.effective_poll_seconds(len(symbols), session)
             self.current_poll_seconds = target_s
-            elapsed = max(0.0, float(self.epoch_fn()) - float(cycle_start))
+            elapsed = max(0.0, float(self._mono_fn()) - float(cycle_start))
             raw_jitter = max(0.0, float(self.jitter_fn()))
             capped_jitter = min(raw_jitter, max(0.0, target_s * 0.1)) if target_s < 15 else raw_jitter
             return max(0.5, float(target_s) - elapsed) + capped_jitter
@@ -251,11 +280,17 @@ class Scheduler(threading.Thread):
                 return _calc_nominal()
             return _widened_delay()
 
+        def _closed_wait(min_backoff: float) -> float:
+            nominal = _calc_nominal()
+            if active:
+                return max(nominal, float(min_backoff))
+            return min(nominal, max(1.0, float(min_backoff))) if nominal < CLOSED_POLL_S else max(nominal, float(min_backoff))
+
         try:
             setattr(self.provider, "current_session", session.value)
-            try:
+            if self._provider_accepts_session():
                 ticks = self.provider.fetch_quotes(symbols, session=session.value)
-            except TypeError:
+            else:
                 ticks = self.provider.fetch_quotes(symbols)
             ticks_now = self.now_fn()
             self._emit_invalid_keys(now)
@@ -271,7 +306,7 @@ class Scheduler(threading.Thread):
             if kind == "server":
                 delay = float(self.backoff.next_delay())
                 if not active:
-                    return max(_calc_nominal(), delay)
+                    return _closed_wait(delay)
                 if num_keys > 1:
                     return max(delay, _next_delay_after_attempt())
                 return delay
@@ -279,21 +314,35 @@ class Scheduler(threading.Thread):
                 if adaptive and active:
                     usable_fn = getattr(self.provider, "usable_key_count", None)
                     if callable(usable_fn) and usable_fn() == 0:
-                        return max(15.0, _next_delay_after_attempt())
+                        next_q_fn = getattr(self.provider, "next_usable_in_s", None)
+                        q_wait = float(next_q_fn() or 0.0) if callable(next_q_fn) else 0.0
+                        return max(15.0, q_wait, _next_delay_after_attempt())
                 return _next_delay_after_attempt()
             delay = float(self.backoff.next_delay())
-            return max(_calc_nominal(), delay) if not active else delay
+            next_q_fn = getattr(self.provider, "next_usable_in_s", None)
+            if callable(next_q_fn):
+                q_wait = float(next_q_fn() or 0.0)
+                if q_wait > 0:
+                    delay = max(delay, q_wait)
+            return _closed_wait(delay) if not active else delay
         except NetworkFailure as exc:
             self._emit_partial(exc, self.now_fn())
-            cap = max(15.0, float(self.effective_poll_seconds(len(symbols), session))) if (adaptive and active) else _calc_nominal()
-            d = min(float(self.backoff.next_delay()), cap)
+            nominal = _calc_nominal()
+            if not active:
+                d = nominal
+            else:
+                cap = max(15.0, float(self.effective_poll_seconds(len(symbols), session))) if adaptive else nominal
+                d = min(float(self.backoff.next_delay()), cap)
             kind = "server" if getattr(exc, "server_timeout", False) else "network"
             self.out.put(("error", kind, str(exc), now))
             return d
         except MalformedResponse as exc:
             self._emit_invalid_keys(now)
             self.out.put(("error", "malformed", str(exc), now))
-            return _next_delay_after_attempt()
+            delay = float(self.backoff.next_delay())
+            if not active:
+                return _closed_wait(delay)
+            return max(delay, _next_delay_after_attempt())
         except ProviderError as exc:
             self._emit_invalid_keys(now)
             self._emit_partial(exc, self.now_fn())
@@ -301,9 +350,9 @@ class Scheduler(threading.Thread):
             if num_keys > 1:
                 usable_fn = getattr(self.provider, "usable_key_count", None)
                 if callable(usable_fn) and usable_fn() == 0:
-                    return max(_calc_nominal(), 300.0)
+                    return _closed_wait(300.0)
                 return _next_delay_after_attempt()
-            return max(_calc_nominal(), 300.0)          # do not hammer with a rejected key
+            return _closed_wait(300.0)          # do not hammer with a rejected key
         except Exception as exc:                # never let the worker die
             log.exception("unexpected poll failure")
             self.out.put(("error", "malformed", type(exc).__name__, now))
@@ -327,6 +376,7 @@ class Scheduler(threading.Thread):
                         self.provider_status_at = ticks_now
                         self.out.put(("status", st, ticks_now))
                 except Exception as exc:
+                    self._last_status_at = ticks_now
                     log.info("market status unavailable: %s", type(exc).__name__)
         self._last_session = session
         self._completed_polls += 1

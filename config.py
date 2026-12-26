@@ -114,7 +114,7 @@ def _obj(d, key):
     return v
 
 
-def _int(d, key, default, lo=1):
+def _int(d, key, default, lo=1, hi=None):
     v = d.get(key, default)
     if isinstance(v, bool) or not isinstance(v, (int, Decimal)):
         raise ValueError(f"{key} must be a whole number >= {lo}")
@@ -123,6 +123,8 @@ def _int(d, key, default, lo=1):
             raise ValueError(f"{key} must be a whole number >= {lo}")
     if v < lo:
         raise ValueError(f"{key} must be a whole number >= {lo}")
+    if hi is not None and v > hi:
+        raise ValueError(f"{key} must be <= {hi}")
     return int(v)
 
 
@@ -191,25 +193,25 @@ def parse_config(d: dict, num_env_keys: int = 0, *, env_keys: Optional[list[str]
         num_keys = max(1, len(combine_api_keys(env_keys, api_keys)))
     else:
         num_keys = max(1, int(num_env_keys) + len(api_keys))
-    max_symbols = _int(d, "max_symbols", 30)
+    max_symbols = _int(d, "max_symbols", 30, hi=500)
     fits_15s = (num_keys >= 4 and calls_per_minute(max_symbols, 15) <= max_calls_per_minute(num_keys))
     default_poll = 15 if fits_15s else 60
     raw_poll = d.get("poll_seconds")
     if raw_poll is None:
         poll_s = default_poll
     else:
-        poll_s = _int(d, "poll_seconds", default_poll)
+        poll_s = _int(d, "poll_seconds", default_poll, hi=3600)
         # Intentional: legacy saved configs with 60s polling auto-upgrade to 15s when 4+ keys fit budget.
         if poll_s == 60 and fits_15s:
             poll_s = 15
     cfg = Config(
         poll_seconds=poll_s,
-        stale_after_seconds=_int(d, "stale_after_seconds", 180),
+        stale_after_seconds=_int(d, "stale_after_seconds", 180, hi=86400),
         max_symbols=max_symbols,
         level_rearm_band_pct=rearm_band,
         default_priority=prio,
-        pop_seconds=_int(d, "pop_seconds", 10),
-        escalation_seconds=_int(d, "escalation_seconds", 120),
+        pop_seconds=_int(d, "pop_seconds", 10, hi=300),
+        escalation_seconds=_int(d, "escalation_seconds", 120, hi=3600),
         sound=_bool(d, "sound", True),
         toast=_bool(d, "toast", True),
         quiet_hours_ist=_parse_quiet(d.get("quiet_hours_ist")),
@@ -242,6 +244,18 @@ def _recover_config(data: dict, num_env_keys: int = 0, *, env_keys: Optional[lis
         num_keys = max(1, len(combine_api_keys(env_keys, api_keys)))
     else:
         num_keys = max(1, int(num_env_keys) + len(api_keys))
+    # Recover valid (max_symbols, poll_seconds) together before testing single fields so
+    # e.g. (max_symbols=50, poll_seconds=120) is not dropped against default poll_seconds=60.
+    if "max_symbols" in data and "poll_seconds" in data:
+        pair_cand = dict(clean)
+        pair_cand["max_symbols"] = data["max_symbols"]
+        pair_cand["poll_seconds"] = data["poll_seconds"]
+        try:
+            parse_config(pair_cand, num_env_keys=num_env_keys, env_keys=env_keys)
+            clean["max_symbols"] = data["max_symbols"]
+            clean["poll_seconds"] = data["poll_seconds"]
+        except Exception:
+            pass
     for key in (
         "level_rearm_band_pct",
         "default_priority",
@@ -257,7 +271,7 @@ def _recover_config(data: dict, num_env_keys: int = 0, *, env_keys: Optional[lis
         "extended_hours",
         "adaptive_polling",
     ):
-        if key not in data:
+        if key not in data or key in clean:
             continue
         candidate = dict(clean)
         candidate[key] = data[key]
@@ -283,6 +297,10 @@ def _recover_config(data: dict, num_env_keys: int = 0, *, env_keys: Optional[lis
                               api_keys=api_keys, look=look)
 
 
+def _reject_json_constant(value: str):
+    raise ValueError(f"Invalid JSON constant: {value}")
+
+
 def load_config(path: Path, num_env_keys: int = 0, *, env_keys: Optional[list[str]] = None):
     """Returns (Config, warnings). Missing file -> defaults, no warning. Invalid -> defaults + warning."""
     path = Path(path)
@@ -291,7 +309,11 @@ def load_config(path: Path, num_env_keys: int = 0, *, env_keys: Optional[list[st
     if not path.exists():
         return Config(poll_seconds=default_poll, num_keys=num_keys, adaptive_polling=True), []
     try:
-        data = json.loads(path.read_text(encoding="utf-8"), parse_float=Decimal)
+        data = json.loads(
+            path.read_text(encoding="utf-8-sig"),
+            parse_float=Decimal,
+            parse_constant=_reject_json_constant,
+        )
     except Exception as exc:
         return Config(poll_seconds=default_poll, num_keys=num_keys, adaptive_polling=True), [
             f"config.json is invalid ({exc}); using built-in defaults."
@@ -350,7 +372,13 @@ def dump_config(cfg: Config) -> dict:
     }
 
 
-def save_config(path: Path, cfg: Config, *, env_keys: Optional[list[str]] = None) -> None:
+def save_config(
+    path: Path,
+    cfg: Config,
+    *,
+    env_keys: Optional[list[str]] = None,
+    num_env_keys: Optional[int] = None,
+) -> None:
     """Validate and atomically write Config to `path`."""
     from store import atomic_write_json, register_keys_for_redaction
 
@@ -358,7 +386,10 @@ def save_config(path: Path, cfg: Config, *, env_keys: Optional[list[str]] = None
     if to_redact:
         register_keys_for_redaction(to_redact)
     data = dump_config(cfg)
-    parse_config(data, num_env_keys=len(env_keys or []), env_keys=env_keys)
+    if num_env_keys is not None:
+        parse_config(data, num_env_keys=int(num_env_keys), env_keys=None)
+    else:
+        parse_config(data, num_env_keys=len(env_keys or []), env_keys=env_keys)
     atomic_write_json(Path(path), data)
 
 

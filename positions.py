@@ -66,11 +66,16 @@ def pct_from_price(base, price) -> Optional[Decimal]:
 
 def effective_buy_price(trade: Optional[TradeInfo]) -> Optional[Decimal]:
     """User-entered buy_price adjusted by manual fees/shares when both shares & fees are set."""
-    if trade is None or trade.buy_price is None or trade.buy_price <= 0:
+    if trade is None:
         return None
-    if trade.shares is not None and trade.shares > 0 and trade.fees is not None and trade.fees > 0:
-        return trade.buy_price + (trade.fees / trade.shares)
-    return trade.buy_price
+    bp = _pos_finite(trade.buy_price)
+    if bp is None:
+        return None
+    sh = _pos_finite(trade.shares)
+    fe = _pos_finite(trade.fees)
+    if sh is not None and fe is not None:
+        return bp + (fe / sh)
+    return bp
 
 
 def resolve_pct_base(
@@ -87,30 +92,33 @@ def resolve_pct_base(
     if pct_base == "custom":
         if custom_ref is not None:
             return custom_ref, f"ref ${q2(custom_ref):.2f}"
-        if pc is not None:
-            return pc, "prev close"
         return None, ""
 
     if pct_base == "prev_close":
         return (pc, "prev close") if pc is not None else (None, "")
 
+    buy_p = _pos_finite(trade.buy_price) if trade is not None else None
+    sell_p = _pos_finite(trade.sell_price) if trade is not None else None
+    shares = _pos_finite(trade.shares) if trade is not None else None
+    fees = _pos_finite(trade.fees) if trade is not None else None
+
     if pct_base == "sell_price":
-        if trade is not None and trade.sell_price is not None and trade.sell_price > 0:
-            return trade.sell_price, "sell price"
+        if sell_p is not None:
+            return sell_p, "sell price"
         return None, ""
 
     # "buy_price" or "auto"
-    if trade is not None and trade.buy_price is not None and trade.buy_price > 0:
-        if stock.category in ("HOLD", "SELL") and trade.shares is not None and trade.shares > 0 and trade.fees is not None and trade.fees > 0:
+    if buy_p is not None:
+        if stock.category in ("HOLD", "SELL") and shares is not None and fees is not None:
             return effective_buy_price(trade), "breakeven"
         lbl = "entry price" if stock.category == "BUY" else "buy price"
-        return trade.buy_price, lbl
+        return buy_p, lbl
 
     if pct_base == "buy_price":
         return None, ""
 
-    if pct_base == "auto" and trade is not None and trade.sell_price is not None and trade.sell_price > 0:
-        return trade.sell_price, "sell price"
+    if pct_base == "auto" and sell_p is not None:
+        return sell_p, "sell price"
 
     if pc is not None:
         return pc, "prev close"
@@ -122,18 +130,22 @@ def manual_trade_summary(trade: Optional[TradeInfo], price: Optional[Decimal] = 
     if trade is None:
         return {}
     out: dict = {}
-    fees = trade.fees or ZERO
-    if trade.buy_price is not None and trade.buy_price > 0:
+    fees = trade.fees if (trade.fees is not None and isinstance(trade.fees, Decimal) and trade.fees.is_finite()) else ZERO
+    buy_p = _pos_finite(trade.buy_price)
+    sell_p = _pos_finite(trade.sell_price)
+    shares = _pos_finite(trade.shares)
+    live_p = _pos_finite(price)
+    if buy_p is not None:
         eff = effective_buy_price(trade)
-        out["buy_price"] = trade.buy_price
+        out["buy_price"] = buy_p
         out["cost_per_share"] = eff
-        if trade.shares is not None and trade.shares > 0:
-            out["shares"] = trade.shares
-            out["cost_total"] = q2(trade.buy_price * trade.shares + fees)
-            if price is not None and price > 0:
-                out["live_pnl"] = q2((D(price) - trade.buy_price) * trade.shares - fees)
-            if trade.sell_price is not None and trade.sell_price > 0:
-                out["target_pnl"] = q2((trade.sell_price - trade.buy_price) * trade.shares - fees)
-    elif trade.sell_price is not None and trade.sell_price > 0 and trade.shares is not None and trade.shares > 0:
-        out["sell_total"] = q2(trade.sell_price * trade.shares - fees)
+        if shares is not None:
+            out["shares"] = shares
+            out["cost_total"] = q2(buy_p * shares + fees)
+            if live_p is not None:
+                out["live_pnl"] = q2((live_p - buy_p) * shares - fees)
+            if sell_p is not None:
+                out["target_pnl"] = q2((sell_p - buy_p) * shares - fees)
+    elif sell_p is not None and shares is not None:
+        out["sell_total"] = q2(sell_p * shares - fees)
     return out

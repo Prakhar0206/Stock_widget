@@ -1,4 +1,4 @@
-"""Centered desktop overlay alert pop-up with clean visual hierarchy.
+"""Centered desktop overlay alert pop-up styled with Command Bento.
 The Notifier decides when it closes (10 s) and when it repeats."""
 from __future__ import annotations
 
@@ -6,7 +6,30 @@ import re
 import tkinter as tk
 from typing import Callable, Optional
 
-from ui.common import FG
+from ui.common import (
+    ACCENT,
+    ACCENT_BTN,
+    ACCENT_BTN_HOVER,
+    AMBER_SOLID,
+    BORDER,
+    DIM,
+    FG_SECONDARY,
+    FG_SUBTLE,
+    FG_WHITE,
+    GREEN,
+    MUTED,
+    RED,
+    RED_SOLID,
+    SURFACE_CARD,
+    SURFACE_DOCK,
+    SURFACE_HOVER,
+    SURFACE_SHELL,
+    badge_label,
+    divider,
+    mono_font,
+    ui_font,
+)
+from ui.icons import get_icon
 
 try:
     from desktop_layer import (show_popup_noactivate, work_area_for_cursor,
@@ -20,59 +43,51 @@ _STOCK_HEAD_RE = re.compile(
     r"^\[([A-Z]+)\]\s+([A-Z0-9.\-]+)(?:\s+·\s+(.+?))?\s+·\s+(\$[0-9,]+(?:\.[0-9]+)?)\s+·\s+(.+?)$"
 )
 _SESS_TAIL_RE = re.compile(r"^(.*?)\s*\((PH|RH|AH)\)$")
+_BADGE_PREFIX_RE = re.compile(r"^\[(HIGH|MEDIUM|CUSTOM|LOW|INFO)\]\s+")
+_MORE_LINE_RE = re.compile(r"^\.\.\.\s+and\s+\d+\s+more\b.*$")
+_ALSO_LINE_RE = re.compile(r"^Also\s+(?:\[[A-Z]+\]\s+[A-Z0-9.\-]+:|.+?\bRule\s+#\d+)\s*.*$")
+_SOURCE_LINE_RE = re.compile(
+    r"^Source\s+.+?(?:,\s*data age\s+\d+\s*s\.|\.\s*Open Alerts Inbox to review\.|\.)\s*$"
+)
+_DOWN_DIR_RE = re.compile(r"\b(below|less[\s_]than|crossing_down|moving_down|dropped|down|falling)\b", re.IGNORECASE)
+_UP_DIR_RE = re.compile(r"\b(above|greater[\s_]than|crossing_up|moving_up|rose|risen|up|rising|jumped|surged)\b", re.IGNORECASE)
 
 _POPUP_THEMES = {
     "HIGH": {
-        "bg": "#1A1A1D",
-        "footer": "#232328",
-        "divider": "#2E2E36",
-        "accent": "#EF4444",
-        "border": "#EF4444",
-        "pill_bg": "#3B1518",
-        "pill_fg": "#FCA5A5",
-        "cta_bg": "#EF4444",
-        "cta_active": "#DC2626",
-        "cta_fg": "#FFFFFF",
-        "badge": "HIGH ALERT",
+        "bg": SURFACE_SHELL,
+        "footer": SURFACE_DOCK,
+        "divider": BORDER,
+        "accent": RED_SOLID,
+        "border": BORDER,
+        "badge": "HIGH",
+        "badge_tone": "high",
     },
     "MEDIUM": {
-        "bg": "#1A1A1D",
-        "footer": "#232328",
-        "divider": "#2E2E36",
-        "accent": "#F59E0B",
-        "border": "#D97706",
-        "pill_bg": "#3A2810",
-        "pill_fg": "#FCD34D",
-        "cta_bg": "#F59E0B",
-        "cta_active": "#D97706",
-        "cta_fg": "#111111",
-        "badge": "ALERT",
+        "bg": SURFACE_SHELL,
+        "footer": SURFACE_DOCK,
+        "divider": BORDER,
+        "accent": AMBER_SOLID,
+        "border": BORDER,
+        "badge": "MEDIUM",
+        "badge_tone": "medium",
     },
     "CUSTOM": {
-        "bg": "#1A1A1D",
-        "footer": "#232328",
-        "divider": "#2E2E36",
-        "accent": "#3B82F6",
-        "border": "#3B82F6",
-        "pill_bg": "#172554",
-        "pill_fg": "#93C5FD",
-        "cta_bg": "#3B82F6",
-        "cta_active": "#2563EB",
-        "cta_fg": "#FFFFFF",
-        "badge": "CUSTOM ALERT",
+        "bg": SURFACE_SHELL,
+        "footer": SURFACE_DOCK,
+        "divider": BORDER,
+        "accent": ACCENT,
+        "border": BORDER,
+        "badge": "CUSTOM",
+        "badge_tone": "accent",
     },
     "LOW": {
-        "bg": "#1A1A1D",
-        "footer": "#232328",
-        "divider": "#2E2E36",
-        "accent": "#64748B",
-        "border": "#475569",
-        "pill_bg": "#1E293B",
-        "pill_fg": "#CBD5E1",
-        "cta_bg": "#475569",
-        "cta_active": "#334155",
-        "cta_fg": "#FFFFFF",
+        "bg": SURFACE_SHELL,
+        "footer": SURFACE_DOCK,
+        "divider": BORDER,
+        "accent": ACCENT,
+        "border": BORDER,
         "badge": "INFO",
+        "badge_tone": "neutral",
     },
 }
 
@@ -97,22 +112,23 @@ def _parse_popup_text(text: str, priority: str) -> dict:
         else:
             time_text = raw_time.strip()
     else:
-        headline = head
+        headline = _BADGE_PREFIX_RE.sub("", head)
 
-    body_lines: list[str] = []
-    extra_lines: list[str] = []
+    rest = list(raw_lines[1:])
+    extra_rev: list[str] = []
     source_line = ""
 
-    for ln in raw_lines[1:]:
-        if ln.startswith("Also ") or ln.startswith("... and "):
-            extra_lines.append(ln)
-        elif ln.startswith("Source "):
-            clean = ln.rstrip(".")
-            if clean.startswith("Source "):
-                clean = clean[7:]
-            source_line = clean.replace(", data age ", " · ")
-        else:
-            body_lines.append(ln)
+    while rest and (_MORE_LINE_RE.match(rest[-1]) or _ALSO_LINE_RE.match(rest[-1])):
+        extra_rev.append(rest.pop())
+
+    if rest and _SOURCE_LINE_RE.match(rest[-1]):
+        clean = rest.pop().rstrip(".")
+        if clean.startswith("Source "):
+            clean = clean[7:]
+        source_line = clean.replace(", data age ", " · ")
+
+    body_lines = rest
+    extra_lines = list(reversed(extra_rev))
 
     return {
         "is_stock": is_stock,
@@ -125,6 +141,17 @@ def _parse_popup_text(text: str, priority: str) -> dict:
         "extra_lines": extra_lines,
         "source_line": source_line,
     }
+
+
+def _popup_price_color(body_lines: list[str], priority: str) -> str:
+    txt = " ".join(body_lines or ())
+    has_down = bool(_DOWN_DIR_RE.search(txt))
+    has_up = bool(_UP_DIR_RE.search(txt))
+    if has_down and not has_up:
+        return RED
+    if has_up and not has_down:
+        return GREEN
+    return FG_WHITE if priority == "HIGH" else FG_WHITE
 
 
 class AlertPopup:
@@ -145,74 +172,72 @@ class AlertPopup:
         theme = _POPUP_THEMES.get(priority, _POPUP_THEMES["HIGH"])
         bg = theme["bg"]
         footer_bg = theme["footer"]
-        divider = theme["divider"]
+        div_col = theme["divider"]
         parsed = _parse_popup_text(text, priority)
 
         w = self.win = tk.Toplevel(self.root)
         w.withdraw()
         w.overrideredirect(True)
         w.attributes("-topmost", True)
-        w.configure(bg=bg, highlightthickness=1, highlightbackground=theme["border"])
+        w.configure(
+            bg=bg,
+            highlightthickness=1,
+            highlightbackground=theme["border"],
+            highlightcolor=theme["border"],
+        )
 
         shell = tk.Frame(w, bg=bg)
         shell.pack(fill="both", expand=True)
 
-        # Left urgency stripe
-        tk.Frame(shell, bg=theme["accent"], width=5).pack(side="left", fill="y")
+        # 4px semantic left rail
+        tk.Frame(shell, bg=theme["accent"], width=4).pack(side="left", fill="y")
 
         right_col = tk.Frame(shell, bg=bg)
         right_col.pack(side="left", fill="both", expand=True)
 
-        content = tk.Frame(right_col, bg=bg, padx=18, pady=14)
+        content = tk.Frame(right_col, bg=bg, padx=14, pady=12)
         content.pack(fill="both", expand=True)
 
-        # Guarantee clean balanced card width >= 440px
-        tk.Frame(content, bg=bg, width=420, height=1).pack(fill="x")
+        # Sleek ~378px Command Bento card width (344 content + 28 pad + 4 rail + 2 border)
+        content_w = 344
+        tk.Frame(content, bg=bg, width=content_w, height=1).pack(fill="x")
 
-        # Top row: urgency badge + alert name | time + close x
+        # Header row: pack right cluster first so badge/subtitle never push timestamp/X off-card
         top = tk.Frame(content, bg=bg)
         top.pack(fill="x", pady=(0, 8))
 
-        tk.Label(
-            top,
-            text=theme["badge"],
-            bg=theme["pill_bg"],
-            fg=theme["pill_fg"],
-            font=("Segoe UI", 8, "bold"),
-            padx=8,
-            pady=2,
-        ).pack(side="left")
-
-        if parsed["name"]:
-            disp_name = parsed["name"]
-            if len(disp_name) > 64:
-                disp_name = disp_name[:61] + "..."
-            tk.Label(
-                top,
-                text=disp_name,
-                bg=bg,
-                fg="#A1A1AA",
-                font=("Segoe UI", 10),
-                wraplength=260,
-                justify="left",
-                anchor="w",
-            ).pack(side="left", padx=(8, 0))
-
+        ico_x = get_icon("x", tone="muted", size=12, master=w)
+        ico_x_hov = get_icon("x", tone="white", size=12, master=w)
         btn_x = tk.Button(
             top,
-            text="✕",
+            text="",
+            image=ico_x,
             command=lambda: on_ack(),
             bg=bg,
-            fg="#8E8E9A",
-            activebackground=footer_bg,
-            activeforeground=FG,
+            activebackground=SURFACE_HOVER,
             relief="flat",
             bd=0,
-            padx=6,
-            pady=0,
-            font=("Segoe UI", 10),
+            padx=3,
+            pady=2,
             cursor="hand2",
         )
+        btn_x._icon_ref = ico_x
+        btn_x._icon_hover_ref = ico_x_hov
+
+        def _on_x_enter(_e, b=btn_x):
+            try:
+                b.config(image=b._icon_hover_ref, bg=SURFACE_HOVER)
+            except tk.TclError:
+                pass
+
+        def _on_x_leave(_e, b=btn_x, base_bg=bg):
+            try:
+                b.config(image=b._icon_ref, bg=base_bg)
+            except tk.TclError:
+                pass
+
+        btn_x.bind("<Enter>", _on_x_enter)
+        btn_x.bind("<Leave>", _on_x_leave)
         btn_x.pack(side="right", padx=(6, 0))
 
         if parsed["time_text"]:
@@ -220,28 +245,44 @@ class AlertPopup:
                 top,
                 text=parsed["time_text"],
                 bg=bg,
-                fg="#94A3B8",
-                font=("Segoe UI", 9),
+                fg=MUTED,
+                font=mono_font(9, master=w),
             ).pack(side="right")
+
+        badge_label(top, theme["badge"], tone=theme["badge_tone"], padx=6, pady=1).pack(side="left")
+
+        subtitle = parsed["name"] if parsed["name"] else ("Price Alert Triggered" if parsed["is_stock"] else "")
+        if subtitle:
+            disp_name = subtitle if len(subtitle) <= 32 else (subtitle[:29] + "...")
+            tk.Label(
+                top,
+                text=disp_name,
+                bg=bg,
+                fg=MUTED,
+                font=ui_font(9),
+                wraplength=148,
+                justify="left",
+                anchor="w",
+            ).pack(side="left", fill="x", expand=True, padx=(7, 6))
 
         # Hero row or fallback headline
         if parsed["is_stock"]:
             hero = tk.Frame(content, bg=bg)
-            hero.pack(fill="x", pady=(0, 6))
+            hero.pack(fill="x", pady=(0, 4))
             tk.Label(
                 hero,
                 text=parsed["symbol"],
                 bg=bg,
-                fg="#F8FAFC",
-                font=("Segoe UI", 20, "bold"),
+                fg=FG_WHITE,
+                font=ui_font(15, bold=True),
                 anchor="w",
             ).pack(side="left")
             tk.Label(
                 hero,
                 text=parsed["price"],
                 bg=bg,
-                fg="#F8FAFC",
-                font=("Segoe UI", 20, "bold"),
+                fg=_popup_price_color(parsed["body_lines"], priority),
+                font=mono_font(14, bold=True, master=w),
                 anchor="e",
             ).pack(side="right")
         else:
@@ -249,12 +290,12 @@ class AlertPopup:
                 content,
                 text=parsed["headline"],
                 bg=bg,
-                fg="#F8FAFC",
-                font=("Segoe UI", 13, "bold"),
+                fg=FG_WHITE,
+                font=ui_font(11, bold=True),
                 anchor="w",
                 justify="left",
-                wraplength=460,
-            ).pack(fill="x", pady=(0, 6))
+                wraplength=content_w,
+            ).pack(fill="x", pady=(0, 4))
 
         # Scrollable middle container in case of huge offline bursts (keeps Acknowledge/Chart always visible)
         mid_wrap = tk.Frame(content, bg=bg)
@@ -266,49 +307,47 @@ class AlertPopup:
         mid_win_id = mid_canvas.create_window((0, 0), window=mid_inner, anchor="nw")
         mid_canvas.pack(side="left", fill="both", expand=True)
 
-        # Primary condition / message body
         body_text = "\n".join(parsed["body_lines"])
         if body_text:
             tk.Label(
                 mid_inner,
                 text=body_text,
                 bg=bg,
-                fg="#E2E8F0",
-                font=("Segoe UI", 11),
+                fg=FG_SECONDARY,
+                font=ui_font(10),
                 anchor="w",
                 justify="left",
-                wraplength=460,
-            ).pack(fill="x", pady=(0, 4))
+                wraplength=content_w,
+            ).pack(fill="x", pady=(0, 3))
 
-        # Extra merged events if present
         if parsed["extra_lines"]:
-            tk.Frame(mid_inner, bg=divider, height=1).pack(fill="x", pady=(6, 6))
+            divider(mid_inner, color=div_col).pack(fill="x", pady=(6, 6))
             tk.Label(
                 mid_inner,
                 text="\n".join(parsed["extra_lines"]),
                 bg=bg,
-                fg="#CBD5E1",
-                font=("Segoe UI", 9),
+                fg=FG_SUBTLE,
+                font=ui_font(9),
                 anchor="w",
                 justify="left",
-                wraplength=460,
+                wraplength=content_w,
             ).pack(fill="x")
 
-        # Hairline divider + sleek footer bar
-        tk.Frame(right_col, bg=divider, height=1).pack(fill="x")
-        foot = tk.Frame(right_col, bg=footer_bg, padx=18, pady=10)
+        # Hairline divider + Command Bento footer bar
+        divider(right_col, color=div_col).pack(fill="x")
+        foot = tk.Frame(right_col, bg=footer_bg, padx=14, pady=9)
         foot.pack(fill="x")
 
         meta_parts = []
         if parsed["source_line"]:
             meta_parts.append(parsed["source_line"])
-        meta_parts.append("Alt+A to dismiss")
+        meta_parts.append("Alt+A")
         tk.Label(
             foot,
             text="  ·  ".join(meta_parts),
             bg=footer_bg,
-            fg="#8E8E9A",
-            font=("Segoe UI", 9),
+            fg=DIM,
+            font=ui_font(8),
             anchor="w",
         ).pack(side="left", pady=2)
 
@@ -316,15 +355,18 @@ class AlertPopup:
             foot,
             text="Acknowledge",
             command=lambda: on_ack(),
-            bg=theme["cta_bg"],
-            fg=theme["cta_fg"],
-            activebackground=theme["cta_active"],
-            activeforeground=theme["cta_fg"],
+            bg=ACCENT_BTN,
+            fg=FG_WHITE,
+            activebackground=ACCENT_BTN_HOVER,
+            activeforeground=FG_WHITE,
             relief="flat",
             bd=0,
-            padx=16,
-            pady=5,
-            font=("Segoe UI", 10, "bold"),
+            highlightthickness=1,
+            highlightbackground=ACCENT,
+            highlightcolor=ACCENT,
+            padx=14,
+            pady=4,
+            font=ui_font(9, bold=True),
             cursor="hand2",
         ).pack(side="right")
 
@@ -335,25 +377,32 @@ class AlertPopup:
             and sym not in ("FEED", "TEST", "ALERTS")
             and callable(self.on_open_chart)
         ):
+            ico_ext = get_icon("external_link", tone="muted", size=12, master=w)
             self.chart_btn = tk.Button(
                 foot,
-                text="Chart ↗",
+                text="Chart",
+                image=ico_ext,
+                compound="right",
                 command=lambda s=sym: self.on_open_chart(s),
-                bg="#2F2F37",
-                fg="#E2E8F0",
-                activebackground="#3F3F4A",
-                activeforeground="#FFFFFF",
+                bg=SURFACE_CARD,
+                fg=FG_SECONDARY,
+                activebackground=SURFACE_HOVER,
+                activeforeground=FG_WHITE,
                 relief="flat",
                 bd=0,
-                padx=12,
-                pady=5,
-                font=("Segoe UI", 9, "bold"),
+                highlightthickness=1,
+                highlightbackground=BORDER,
+                highlightcolor=BORDER,
+                padx=10,
+                pady=4,
+                font=ui_font(9, bold=True),
                 cursor="hand2",
             )
+            self.chart_btn._icon_ref = ico_ext
             self.chart_btn.pack(side="right", padx=(0, 8))
 
         mid_inner.update_idletasks()
-        mid_w = max(420, mid_inner.winfo_reqwidth())
+        mid_w = max(content_w, mid_inner.winfo_reqwidth())
         mid_h = max(1, mid_inner.winfo_reqheight())
         mid_canvas.config(width=mid_w, height=mid_h, scrollregion=(0, 0, mid_w, mid_h))
         mid_canvas.itemconfigure(mid_win_id, width=mid_w)

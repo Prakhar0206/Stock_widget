@@ -203,7 +203,7 @@ def test_controller_update_config_and_combined_key_management(tmp_path):
 # 4. UI: 4-tab SettingsDialog, Live Appearance & FirstRunKeyDialog
 # ---------------------------------------------------------------------------
 @_NEED_DISPLAY
-def test_4tab_settings_dialog_and_live_appearance(tmp_path):
+def test_4tab_settings_dialog_and_live_appearance(tmp_path, monkeypatch):
     root = _new_tk_root()
     try:
         st = Store(tmp_path)
@@ -257,6 +257,8 @@ def test_4tab_settings_dialog_and_live_appearance(tmp_path):
         assert ctrl.cfg.api_keys == ["OK_KEY_5555"]
 
         # Remove the saved key via its Remove button
+        import ui.settings as settings_mod
+        monkeypatch.setattr(settings_mod.messagebox, "askyesno", lambda *_a, **_kw: True)
         rm_btns = [
             w for row in dlg.keys_list_frame.winfo_children()
             for w in row.winfo_children()
